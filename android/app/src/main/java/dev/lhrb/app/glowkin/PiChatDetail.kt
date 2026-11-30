@@ -1,13 +1,12 @@
 package dev.lhrb.app.glowkin
 
 import android.content.res.Configuration
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -16,12 +15,13 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import dev.lhrb.app.glowkin.ui.theme.GlowkinTheme
@@ -40,6 +40,7 @@ internal fun PiChatDetail(
     queued: Boolean,
     onDraftChange: (String) -> Unit,
     modifier: Modifier,
+    syncingDraft: Boolean = false,
 ) {
     val runningSubagents = subagents.orEmpty()
     // A zero-height end marker lets even a tall final entry scroll fully into view.
@@ -66,7 +67,14 @@ internal fun PiChatDetail(
                     when (message.role) {
                         PiChatRole.USER -> PiUserBubble(message.text)
                         PiChatRole.ASSISTANT -> Text(message.text, style = MaterialTheme.typography.bodyLarge)
-                        PiChatRole.TOOL -> PiToolResult(message)
+                        PiChatRole.TOOL -> PiToolResult(message) {
+                            val item = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == message.id }
+                            if (item != null && item.offset < 0) {
+                                // The old offset points into the body that is about to disappear.
+                                // Replace it with the preview in the same layout pass.
+                                listState.requestScrollToItem(item.index)
+                            }
+                        }
                     }
                 }
             }
@@ -91,20 +99,7 @@ internal fun PiChatDetail(
             if (draft == null) {
                 Text("Draft unavailable. Send on PC.", style = MaterialTheme.typography.bodyMedium)
             } else {
-                OutlinedTextField(
-                    value = draft,
-                    onValueChange = { if (canEdit) onDraftChange(it) },
-                    modifier = Modifier.fillMaxWidth(),
-                    readOnly = !canEdit,
-                    label = { Text("Draft") },
-                    supportingText = { Text(if (canEdit) "Send on PC" else "Read-only draft. Send on PC.") },
-                    maxLines = 4,
-                    keyboardOptions = KeyboardOptions(
-                        keyboardType = KeyboardType.Password,
-                        autoCorrectEnabled = false,
-                        imeAction = ImeAction.None,
-                    ),
-                )
+                PiDraftComposer(draft, canEdit, syncingDraft, onDraftChange)
             }
         }
     }
@@ -124,13 +119,49 @@ private fun PiUserBubble(text: String) {
 }
 
 @Composable
-private fun PiToolResult(message: PiChatMessage, initiallyExpanded: Boolean = false) {
+private fun PiToolResult(
+    message: PiChatMessage,
+    initiallyExpanded: Boolean = false,
+    beforeCollapse: () -> Unit = {},
+) {
     var expanded by remember(message.id) { mutableStateOf(initiallyExpanded) }
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text(message.tool?.let { "Tool result: $it" } ?: "Tool result", style = MaterialTheme.typography.titleSmall)
-        if (expanded) PiChatMarkdown(message.text, Modifier.fillMaxWidth())
-        TextButton(onClick = { expanded = !expanded }) {
-            Text(if (expanded) "Collapse" else "Expand")
+    val collapse = {
+        beforeCollapse()
+        expanded = false
+    }
+    val onLongPress by rememberUpdatedState(collapse)
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        val collapseGesture = if (expanded) {
+            Modifier.pointerInput(Unit) {
+                detectTapGestures(onLongPress = { onLongPress() })
+            }
+        } else Modifier
+        Column(
+            collapseGesture.padding(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(message.tool?.let { "Tool result: $it" } ?: "Tool result", style = MaterialTheme.typography.titleSmall)
+            if (expanded) {
+                PiChatMarkdown(message.text, Modifier.fillMaxWidth())
+            } else {
+                val preview = remember(message.text) { message.text.trim() }
+                if (preview.isNotEmpty()) {
+                    Text(
+                        preview,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            TextButton(onClick = { if (expanded) collapse() else expanded = true }) {
+                Text(if (expanded) "Collapse" else "Expand")
+            }
         }
     }
 }

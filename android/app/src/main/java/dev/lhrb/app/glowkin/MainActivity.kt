@@ -110,6 +110,7 @@ class MainActivity : ComponentActivity() {
                                 subagents = snapshot?.subagents,
                                 draft = pane.draftEdit?.text ?: snapshot?.draft,
                                 canEdit = permit != null && !mutating,
+                                syncingDraft = chat.pause == PiChatPause.SYNCING,
                                 notice = chat.notice ?: pane.inputFeedback,
                                 queued = snapshot?.queued == true,
                                 onDraftChange = { text ->
