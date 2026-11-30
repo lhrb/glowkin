@@ -17,7 +17,7 @@ use super::domain::Snapshot;
 use crate::features::workspace::{
     CHAT_REQUEST_LIMIT, ChatSnapshot, DraftText, InputError, LiteralText, OpenError, PaneInput,
     PaneInputCommand, PaneKey, PaneTarget, PiChatError, PiInstanceId, ReadError, Target, Tmux,
-    Workspace, edit_pi_draft, read_pi_chat,
+    Workspace, edit_pi_draft, read_pi_chat, send_pi_draft,
 };
 
 const SNAPSHOT_PATH: &str = "/v1/connection/snapshot";
@@ -26,6 +26,7 @@ const READ_PATH: &str = "/v1/workspace/read-pane";
 const SEND_INPUT_PATH: &str = "/v1/workspace/send-input";
 const READ_PI_CHAT_PATH: &str = "/v1/workspace/read-pi-chat";
 const EDIT_PI_DRAFT_PATH: &str = "/v1/workspace/edit-pi-draft";
+const SEND_PI_DRAFT_PATH: &str = "/v1/workspace/send-pi-draft";
 const SNAPSHOT_BODY_LIMIT: usize = 65536;
 const TARGET_BODY_LIMIT: usize = 256;
 const INPUT_BODY_LIMIT: usize = 2048;
@@ -67,7 +68,10 @@ async fn respond(
     tmux: &Tmux,
     enable_pane_input: bool,
 ) -> Response<Full<Bytes>> {
-    let is_chat = matches!(request.uri().path(), READ_PI_CHAT_PATH | EDIT_PI_DRAFT_PATH);
+    let is_chat = matches!(
+        request.uri().path(),
+        READ_PI_CHAT_PATH | EDIT_PI_DRAFT_PATH | SEND_PI_DRAFT_PATH
+    );
     let mut response = dispatch(request, snapshot, tmux, enable_pane_input).await;
     if is_chat {
         response.headers_mut().insert(
@@ -96,9 +100,10 @@ async fn dispatch(
     let path = request.uri().path_and_query().map(|target| target.as_str());
     let allowed = match path {
         Some(SNAPSHOT_PATH) => Method::GET,
-        Some(OPEN_PATH | READ_PATH | SEND_INPUT_PATH | READ_PI_CHAT_PATH | EDIT_PI_DRAFT_PATH) => {
-            Method::POST
-        }
+        Some(
+            OPEN_PATH | READ_PATH | SEND_INPUT_PATH | READ_PI_CHAT_PATH | EDIT_PI_DRAFT_PATH
+            | SEND_PI_DRAFT_PATH,
+        ) => Method::POST,
         _ => return empty(StatusCode::NOT_FOUND),
     };
     if *method != allowed {
@@ -116,11 +121,12 @@ async fn dispatch(
         Some(READ_PI_CHAT_PATH) => {
             return chat_response(read_chat(request, tmux).await, enable_pane_input);
         }
-        Some(EDIT_PI_DRAFT_PATH) => {
+        Some(EDIT_PI_DRAFT_PATH | SEND_PI_DRAFT_PATH) => {
             if !enable_pane_input {
                 return empty(StatusCode::FORBIDDEN);
             }
-            let status = edit_draft(request, tmux, &snapshot.revision)
+            let send = path == Some(SEND_PI_DRAFT_PATH);
+            let status = mutate_draft(request, tmux, &snapshot.revision, send)
                 .await
                 .map_or_else(|status| status, |()| StatusCode::NO_CONTENT);
             return empty(status);
@@ -261,7 +267,7 @@ fn present_string<'de, D: serde::Deserializer<'de>>(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct EditDraftRequest {
+struct DraftRequest {
     session_id: String,
     generation: String,
     window_id: String,
@@ -432,13 +438,14 @@ async fn read_chat(request: Request<Incoming>, tmux: &Tmux) -> Result<ChatSnapsh
         .map_err(chat_error_status)
 }
 
-async fn edit_draft(
+async fn mutate_draft(
     request: Request<Incoming>,
     tmux: &Tmux,
     bridge_revision: &str,
+    send: bool,
 ) -> Result<(), StatusCode> {
     let body = read_json_body(request, CHAT_REQUEST_LIMIT).await?;
-    let request: EditDraftRequest = parse_object(&body).ok_or(StatusCode::BAD_REQUEST)?;
+    let request: DraftRequest = parse_object(&body).ok_or(StatusCode::BAD_REQUEST)?;
     let target = pane_target(
         &request.session_id,
         &request.generation,
@@ -448,12 +455,18 @@ async fn edit_draft(
     .ok_or(StatusCode::BAD_REQUEST)?;
     let expected = PiInstanceId::new(&request.instance_id).ok_or(StatusCode::BAD_REQUEST)?;
     let text = DraftText::new(&request.text).ok_or(StatusCode::BAD_REQUEST)?;
+    if send && (text.is_blank() || PiInstanceId::new(&request.draft_revision).is_none()) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     if request.bridge_revision != bridge_revision {
         return Err(StatusCode::CONFLICT);
     }
-    edit_pi_draft(tmux, target, expected, &request.draft_revision, text)
-        .await
-        .map_err(chat_error_status)
+    let result = if send {
+        send_pi_draft(tmux, target, expected, &request.draft_revision, text).await
+    } else {
+        edit_pi_draft(tmux, target, expected, &request.draft_revision, text).await
+    };
+    result.map_err(chat_error_status)
 }
 
 fn chat_error_status(error: PiChatError) -> StatusCode {

@@ -82,8 +82,15 @@ export async function openEndpoint(
       void dispatch(request, () => !socket.destroyed).then((reply) => {
         if (socket.destroyed) return;
         const line = `${JSON.stringify(reply)}\n`;
-        socket.end(Buffer.byteLength(line) <= RESPONSE_LIMIT ? line : UNAVAILABLE);
-      }).catch(() => { if (!socket.destroyed) socket.end(UNAVAILABLE); });
+        if (Buffer.byteLength(line) <= RESPONSE_LIMIT) socket.end(line);
+        else if (request.op === "send") socket.destroy();
+        else socket.end(UNAVAILABLE);
+      }).catch(() => {
+        // A send may already have reached Pi. Do not return the legacy
+        // pre-dispatch rejection used by extensions that don't recognize send.
+        if (request.op === "send") socket.destroy();
+        else if (!socket.destroyed) socket.end(UNAVAILABLE);
+      });
     }
     socket.on("data", receive);
   });

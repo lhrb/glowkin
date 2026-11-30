@@ -2,7 +2,13 @@ package dev.lhrb.app.glowkin.features.connection.domain
 
 internal enum class ChatRole { USER, ASSISTANT, TOOL }
 internal enum class PiActivity { IDLE, WORKING, COMPACTING, RESPOND_ON_PC }
-internal data class ChatMessage(val id: String, val role: ChatRole, val text: String, val tool: String?)
+internal data class ChatMessage(
+    val id: String,
+    val role: ChatRole,
+    val text: String,
+    val tool: String?,
+    val textComplete: Boolean = true,
+)
 internal data class PiChatSnapshot(
     val instanceId: String,
     val draftRevision: String,
@@ -12,6 +18,7 @@ internal data class PiChatSnapshot(
     val activity: PiActivity,
     val queued: Boolean,
     val inputEnabled: Boolean,
+    val sendEpoch: String? = null,
 ) {
     val editableDraft: PiDraftBasis?
         get() = draft?.takeIf { inputEnabled && (activity == PiActivity.IDLE || activity == PiActivity.WORKING) }
@@ -28,7 +35,8 @@ internal data class PiDraftEdit(val permit: PiDraftPermit, val text: String) {
 internal enum class PiChatPause { UNAVAILABLE, CONFLICT, SYNCING, UNCERTAIN, INPUT_DISABLED }
 
 internal sealed interface PiPaneRoute {
-    data object Terminal : PiPaneRoute
+    data object NoStructuredChat : PiPaneRoute
+    data object Exited : PiPaneRoute
     data class Chat(
         val instanceId: String? = null,
         val snapshot: PiChatSnapshot? = null,
@@ -53,12 +61,16 @@ internal sealed interface PiPaneRoute {
                 val basis = result.snapshot.editableDraft
                 val newPermit = editableDraft?.takeIf { it.basis == basis } ?: basis?.let(::PiDraftPermit)
                 Chat(result.snapshot.instanceId, result.snapshot, permit = newPermit)
-            } else copy(pause = PiChatPause.CONFLICT)
-            PiChatRead.Unsupported -> if (instanceId == null) Terminal else copy(pause = PiChatPause.UNAVAILABLE)
-            PiChatRead.Exited -> if (instanceId != null) Terminal else copy(pause = PiChatPause.UNAVAILABLE)
-            PiChatRead.Conflict -> copy(pause = PiChatPause.CONFLICT)
-            PiChatRead.Unavailable -> copy(pause = if (pause == PiChatPause.UNCERTAIN) pause else PiChatPause.UNAVAILABLE)
+            } else unavailable()
+            PiChatRead.Unsupported -> if (instanceId == null) NoStructuredChat else unavailable()
+            PiChatRead.Exited -> if (instanceId != null) Exited else unavailable()
+            PiChatRead.Conflict, PiChatRead.Unavailable -> unavailable()
         }
+
+        fun unavailable(): Chat = Chat(
+            instanceId,
+            pause = if (pause == PiChatPause.UNCERTAIN) pause else PiChatPause.UNAVAILABLE,
+        )
     }
 }
 

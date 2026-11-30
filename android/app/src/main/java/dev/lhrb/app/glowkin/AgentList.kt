@@ -3,7 +3,6 @@ package dev.lhrb.app.glowkin
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -21,27 +20,24 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
-import dev.lhrb.app.glowkin.features.connection.domain.ChangeOutcome
 import dev.lhrb.app.glowkin.features.connection.domain.ConnectionState
 import dev.lhrb.app.glowkin.features.connection.domain.PaneTarget
 import dev.lhrb.app.glowkin.features.connection.domain.Workspace
 import dev.lhrb.app.glowkin.features.connection.domain.WorkspaceWindow
 
 @Composable
-internal fun SessionOverview(
+internal fun AgentList(
     state: ConnectionState,
     mutating: Boolean,
     actionError: String?,
     listState: LazyListState,
     onRefresh: () -> Unit,
-    onOpenShell: () -> Unit,
     onSelectPane: (WorkspaceWindow, PaneTarget) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val workspace = state.snapshot?.workspace
     val windows = (workspace as? Workspace.Ready)?.windows.orEmpty()
     val sections = remember(windows) { windowSections(windows) }
-    val grouped = sections.any { it.heading != null }
     // A malformed snapshot can repeat IDs. Keep every row with positional keys in that case.
     val rowKey: ((WorkspaceWindow) -> String)? = remember(windows) {
         if (windows.distinctBy { it.id }.size == windows.size) ({ it.id }) else null
@@ -53,41 +49,23 @@ internal fun SessionOverview(
     ) {
         item {
             Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (workspace is Workspace.Ready && !state.stale && !grouped) {
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        val count = windows.size
-                        Text("Session: ${workspace.name}", style = MaterialTheme.typography.bodyMedium)
-                        Text(if (count == 1) "1 window" else "$count windows", style = MaterialTheme.typography.bodyMedium)
-                    }
-                }
                 if (state.stale) Text("Stale snapshot — not current PC state")
-                val feedback = state.uncertainMessage ?: when (state.changeOutcome) {
-                    ChangeOutcome.APPLIED -> "Shell window opened."
-                    ChangeOutcome.TARGET_UNAVAILABLE -> "Could not open a shell: the listed tmux session is no longer available."
-                    ChangeOutcome.REJECTED -> "The bridge rejected Open shell. Check the bridge version and settings."
-                    else -> null
-                }
                 actionError?.let { Text(it) }
-                feedback?.let { Text(it) }
-                if (workspace != null) {
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TextButton(onClick = onRefresh, enabled = !mutating) { Text("Refresh") }
-                        if (workspace is Workspace.Ready) {
-                            TextButton(onClick = onOpenShell, enabled = !mutating && state.shellTarget != null) {
-                                Text("Open shell")
-                            }
-                        }
-                    }
-                }
+                state.uncertainMessage?.let { Text(it) }
+                if (workspace != null) TextButton(onClick = onRefresh, enabled = !mutating) { Text("Refresh") }
                 when (workspace) {
-                    is Workspace.Ready -> if (workspace.windows.isEmpty()) Text("No windows reported for this session.")
-                    Workspace.NoSession -> Text("Start a tmux session on the PC to see its windows here.")
+                    is Workspace.Ready -> Text(if (windows.isEmpty()) {
+                        "No tmux windows reported. Start Pi in a window on the PC."
+                    } else {
+                        "Choose a tmux window to check for Pi chat."
+                    }, style = MaterialTheme.typography.bodyMedium)
+                    Workspace.NoSession -> Text("Start a tmux session on the PC and run Pi in a window.")
                     Workspace.MultipleSessions -> Text("Glowkin supports one tmux session at a time. Manage sessions on the PC.")
                     Workspace.Unavailable -> Text("Cannot read tmux. Check that tmux and a session are running on the PC.")
                     null -> Text(if (state.snapshot == null) {
-                        "No workspace snapshot. Check Connection to reconnect."
+                        "No window list. Check Connection to reconnect."
                     } else {
-                        "This bridge does not report tmux windows. Update the bridge to use workspace controls."
+                        "This bridge does not report tmux windows. Update the PC bridge to open Pi chat."
                     })
                 }
             }
@@ -106,9 +84,9 @@ internal fun SessionOverview(
             items(section.windows, key = rowKey) { window ->
                 val target = state.paneTarget(window)
                 val description = when {
-                    target != null -> if (grouped) null else "Terminal output"
-                    window.paneId == null -> "No readable pane reported for this window."
-                    else -> "Pane preview needs a current workspace snapshot."
+                    target != null -> null
+                    window.paneId == null -> "No eligible pane. Run Pi in a single-pane window."
+                    else -> null // The list-wide stale notice already explains why rows are inactive.
                 }
                 ListItem(
                     headlineContent = { Text(window.name) },

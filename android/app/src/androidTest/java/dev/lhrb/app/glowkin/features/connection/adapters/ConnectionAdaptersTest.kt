@@ -45,14 +45,12 @@ class ConnectionAdaptersTest {
         }
     }
 
-    @Test fun onlyBooleanTrueAdvertisesInput() {
+    @Test fun legacyPaneInputCapabilityDoesNotChangeTheChatInventory() {
         val responses = listOf("", ",\"paneInputEnabled\":false", ",\"paneInputEnabled\":true")
             .map { 200 to """{"protocolVersion":1,"revision":"r"$it}""" }
         serve(responses) { endpoint ->
             val transport = HttpSnapshotTransport(timeoutMillis = 1000)
-            assertFalse(transport.fetch(endpoint).paneInputEnabled)
-            assertFalse(transport.fetch(endpoint).paneInputEnabled)
-            assertTrue(transport.fetch(endpoint).paneInputEnabled)
+            repeat(responses.size) { assertEquals(Snapshot("r"), transport.fetch(endpoint)) }
         }
     }
 
@@ -85,7 +83,6 @@ class ConnectionAdaptersTest {
                 }
                 WorkspaceWindow("@$index", "window $index", "%$index", folder)
             }, workspace.windows)
-            assertTrue(snapshot.paneInputEnabled)
         }
     }
 
@@ -110,27 +107,6 @@ class ConnectionAdaptersTest {
                     HttpSnapshotTransport(timeoutMillis = 1000).fetch(endpoint)
                 }
             }
-        }
-    }
-
-    @Test fun paneAdapterPreservesPlainTextAndBoundsStreamedBodies() {
-        val exactLimit = "x".repeat(65536)
-        val requests = mutableListOf<String>()
-        val target = PaneTarget(SessionTarget("\$0", "123-456"), "@1", "%2")
-        serve(listOf(200 to "", 200 to "one\n    two\n", 200 to exactLimit, 200 to "$exactLimit!", 409 to ""),
-            requests, contentType = "text/plain; charset=utf-8", chunked = true) { endpoint ->
-            val transport = HttpSnapshotTransport(timeoutMillis = 1500)
-            assertEquals(PaneRead.Captured(""), transport.readPane(endpoint, target))
-            assertEquals(PaneRead.Captured("one\n    two\n"), transport.readPane(endpoint, target))
-            assertEquals(PaneRead.Captured(exactLimit), transport.readPane(endpoint, target))
-            assertEquals(PaneRead.Failed, transport.readPane(endpoint, target))
-            assertEquals(PaneRead.TargetUnavailable, transport.readPane(endpoint, target))
-        }
-        assertEquals(5, requests.size)
-        for (request in requests) {
-            assertEquals("POST /v1/workspace/read-pane HTTP/1.1", request.lineSequence().first())
-            assertTrue(request.contains("Accept: text/plain", ignoreCase = true))
-            assertTrue(request.contains("Cache-Control: no-cache, no-store", ignoreCase = true))
         }
     }
 

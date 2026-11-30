@@ -35,6 +35,12 @@ impl<'a> DraftText<'a> {
     pub(super) fn as_str(&self) -> &str {
         self.0
     }
+
+    pub(crate) fn is_blank(&self) -> bool {
+        self.0
+            .trim_matches(|ch: char| ch.is_whitespace() || ch == '\u{feff}')
+            .is_empty()
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -65,6 +71,24 @@ pub(crate) async fn edit_pi_draft(
     let marker = tmux.pi_chat_marker(&target).await?;
     let instance = active_instance(marker.as_deref(), Some(expected))?;
     pi_chat_socket::edit(&target, instance, draft_revision, text).await
+}
+
+pub(crate) async fn send_pi_draft(
+    tmux: &Tmux,
+    target: PaneTarget,
+    expected: PiInstanceId<'_>,
+    draft_revision: &str,
+    text: DraftText<'_>,
+) -> Result<(), PiChatError> {
+    let marker = tmux.pi_chat_marker(&target).await?;
+    let instance = active_instance(marker.as_deref(), Some(expected)).map_err(|error| {
+        if error == PiChatError::Exited {
+            PiChatError::Conflict
+        } else {
+            error
+        }
+    })?;
+    pi_chat_socket::send(&target, instance, draft_revision, text).await
 }
 
 fn active_instance<'a>(

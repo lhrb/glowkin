@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import dev.lhrb.app.glowkin.features.connection.adapters.outbound.endpoint.SharedPreferencesEndpointStore
 import dev.lhrb.app.glowkin.features.connection.adapters.outbound.http.HttpSnapshotTransport
@@ -14,32 +15,57 @@ import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 
 // Each selection is distinct, even A → B → A or across foreground epochs.
-internal class PaneSelection(val target: PaneTarget, val revision: String, route: PiPaneRoute = PiPaneRoute.Chat()) {
+internal class PaneSelection(
+    val endpoint: Endpoint,
+    val target: PaneTarget,
+    val revision: String,
+    route: PiPaneRoute = PiPaneRoute.Chat(),
+) {
     var readStarted = false // Worker only; a poll already in progress may read first.
     @Volatile var route = route // Written by the network lease holder.
 
-    fun matches(state: ConnectionState): Boolean = state.snapshot?.revision == revision && state.canRead(target)
+    fun matches(state: ConnectionState): Boolean =
+        state.endpoint == endpoint && state.snapshot?.revision == revision && state.canRead(target)
 }
 
 internal data class PanePreview(
     val selection: PaneSelection? = null,
-    val text: String? = null,
-    val error: String? = null,
-    val inputFeedback: String? = null,
-    val chat: PiPaneRoute.Chat? = null,
+    val route: PiPaneRoute? = null,
+    val draftFeedback: String? = null,
     val draftEdit: PiDraftEdit? = null,
-    val terminalControlsPending: Boolean = false,
+    val sending: Boolean = false,
+    val sendNotice: PiSendNotice? = null,
+    val sendFeedback: String? = null,
+    val unsupportedSendEpoch: String? = null,
 ) {
-    val showsChat: Boolean get() = chat != null && !terminalControlsPending
-
-    fun offersInput(state: ConnectionState): Boolean =
-        chat == null && selection?.let { state.offersInput(it.target, it.revision) } == true
+    val chat: PiPaneRoute.Chat? get() = route as? PiPaneRoute.Chat
 
     fun editablePiDraft(state: ConnectionState): PiDraftPermit? =
         chat?.editableDraft?.takeIf { !state.needsReconciliation && selection?.matches(state) == true }
+
+    val offersSend: Boolean get() = chat?.snapshot?.let {
+        it.inputEnabled && it.sendEpoch != null && it.sendEpoch != unsupportedSendEpoch
+    } == true
+
+    fun sendablePiDraft(state: ConnectionState): PiSendDraft? =
+        chat?.snapshot?.sendableDraft?.takeIf { offersSend && draftEdit == null && editablePiDraft(state) != null }
 }
 
-// Rotation must not start a second worker or forget an outstanding delivery. No draft or view is retained.
+internal sealed interface PiSendNotice {
+    data object HandedToPi : PiSendNotice
+    data object SeenInChat : PiSendNotice
+    data class Unconfirmed(val attempt: PiSendAttempt) : PiSendNotice
+}
+
+private data class PiConversation(val endpoint: Endpoint, val target: PaneTarget, val instanceId: String)
+private data class SeenSend(val conversation: PiConversation, val epoch: String)
+private class PendingSend(val attempt: PiSendAttempt, val handoffDeadline: Long?) {
+    fun notice(): PiSendNotice = if (handoffDeadline != null && SystemClock.elapsedRealtime() < handoffDeadline) {
+        PiSendNotice.HandedToPi
+    } else PiSendNotice.Unconfirmed(attempt)
+}
+
+// Rotation must not start a second worker or forget an outstanding delivery. No view is retained.
 internal class ConnectionViewModel(application: Application) : AndroidViewModel(application) {
     val connection = ConnectionModule(application)
     override fun onCleared() { connection.close() }
@@ -57,13 +83,16 @@ internal class ConnectionModule(context: Context) {
     private var foreground = false
     private var wanted = true
     private var mutating = false
-    private var pendingTerminalInput: PaneSelection? = null
     // A mutation reserves the idle HTTP worker before handing it any input. Reads try the same
     // reservation on the worker, so even already scheduled reads cannot jump ahead of it.
     private val network = Semaphore(1)
     @Volatile private var selection: PaneSelection? = null
     private var preview = PanePreview()
     private var draftDispatch: Runnable? = null
+    private var sendingPane: PaneSelection? = null
+    // Memory only. A return to the same chat cannot bypass review by reopening the pane.
+    private val pendingSends = mutableMapOf<PiConversation, PendingSend>()
+    private var seenSend: SeenSend? = null
     private val transport = HttpSnapshotTransport()
 
     init {
@@ -123,16 +152,14 @@ internal class ConnectionModule(context: Context) {
     }
 
     fun selectPane(shown: ConnectionState, target: PaneTarget): Boolean {
+        val endpoint = shown.endpoint ?: return false
         val revision = shown.snapshot?.revision ?: return false
-        val chosen = PaneSelection(target, revision)
+        val chosen = PaneSelection(endpoint, target, revision)
         val current = useCase?.state ?: return false
-        if (!foreground || !wanted || !chosen.matches(shown) || !chosen.matches(current) || current.endpoint != shown.endpoint) return false
+        if (!foreground || !wanted || !chosen.matches(shown) || !chosen.matches(current)) return false
         val token = epoch
         selection = chosen
-        // Preserve disabled controls only for the exact terminal whose input still owns the worker.
-        val pending = pendingTerminalInput
-        val showPendingControls = pending?.target == target && pending.revision == revision
-        preview = PanePreview(chosen, chat = PiPaneRoute.Chat(), terminalControlsPending = showPendingControls)
+        preview = PanePreview(chosen, chosen.route)
         render(shown, null, mutating, preview)
         worker.execute {
             readWhenIdle {
@@ -160,7 +187,7 @@ internal class ConnectionModule(context: Context) {
             (chosen.route as? PiPaneRoute.Chat)?.editableDraft !== shownPermit || !isValidPiDraft(text)) return
         cancelDraftDispatch()
         val edit = PiDraftEdit(shownPermit, text).takeIf { it.text != it.basis.text }
-        preview = preview.copy(draftEdit = edit, inputFeedback = null)
+        preview = preview.copy(draftEdit = edit, draftFeedback = null, sendFeedback = null)
         render(state, null, false, preview)
         if (edit != null) {
             val task = Runnable {
@@ -173,73 +200,123 @@ internal class ConnectionModule(context: Context) {
     }
 
     private fun commitPiDraft(chosen: PaneSelection, edit: PiDraftEdit) {
-        val current = useCase?.state ?: return
-        val endpoint = current.endpoint ?: return
         if (selection !== chosen || preview.draftEdit !== edit) return
-        val accepted = dispatch(ChangeKind.PI_DRAFT, chosen, prepare = {
+        val accepted = dispatchDraft(chosen, prepare = {
             val latest = chosen.route as? PiPaneRoute.Chat
             val fresh = useCase!!.state
-            if (latest?.accepts(edit) != true || !chosen.matches(fresh) ||
-                fresh.endpoint != endpoint || fresh.needsReconciliation) false
+            if (latest?.accepts(edit) != true || !chosen.matches(fresh) || fresh.needsReconciliation) false
             else {
                 val syncing = latest.copy(pause = PiChatPause.SYNCING)
                 chosen.route = syncing
-                preview = preview.copy(chat = syncing)
+                preview = preview.copy(route = syncing)
                 true
             }
         }) { fresh ->
-            if (selection !== chosen || fresh.endpoint != endpoint || !chosen.matches(fresh)) {
+            if (selection !== chosen || !chosen.matches(fresh)) {
                 ChangeOutcome.NOT_CONNECTED
-            } else transport.editPiDraft(endpoint, chosen.target, chosen.revision, edit)
+            } else transport.editPiDraft(chosen.endpoint, chosen.target, chosen.revision, edit)
         }
         if (!accepted) {
-            preview = preview.copy(draftEdit = null, inputFeedback = "Draft not updated. Check the current PC draft.")
+            preview = preview.copy(draftEdit = null, draftFeedback = "Draft not updated. Check the current PC draft.")
             display(useCase!!.state)
         }
     }
 
-    fun openShell(shown: ConnectionState) {
-        val endpoint = shown.endpoint ?: return
-        val target = shown.shellTarget ?: return
-        val revision = shown.snapshot?.revision ?: return
-        val current = useCase?.state ?: return
-        if (current.endpoint != endpoint || current.snapshot?.revision != revision || current.shellTarget != target) return
-        val accepted = dispatch(ChangeKind.OPEN_SHELL) { fresh ->
-            if (fresh.endpoint == endpoint && fresh.snapshot?.revision == revision && fresh.shellTarget == target) {
-                transport.openShell(endpoint, target)
-            } else ChangeOutcome.NOT_CONNECTED
+    fun sendPiDraft(chosen: PaneSelection, shown: PiSendDraft, reviewed: PiSendAttempt? = null) {
+        val state = useCase?.state ?: return
+        val endpoint = state.endpoint ?: return
+        val conversation = PiConversation(endpoint, chosen.target, shown.basis.instanceId)
+        if (!foreground || !wanted || mutating || selection !== chosen || preview.sendablePiDraft(state) != shown) return
+        when (val notice = pendingSends[conversation]?.notice()) {
+            PiSendNotice.HandedToPi -> return
+            is PiSendNotice.Unconfirmed -> if (notice.attempt !== reviewed || reviewed.text != shown.basis.text) return
+            else -> if (reviewed != null) return
         }
-        if (!accepted && foreground && wanted && !mutating) display(current, "Bridge is busy. Try again.")
-    }
-
-    fun sendInput(shown: ConnectionState, chosen: PaneSelection, input: PaneInput): Boolean {
-        val endpoint = shown.endpoint ?: return false
-        if (selection !== chosen || chosen.route != PiPaneRoute.Terminal || preview.chat != null ||
-            !shown.offersInput(chosen.target, chosen.revision) || shown.needsReconciliation) return false
-        val current = useCase?.state ?: return false
-        if (current.endpoint != endpoint || !current.offersInput(chosen.target, chosen.revision) || current.needsReconciliation) return false
-        val accepted = dispatch(ChangeKind.PANE_INPUT, chosen, prepare = {
-            pendingTerminalInput = chosen
-            true
-        }) { fresh ->
-            if (selection !== chosen || chosen.route != PiPaneRoute.Terminal || fresh.endpoint != endpoint ||
-                !fresh.offersInput(chosen.target, chosen.revision)) {
-                ChangeOutcome.NOT_CONNECTED
-            } else {
-                transport.sendInput(endpoint, chosen.target, input)
+        if (!network.tryAcquire()) {
+            preview = preview.copy(sendFeedback = "Bridge is busy. Try again.")
+            display(state)
+            return
+        }
+        val token = epoch
+        mutating = true
+        sendingPane = chosen
+        preview = preview.copy(sendFeedback = null)
+        display(state)
+        worker.execute {
+            fun canStillSend(): Boolean {
+                val latest = useCase!!.state
+                return token == epoch && selection === chosen && chosen.matches(latest) &&
+                    !latest.needsReconciliation
+            }
+            var attempt: PiSendAttempt? = null
+            var outcome: PiSendOutcome? = null
+            var feedback = "Send not attempted. Review the current PC draft and try again."
+            try {
+                val route = chosen.route as? PiPaneRoute.Chat
+                if (canStillSend() && route?.pause == null && route?.snapshot?.sendableDraft == shown) {
+                    val read = transport.readPiChat(endpoint, chosen.target, shown.basis.instanceId)
+                    if (read == PiChatRead.Exited && canStillSend()) {
+                        applyChatRead(token, useCase!!.state, chosen, route, read)
+                    }
+                    val fresh = (read as? PiChatRead.Available)?.snapshot
+                    attempt = fresh?.prepareSend(shown)
+                    feedback = when {
+                        fresh?.inputEnabled == false -> "Send not attempted. The bridge is read-only."
+                        fresh != null && fresh.sendEpoch == null -> "Phone Send unavailable. Send on PC."
+                        fresh != null && (fresh.activity != PiActivity.IDLE || fresh.queued) -> "Send not attempted. Pi is not idle."
+                        read == PiChatRead.Unavailable -> "Send not attempted. Could not verify the PC draft."
+                        else -> feedback
+                    }
+                    if (attempt != null && canStillSend()) {
+                        outcome = transport.sendPiDraft(endpoint, chosen.target, chosen.revision, shown)
+                    }
+                }
+            } finally {
+                network.release()
+            }
+            main.post {
+                sendingPane = null
+                mutating = false
+                when (outcome) {
+                    PiSendOutcome.HANDED_TO_PI, PiSendOutcome.UNCERTAIN -> {
+                        // Give local Pi preflight a short observation window. Silence never proves failure.
+                        val deadline = if (outcome == PiSendOutcome.HANDED_TO_PI) SystemClock.elapsedRealtime() + 6_000 else null
+                        pendingSends[conversation] = PendingSend(checkNotNull(attempt), deadline)
+                        if (seenSend?.conversation == conversation) seenSend = null
+                    }
+                    else -> Unit
+                }
+                if (token == epoch && selection === chosen) {
+                    preview = preview.copy(
+                        sendFeedback = when (outcome) {
+                            PiSendOutcome.HANDED_TO_PI, PiSendOutcome.UNCERTAIN -> null
+                            PiSendOutcome.INPUT_DISABLED -> "Send rejected. The bridge is read-only."
+                            PiSendOutcome.REJECTED -> "Send rejected. Review the current Pi chat and draft."
+                            PiSendOutcome.UNSUPPORTED -> "Phone Send unavailable. Send on PC."
+                            null -> feedback
+                        },
+                        unsupportedSendEpoch = shown.epoch.takeIf { outcome == PiSendOutcome.UNSUPPORTED },
+                    )
+                }
+                if (foreground) display(useCase!!.state)
+                if (token == epoch && selection === chosen) worker.execute { refresh(token) }
             }
         }
-        if (!accepted && foreground && !mutating) {
-            preview = preview.copy(inputFeedback = "Bridge is busy. Try again.")
-            render(shown, null, false, preview)
-        }
-        return accepted
     }
 
-    private fun dispatch(
-        kind: ChangeKind,
-        chosen: PaneSelection? = null,
-        prepare: () -> Boolean = { true },
+    fun stopTrackingSend(chosen: PaneSelection, attempt: PiSendAttempt) {
+        val state = useCase?.state ?: return
+        val endpoint = state.endpoint ?: return
+        if (!foreground || selection !== chosen || mutating || preview.chat?.instanceId != attempt.draft.basis.instanceId) return
+        val conversation = PiConversation(endpoint, chosen.target, attempt.draft.basis.instanceId)
+        if (pendingSends[conversation]?.attempt !== attempt) return
+        pendingSends.remove(conversation)
+        display(state)
+    }
+
+    private fun dispatchDraft(
+        chosen: PaneSelection,
+        prepare: () -> Boolean,
         send: (ConnectionState) -> ChangeOutcome,
     ): Boolean {
         if (!foreground || !wanted || mutating || !network.tryAcquire()) return false
@@ -250,17 +327,15 @@ internal class ConnectionModule(context: Context) {
         val token = epoch
         val connection = useCase!!
         mutating = true
-        if (chosen != null) preview = preview.copy(inputFeedback = null)
+        preview = preview.copy(draftFeedback = null)
         render(connection.state, null, true, preview)
         worker.execute {
             val outcome = try {
-                connection.attemptChange(kind) {
+                connection.attemptChange {
                     if (token != epoch) ChangeOutcome.NOT_CONNECTED else send(connection.state)
-                }.also {
-                    if (kind == ChangeKind.PI_DRAFT && chosen != null) {
-                        val chat = chosen.route as? PiPaneRoute.Chat
-                        if (chat != null) chosen.route = chat.afterWrite(it)
-                    }
+                }.also { outcome ->
+                    val chat = chosen.route as? PiPaneRoute.Chat
+                    if (chat != null) chosen.route = chat.afterWrite(outcome)
                 }
             } finally {
                 network.release()
@@ -268,22 +343,12 @@ internal class ConnectionModule(context: Context) {
             val after = connection.state
             main.post {
                 mutating = false
-                if (kind == ChangeKind.PANE_INPUT) pendingTerminalInput = null
-                if (token == epoch && chosen != null && selection === chosen) {
-                    if (kind == ChangeKind.PI_DRAFT) showDraftOutcome(outcome) else showInputOutcome(outcome)
-                }
-                if (foreground) {
-                    val current = if (token == epoch) after else connection.state
-                    display(current, connecting = current.status == ConnectionStatus.CONNECTING)
-                }
-                if (token == epoch && chosen != null && selection === chosen && kind == ChangeKind.PI_DRAFT) {
+                if (token == epoch && selection === chosen) showDraftOutcome(outcome)
+                if (foreground) display(if (token == epoch) after else connection.state)
+                if (token == epoch && selection === chosen) {
                     // Read the exact Pi instance anew; a workspace snapshot alone cannot unlock draft edits.
                     worker.execute { refresh(token) }
                 }
-            }
-            if (token == epoch && (kind == ChangeKind.OPEN_SHELL ||
-                    (outcome == ChangeOutcome.UNCERTAIN && kind != ChangeKind.PI_DRAFT))) {
-                worker.execute { refresh(token) }
             }
         }
         return true
@@ -291,39 +356,24 @@ internal class ConnectionModule(context: Context) {
 
     private fun showDraftOutcome(outcome: ChangeOutcome) {
         val chat = preview.chat ?: return
-        preview = preview.copy(chat = chat.afterWrite(outcome),
+        preview = preview.copy(route = chat.afterWrite(outcome),
             draftEdit = preview.draftEdit.takeIf { outcome == ChangeOutcome.APPLIED })
-    }
-
-    private fun showInputOutcome(outcome: ChangeOutcome) {
-        val message = when (outcome) {
-            ChangeOutcome.APPLIED -> "Input injected. Check the pane for its effect."
-            ChangeOutcome.TARGET_UNAVAILABLE -> "Input rejected: the pane is no longer available for input."
-            ChangeOutcome.REJECTED -> "The bridge rejected input. No input was injected."
-            else -> return // Uncertainty is connection-wide; stale attempts have no detail result.
-        }
-        if (outcome == ChangeOutcome.TARGET_UNAVAILABLE) {
-            selection = null
-            preview = PanePreview(error = "Pane is no longer available. Select a window again.")
-        }
-        preview = preview.copy(inputFeedback = message)
     }
 
     private fun invalidate(forgetPane: Boolean = false) {
         epoch++
-        pendingTerminalInput = null
         polling?.cancel(false)
         polling = null
         if (forgetPane) clearPane() else {
             cancelDraftDispatch()
             selection = selection?.let {
                 val route = when (val previous = it.route) {
-                    PiPaneRoute.Terminal -> previous
-                    is PiPaneRoute.Chat -> PiPaneRoute.Chat(previous.instanceId)
+                    is PiPaneRoute.Chat -> PiPaneRoute.Chat(previous.instanceId, pause = previous.pause)
+                    PiPaneRoute.NoStructuredChat, PiPaneRoute.Exited -> previous
                 }
-                PaneSelection(it.target, it.revision, route)
+                PaneSelection(it.endpoint, it.target, it.revision, route)
             }
-            preview = PanePreview(selection, chat = selection?.route as? PiPaneRoute.Chat)
+            preview = PanePreview(selection, selection?.route)
         }
         useCase?.let {
             it.disconnect() // No I/O; invalidates even a currently blocked HTTP response.
@@ -362,57 +412,48 @@ internal class ConnectionModule(context: Context) {
     }
 
     private fun readPreview(token: Long, state: ConnectionState, chosen: PaneSelection) {
-        val endpoint = state.endpoint ?: return
         if (token != epoch || selection !== chosen) return
-        val route = chosen.route
+        val route = chosen.route as? PiPaneRoute.Chat ?: return
         if (!chosen.matches(state)) {
-            if (route is PiPaneRoute.Chat) {
-                val pause = if (route.pause == PiChatPause.UNCERTAIN) route.pause else PiChatPause.UNAVAILABLE
-                chosen.route = PiPaneRoute.Chat(route.instanceId, pause = pause)
-            }
+            chosen.route = route.unavailable()
             return
         }
         chosen.readStarted = true
-        if (route is PiPaneRoute.Chat) {
-            val result = transport.readPiChat(endpoint, chosen.target, route.instanceId)
-            if (token != epoch || selection !== chosen) return
-            val next = route.afterRead(result)
-            chosen.route = next
-            if (next is PiPaneRoute.Chat) {
-                main.post {
-                    if (token != epoch || !foreground || selection !== chosen || chosen.route !== next) return@post
-                    val previous = preview.draftEdit
-                    val pending = previous?.takeIf(next::accepts)
-                    if (pending == null) cancelDraftDispatch()
-                    val feedback = if (previous != null && pending == null && next.editableDraft != null &&
-                        preview.chat?.pause != PiChatPause.SYNCING) {
-                        "Phone edits were discarded. Review the current PC draft."
-                    } else null
-                    preview = preview.copy(chat = next, draftEdit = pending, inputFeedback = feedback,
-                        terminalControlsPending = false)
-                    render(state, null, mutating, preview)
-                }
-                return
-            }
-            main.post {
-                if (token != epoch || !foreground || selection !== chosen) return@post
-                cancelDraftDispatch()
-                preview = PanePreview(chosen)
-                render(state, null, mutating, preview)
-            }
-        }
+        val result = transport.readPiChat(chosen.endpoint, chosen.target, route.instanceId)
+        applyChatRead(token, state, chosen, route, result)
+    }
+
+    private fun applyChatRead(
+        token: Long,
+        state: ConnectionState,
+        chosen: PaneSelection,
+        route: PiPaneRoute.Chat,
+        result: PiChatRead,
+    ) {
         if (token != epoch || selection !== chosen) return
-        val result = transport.readPane(endpoint, chosen.target)
+        val next = route.afterRead(result)
+        chosen.route = next
         main.post {
-            if (token != epoch || !foreground || selection !== chosen) return@post
-            preview = when (result) {
-                is PaneRead.Captured -> preview.copy(text = result.text, error = null)
-                PaneRead.Failed -> preview.copy(text = null, error = "Cannot read this pane. Retrying while selected.")
-                PaneRead.TargetUnavailable -> {
-                    selection = null
-                    PanePreview(error = "Pane is no longer available. Select a window again.")
+            if (token != epoch || !foreground || selection !== chosen || chosen.route !== next) return@post
+            val chat = next as? PiPaneRoute.Chat
+            val available = chat?.snapshot
+            // Only a later read bound to this exact instance is evidence of appearance.
+            if (available != null && route.instanceId == available.instanceId) {
+                val conversation = PiConversation(chosen.endpoint, chosen.target, available.instanceId)
+                val attempt = pendingSends[conversation]?.attempt
+                if (attempt?.isSeenIn(available) == true) {
+                    pendingSends.remove(conversation)
+                    seenSend = SeenSend(conversation, attempt.draft.epoch)
                 }
             }
+            val previous = preview.draftEdit
+            val pending = if (chat == null) null else previous?.takeIf(chat::accepts)
+            if (pending == null) cancelDraftDispatch()
+            val feedback = if (previous != null && pending == null && chat?.editableDraft != null &&
+                preview.chat?.pause != PiChatPause.SYNCING) {
+                "Phone edits were discarded. Review the current PC draft."
+            } else null
+            preview = preview.copy(route = next, draftEdit = pending, draftFeedback = feedback)
             render(state, null, mutating, preview)
         }
     }
@@ -422,29 +463,28 @@ internal class ConnectionModule(context: Context) {
             if (connecting) it.copy(status = ConnectionStatus.CONNECTING) else it
         }
         main.post {
-            if (token == epoch && foreground) display(state, error, connecting)
+            if (token == epoch && foreground) display(state, error)
         }
     }
 
     private fun render(state: ConnectionState, error: String?, busy: Boolean, pane: PanePreview) {
-        listener?.invoke(state, error, busy, pane)
+        val conversation = pane.chat?.instanceId?.let { instance ->
+            pane.selection?.let { chosen -> PiConversation(chosen.endpoint, chosen.target, instance) }
+        }
+        val sendNotice = pendingSends[conversation]?.notice() ?: PiSendNotice.SeenInChat.takeIf {
+            conversation != null && seenSend?.conversation == conversation && seenSend?.epoch == pane.chat?.snapshot?.sendEpoch
+        }
+        listener?.invoke(state, error, busy, pane.copy(sending = pane.selection != null && pane.selection === sendingPane,
+            sendNotice = sendNotice))
     }
 
-    private fun display(state: ConnectionState, error: String? = null, connecting: Boolean = false) {
+    private fun display(state: ConnectionState, error: String? = null) {
         val chat = preview.chat
-        if (chat != null) {
-            val chosen = preview.selection
-            if (chosen?.matches(state) != true || state.needsReconciliation) {
-                cancelDraftDispatch()
-                val pause = if (state.needsReconciliation) PiChatPause.UNCERTAIN else PiChatPause.UNAVAILABLE
-                preview = preview.copy(chat = PiPaneRoute.Chat(chat.instanceId, pause = pause), draftEdit = null)
-            }
-        } else if (state.needsReconciliation && state.stale && state.status == ConnectionStatus.CONNECTED) {
-            // Uncertainty invalidates displayed pixels, not the target itself. Revalidate after the read.
-            preview = PanePreview(selection)
-        } else if (!connecting && selection?.let { !it.matches(state) } == true) {
-            selection = null
-            preview = PanePreview(error = "Pane is no longer available. Select a window again.")
+        if (chat != null && (preview.selection?.matches(state) != true || state.needsReconciliation)) {
+            cancelDraftDispatch()
+            val paused = if (state.needsReconciliation) PiPaneRoute.Chat(chat.instanceId, pause = PiChatPause.UNCERTAIN)
+                else chat.unavailable()
+            preview = preview.copy(route = paused, draftEdit = null)
         }
         render(state, error, mutating, preview)
     }

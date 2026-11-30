@@ -21,18 +21,16 @@ class ConnectionScreenTest {
 
     @Test fun savedEndpointReconnectsToAnOverviewForAnOlderBridge() = withApp { server, scenario ->
         connect(server)
-        awaitText("Workspace")
-        awaitText("This bridge does not report tmux windows. Update the bridge to use workspace controls.")
-        compose.onNodeWithText("1 window").assertDoesNotExist()
+        awaitText("Agents")
+        awaitText("This bridge does not report tmux windows. Update the PC bridge to open Pi chat.")
         compose.onNodeWithText("Refresh").assertDoesNotExist()
-        compose.onNodeWithText("0 windows").assertDoesNotExist()
         compose.onNodeWithText("Bridge revision: first").assertDoesNotExist()
         compose.onNodeWithText("Open shell").assertDoesNotExist()
         compose.onNodeWithText("Hostname or IP address").assertDoesNotExist()
 
         server.revision.set("after-recreation")
         scenario.recreate()
-        awaitText("Workspace")
+        awaitText("Agents")
         click("Connection")
         awaitText("Connected")
         awaitText("Bridge revision: after-recreation")
@@ -40,12 +38,12 @@ class ConnectionScreenTest {
         compose.onNode(hasSetTextAction() and hasText("Hostname or IP address")).assertTextContains("127.0.0.1")
         compose.onNode(hasSetTextAction() and hasText("Port")).assertTextContains(server.port.toString())
 
-        compose.onNodeWithContentDescription("Back to workspace").performClick()
-        awaitText("Workspace")
+        compose.onNodeWithContentDescription("Back to agents").performClick()
+        awaitText("Agents")
         click("Connection")
         click("Disconnect")
         awaitText("Disconnected")
-        compose.onNodeWithContentDescription("Back to workspace").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Back to agents").assertDoesNotExist()
         awaitText("Stale snapshot — not current PC state")
         compose.onNodeWithText("Bridge revision: after-recreation").assertExists()
     }
@@ -55,7 +53,7 @@ class ConnectionScreenTest {
         connect(server)
         awaitFailure()
         server.failing = false
-        awaitText("Workspace")
+        awaitText("Agents")
         click("Connection")
         awaitText("PC bridge")
         awaitText("Connected")
@@ -64,13 +62,13 @@ class ConnectionScreenTest {
         awaitFailure()
         server.failing = false
         awaitText("Connected")
-        compose.onNodeWithText("Workspace").assertDoesNotExist()
+        compose.onNodeWithText("Agents").assertDoesNotExist()
         scenario.recreate()
         awaitText("Connected")
-        compose.onNodeWithText("Workspace").assertDoesNotExist()
+        compose.onNodeWithText("Agents").assertDoesNotExist()
 
         click("Retry")
-        awaitText("Workspace")
+        awaitText("Agents")
     }
 
     private fun awaitFailure() = awaitText("This endpoint is not a compatible v1 bridge. Check the port and update or restart the PC bridge; then retry.")

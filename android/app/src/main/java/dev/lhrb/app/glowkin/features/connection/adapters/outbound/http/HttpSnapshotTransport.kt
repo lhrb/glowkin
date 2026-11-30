@@ -11,6 +11,8 @@ import java.net.HttpURLConnection
 import java.net.Proxy
 import java.net.URI
 
+private val PiSendEpoch = Regex("[0-9a-fA-F]{32}")
+
 class HttpSnapshotTransport(private val timeoutMillis: Int = 3000) : SnapshotTransportPort {
     init { require(timeoutMillis > 0) }
 
@@ -35,31 +37,21 @@ class HttpSnapshotTransport(private val timeoutMillis: Int = 3000) : SnapshotTra
         }
     }
 
-    fun openShell(endpoint: Endpoint, target: SessionTarget): ChangeOutcome {
-        val body = JSONObject().put("sessionId", target.id).put("generation", target.generation)
-        return mutate(endpoint, "/v1/workspace/open-shell", body)
-    }
-
-    fun sendInput(endpoint: Endpoint, target: PaneTarget, input: PaneInput): ChangeOutcome {
-        val variant = when (input) {
-            is PaneInput.Text -> JSONObject().put("text", input.value)
-            is PaneInput.Key -> JSONObject().put("key", input.wireName)
+    private fun mutate(endpoint: Endpoint, path: String, body: JSONObject): ChangeOutcome =
+        when (postMutation(endpoint, path, body)) {
+            204 -> ChangeOutcome.APPLIED
+            409 -> ChangeOutcome.TARGET_UNAVAILABLE
+            in 400..499 -> ChangeOutcome.REJECTED
+            else -> ChangeOutcome.UNCERTAIN
         }
-        return mutate(endpoint, "/v1/workspace/send-input", paneBody(target).put("input", variant))
-    }
 
-    private fun mutate(endpoint: Endpoint, path: String, body: JSONObject): ChangeOutcome {
+    private fun postMutation(endpoint: Endpoint, path: String, body: JSONObject): Int {
         val connection = connection(endpoint, path)
         try {
             connection.postJson(body.toString().toByteArray(Charsets.UTF_8))
-            return when (connection.responseCode) {
-                204 -> ChangeOutcome.APPLIED
-                409 -> ChangeOutcome.TARGET_UNAVAILABLE
-                in 400..499 -> ChangeOutcome.REJECTED
-                else -> ChangeOutcome.UNCERTAIN
-            }
+            return connection.responseCode
         } catch (_: IOException) {
-            return ChangeOutcome.UNCERTAIN
+            return -1
         } finally {
             connection.disconnect()
         }
@@ -68,30 +60,6 @@ class HttpSnapshotTransport(private val timeoutMillis: Int = 3000) : SnapshotTra
     private fun paneBody(target: PaneTarget): JSONObject =
         JSONObject().put("sessionId", target.session.id).put("generation", target.session.generation)
             .put("windowId", target.windowId).put("paneId", target.paneId)
-
-    fun readPane(endpoint: Endpoint, target: PaneTarget): PaneRead {
-        val body = paneBody(target).toString().toByteArray(Charsets.UTF_8)
-        val connection = connection(endpoint, "/v1/workspace/read-pane")
-        try {
-            connection.setRequestProperty("Accept", "text/plain")
-            connection.setRequestProperty("Cache-Control", "no-cache, no-store")
-            connection.postJson(body)
-            return when (connection.responseCode) {
-                200 -> {
-                    if (connection.contentType?.substringBefore(';')?.trim() != "text/plain") return PaneRead.Failed
-                    PaneRead.Captured(connection.inputStream.use { it.readBytesBounded() }.toString(Charsets.UTF_8))
-                }
-                409 -> PaneRead.TargetUnavailable
-                else -> PaneRead.Failed
-            }
-        } catch (_: IOException) {
-            return PaneRead.Failed
-        } catch (_: ConnectionFailure) {
-            return PaneRead.Failed
-        } finally {
-            connection.disconnect()
-        }
-    }
 
     internal fun readPiChat(endpoint: Endpoint, target: PaneTarget, instanceId: String?): PiChatRead {
         val body = paneBody(target).put("instanceId", instanceId).toString().toByteArray(Charsets.UTF_8)
@@ -123,9 +91,20 @@ class HttpSnapshotTransport(private val timeoutMillis: Int = 3000) : SnapshotTra
     }
 
     internal fun editPiDraft(endpoint: Endpoint, target: PaneTarget, bridgeRevision: String, edit: PiDraftEdit): ChangeOutcome =
-        mutate(endpoint, "/v1/workspace/edit-pi-draft", paneBody(target)
-            .put("instanceId", edit.basis.instanceId).put("draftRevision", edit.basis.revision)
-            .put("text", edit.text).put("bridgeRevision", bridgeRevision))
+        mutate(endpoint, "/v1/workspace/edit-pi-draft", draftBody(target, bridgeRevision, edit.basis, edit.text))
+
+    internal fun sendPiDraft(endpoint: Endpoint, target: PaneTarget, bridgeRevision: String, draft: PiSendDraft): PiSendOutcome =
+        when (postMutation(endpoint, "/v1/workspace/send-pi-draft", draftBody(target, bridgeRevision, draft.basis, draft.basis.text))) {
+            204 -> PiSendOutcome.HANDED_TO_PI
+            403 -> PiSendOutcome.INPUT_DISABLED
+            404 -> PiSendOutcome.UNSUPPORTED
+            409 -> PiSendOutcome.REJECTED
+            else -> PiSendOutcome.UNCERTAIN
+        }
+
+    private fun draftBody(target: PaneTarget, bridgeRevision: String, basis: PiDraftBasis, text: String): JSONObject =
+        paneBody(target).put("instanceId", basis.instanceId).put("draftRevision", basis.revision)
+            .put("text", text).put("bridgeRevision", bridgeRevision)
 
     private fun parsePiChat(body: String): PiChatSnapshot = JsonReader(StringReader(body)).use { reader ->
         reader.isLenient = false
@@ -139,6 +118,7 @@ class HttpSnapshotTransport(private val timeoutMillis: Int = 3000) : SnapshotTra
         var activity: PiActivity? = null
         var queued: Boolean? = null
         var inputEnabled: Boolean? = null
+        var sendEpoch: String? = null
         reader.readFields { field ->
             when (field) {
                 "instanceId" -> instanceId = reader.readString()
@@ -162,6 +142,7 @@ class HttpSnapshotTransport(private val timeoutMillis: Int = 3000) : SnapshotTra
                 }
                 "queued" -> queued = reader.nextBoolean()
                 "inputEnabled" -> inputEnabled = reader.nextBoolean()
+                "sendEpoch" -> sendEpoch = reader.readString().takeIf { it.matches(PiSendEpoch) } ?: invalidProtocol()
                 else -> reader.skipValue()
             }
         }
@@ -169,7 +150,7 @@ class HttpSnapshotTransport(private val timeoutMillis: Int = 3000) : SnapshotTra
         val conversation = messages ?: invalidProtocol()
         if (conversation.distinctBy { it.id }.size != conversation.size) invalidProtocol()
         PiChatSnapshot(requireId(instanceId), requireId(revision), draft, conversation, subagents,
-            activity ?: invalidProtocol(), queued ?: invalidProtocol(), inputEnabled ?: invalidProtocol())
+            activity ?: invalidProtocol(), queued ?: invalidProtocol(), inputEnabled ?: invalidProtocol(), sendEpoch)
     }
 
     private fun JsonReader.readChatMessage(): ChatMessage {
@@ -177,6 +158,7 @@ class HttpSnapshotTransport(private val timeoutMillis: Int = 3000) : SnapshotTra
         var role: ChatRole? = null
         var text: String? = null
         var tool: String? = null
+        var textComplete = true
         readFields { field ->
             when (field) {
                 "id" -> id = readString()
@@ -188,10 +170,11 @@ class HttpSnapshotTransport(private val timeoutMillis: Int = 3000) : SnapshotTra
                 }
                 "text" -> text = readString()
                 "tool" -> tool = readNullable { readString() }
+                "textComplete" -> textComplete = nextBoolean()
                 else -> skipValue()
             }
         }
-        return ChatMessage(requireId(id), role ?: invalidProtocol(), requireString(text), tool)
+        return ChatMessage(requireId(id), role ?: invalidProtocol(), requireString(text), tool, textComplete)
     }
 
     private inline fun <T> JsonReader.readNullable(read: JsonReader.() -> T): T? =
@@ -243,7 +226,7 @@ class HttpSnapshotTransport(private val timeoutMillis: Int = 3000) : SnapshotTra
                 var versionSeen = false
                 var revision: String? = null
                 var workspace: Workspace? = null
-                var paneInputEnabled: Boolean? = null
+                var paneInputEnabledSeen = false
                 reader.beginObject()
                 while (reader.hasNext()) {
                     when (reader.nextName()) {
@@ -262,10 +245,11 @@ class HttpSnapshotTransport(private val timeoutMillis: Int = 3000) : SnapshotTra
                             workspace = reader.readWorkspace()
                         }
                         "paneInputEnabled" -> {
-                            if (paneInputEnabled != null || reader.peek() != JsonToken.BOOLEAN) {
+                            if (paneInputEnabledSeen || reader.peek() != JsonToken.BOOLEAN) {
                                 throw ConnectionFailure(ConnectionError.PROTOCOL)
                             }
-                            paneInputEnabled = reader.nextBoolean()
+                            paneInputEnabledSeen = true
+                            reader.nextBoolean() // Validate the legacy v1 field without using it for chat.
                         }
                         else -> reader.skipValue()
                     }
@@ -274,7 +258,7 @@ class HttpSnapshotTransport(private val timeoutMillis: Int = 3000) : SnapshotTra
                 if (!versionSeen || revision.isNullOrEmpty() || reader.peek() != JsonToken.END_DOCUMENT) {
                     throw ConnectionFailure(ConnectionError.PROTOCOL)
                 }
-                return Snapshot(revision, workspace, paneInputEnabled == true)
+                return Snapshot(revision, workspace)
             }
         } catch (failure: ConnectionFailure) {
             throw failure

@@ -9,17 +9,20 @@ class PiChatTest {
     private val attached = PiPaneRoute.Chat(source.instanceId, source)
     private val edit = PiDraftEdit(attached.editableDraft!!, "phone")
 
-    @Test fun `only unbound unsupported and bound exit route to terminal`() {
+    @Test fun `unsupported requires setup and only a bound exit closes the chat`() {
         val probe = PiPaneRoute.Chat()
-        assertEquals(PiPaneRoute.Terminal, probe.afterRead(PiChatRead.Unsupported))
+        assertEquals(PiPaneRoute.NoStructuredChat, probe.afterRead(PiChatRead.Unsupported))
         assertEquals(source, (probe.afterRead(PiChatRead.Available(source)) as PiPaneRoute.Chat).snapshot)
-        assertTrue(probe.afterRead(PiChatRead.Exited) is PiPaneRoute.Chat)
-        assertTrue(probe.afterRead(PiChatRead.Unavailable) is PiPaneRoute.Chat)
-        assertEquals(PiPaneRoute.Terminal, attached.afterRead(PiChatRead.Exited))
+        for (result in listOf(PiChatRead.Exited, PiChatRead.Unavailable, PiChatRead.Conflict)) {
+            assertEquals(PiChatPause.UNAVAILABLE, (probe.afterRead(result) as PiPaneRoute.Chat).pause)
+        }
+        assertEquals(PiPaneRoute.Exited, attached.afterRead(PiChatRead.Exited))
         for (result in listOf(PiChatRead.Unsupported, PiChatRead.Unavailable, PiChatRead.Conflict,
             PiChatRead.Available(source.copy(instanceId = "pi-two")))) {
             val paused = attached.afterRead(result) as PiPaneRoute.Chat
             assertEquals(source.instanceId, paused.instanceId)
+            assertEquals(PiChatPause.UNAVAILABLE, paused.pause)
+            assertNull(paused.snapshot)
             assertNull(paused.editableDraft)
         }
     }

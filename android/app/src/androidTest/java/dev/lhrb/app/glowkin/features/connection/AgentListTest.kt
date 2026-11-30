@@ -16,98 +16,45 @@ import java.io.BufferedReader
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.SocketException
-import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicInteger
 
-class WorkspaceScreenTest {
+class AgentListTest {
     @get:Rule val compose = createEmptyComposeRule()
-
-    @Test fun lostOpenResponseIsNotReplayedAndManualRetryUsesReconciledSession() = withApp { server ->
-        compose.onNodeWithText("Connection").assertHasClickAction()
-        compose.onNodeWithText("Session: work").assertIsDisplayed()
-        compose.onNodeWithText("Preexisting editor").assertHasNoClickAction()
-        compose.onNodeWithText("No readable pane reported for this window.").assertIsDisplayed()
-        compose.onNodeWithText("Hostname or IP address").assertDoesNotExist()
-        compose.onNodeWithText("Bridge revision:", substring = true).assertDoesNotExist()
-
-        server.pcWindow = true
-        click("Refresh")
-        awaitWindow("PC terminal")
-
-        click("Open shell")
-        compose.waitUntil(timeoutMillis = 10_000) { server.failedReads.get() > 0 }
-        assertEquals(listOf(Target("\$0", "first-generation")), server.opens.toList())
-
-        val uncertainFeedback = compose.onNodeWithText(
-            "Open shell may have succeeded. Check the PC windows before trying again.",
-        )
-        val readsBefore = server.failedReads.get()
-        compose.waitUntil(timeoutMillis = 10_000) { server.failedReads.get() > readsBefore }
-        uncertainFeedback.performScrollTo().assertIsDisplayed()
-        compose.onNode(hasText("Open shell") and isEnabled()).assertDoesNotExist()
-        assertEquals("no POST before reconciliation", 1, server.opens.size)
-
-        server.reachable = true
-        awaitWindow("Recovered terminal")
-        uncertainFeedback.assertIsDisplayed()
-        assertEquals("reconciliation must not replay POST", 1, server.opens.size)
-        click("Open shell")
-        awaitWindow("Manually opened terminal")
-        compose.onNodeWithText("Shell window opened.").assertIsDisplayed()
-        assertEquals(
-            listOf(Target("\$0", "first-generation"), Target("\$1", "recovered-generation")),
-            server.opens.toList(),
-        )
-    }
-
-    @Test fun rejectedOpenIsNotUncertainAndDoesNotBlockAnotherExplicitAttempt() = withApp { server ->
-        server.rejectOpen = true
-        click("Open shell")
-        val rejected = "The bridge rejected Open shell. Check the bridge version and settings."
-        awaitWindow(rejected)
-        compose.onNodeWithText(rejected).assertIsDisplayed()
-        compose.onNodeWithText("Open shell may have succeeded.", substring = true).assertDoesNotExist()
-        compose.onNodeWithText("Shell window opened.").assertDoesNotExist()
-        compose.onNodeWithText("Open shell").assertIsEnabled().performClick()
-        compose.waitUntil(timeoutMillis = 10_000) { server.opens.size == 2 }
-        assertEquals(List(2) { Target("\$0", "first-generation") }, server.opens.toList())
-    }
 
     @Test fun windowRowsKeepBridgeOrderAndDescribeWhatCanOpen() = withApp(longList = true) {
         val list = compose.onNode(hasScrollToIndexAction())
         val order = listOf("Window before 9", "Window before 10", "Window before 11")
-        list.performScrollToNode(hasText(order.last()))
+        list.performScrollToNode(hasText(order.last())).performScrollToIndex(7)
         val tops = order.map { name ->
             compose.onNodeWithText(name).assertIsDisplayed().assertHasNoClickAction()
                 .getUnclippedBoundsInRoot().top
         }
         assertTrue(tops.zipWithNext().all { (before, after) -> before < after })
-        compose.onNodeWithText("Workspace").assertIsDisplayed()
+        compose.onNodeWithText("Agents").assertIsDisplayed()
         compose.onNodeWithText("Connection").assertIsDisplayed().assertHasClickAction()
 
         list.performScrollToNode(hasText("Readable work"))
-        val row = compose.onNode(hasText("Readable work") and hasText("Terminal output"))
+        val row = compose.onNodeWithText("Readable work")
         row.assertIsDisplayed().assertHasClickAction().performClick()
-        awaitWindow("Current pane contents") // Fixture accepts only the exact session/window/pane.
-        compose.onNodeWithText("Terminal output").assertIsDisplayed()
+        awaitWindow("Exact work chat") // Fixture accepts only the exact session/window/pane.
     }
 
-    @Test fun windowCountTracksCurrentInventoryIncludingUnreadableWindows() = withApp { server ->
-        awaitWindow("1 window")
+    @Test fun refreshShowsNewWindowsAndExplainsEmptyInventory() = withApp { server ->
+        compose.onNodeWithText("Choose a tmux window to check for Pi chat.").assertIsDisplayed()
+        compose.onNodeWithText("Preexisting editor").assertHasNoClickAction()
+        compose.onNodeWithText("No eligible pane. Run Pi in a single-pane window.").assertIsDisplayed()
+        compose.onNodeWithText("Open shell").assertDoesNotExist()
         server.pcWindow = true
         click("Refresh")
-        awaitWindow("2 windows")
-        compose.onNode(isHeading()).assertDoesNotExist()
+        awaitWindow("New PC window")
+        compose.onNodeWithText("New PC window").assertHasClickAction()
         server.pcWindow = false
-        click("Refresh")
-        awaitWindow("1 window")
         server.empty = true
         click("Refresh")
-        awaitWindow("0 windows")
-        compose.onNodeWithText("No windows reported for this session.").assertIsDisplayed()
+        awaitWindow("No tmux windows reported. Start Pi in a window on the PC.")
+        compose.onNodeWithText("Preexisting editor").assertDoesNotExist()
     }
 
     @Test fun groupsByExactFolderKeyAndMovesRowsWithoutChangingTheirTargets() = withApp(grouped = true) { server ->
@@ -118,7 +65,7 @@ class WorkspaceScreenTest {
 
         click("Preexisting editor")
         awaitWindow("Exact editor chat")
-        compose.onNodeWithContentDescription("Back to workspace").performClick()
+        compose.onNodeWithContentDescription("Back to agents").performClick()
 
         server.moved = true
         click("Refresh")
@@ -129,8 +76,7 @@ class WorkspaceScreenTest {
         }
         assertRowsInOrder("work (1)", "Preexisting editor", "work (2)", "Other editor", "Moving tests", "Ungrouped", "Split panes")
         click("Moving tests")
-        awaitWindow("Exact moving pane")
-        compose.onNodeWithText("Terminal output").assertIsDisplayed()
+        awaitWindow("Exact moving chat")
     }
 
     @Test fun retainsGroupedRowsWithoutClickActionsWhileWaitingForAFreshSnapshot() = withApp(grouped = true) { server ->
@@ -144,7 +90,6 @@ class WorkspaceScreenTest {
             for (name in listOf("Preexisting editor", "Moving tests", "Other editor", "Split panes")) {
                 compose.onNodeWithText(name).assertHasNoClickAction()
             }
-            compose.onNodeWithText("Open shell").assertIsNotEnabled()
         } finally {
             pending.countDown()
         }
@@ -156,7 +101,7 @@ class WorkspaceScreenTest {
 
     @Test fun nonReadyWorkspaceExplainsTheBlockerAndOnlyOffersRefresh() = withApp { server ->
         for ((status, notice) in listOf(
-            "no_session" to "Start a tmux session on the PC to see its windows here.",
+            "no_session" to "Start a tmux session on the PC and run Pi in a window.",
             "multiple_sessions" to "Glowkin supports one tmux session at a time. Manage sessions on the PC.",
             "unavailable" to "Cannot read tmux. Check that tmux and a session are running on the PC.",
         )) {
@@ -165,14 +110,12 @@ class WorkspaceScreenTest {
             awaitWindow(notice)
             compose.onNodeWithText(notice).assertIsDisplayed()
             compose.onNodeWithText("Open shell").assertDoesNotExist()
-            compose.onNodeWithText("0 windows").assertDoesNotExist()
             compose.onNodeWithText("Preexisting editor").assertDoesNotExist()
             compose.onNodeWithText("Refresh").assertIsEnabled()
         }
-        assertTrue(server.opens.isEmpty())
     }
 
-    @Test fun lastRowAndPaneStayBelowPersistentConnectionAction() = withApp(longList = true) {
+    @Test fun lastRowAndChatStayBelowPersistentConnectionAction() = withApp(longList = true) {
         val connection = compose.onNodeWithText("Connection")
         val list = compose.onNode(hasScrollToIndexAction())
         list.performScrollToNode(hasText("Window after 24"))
@@ -186,10 +129,10 @@ class WorkspaceScreenTest {
         list.performScrollToNode(hasText("Readable work"))
         val top = window.getUnclippedBoundsInRoot().top
         window.performClick()
-        awaitWindow("Current pane contents")
-        val terminal = compose.onNodeWithText("Terminal output").assertIsDisplayed()
-        assertTrue(terminal.getUnclippedBoundsInRoot().top >= barBottom)
-        compose.onNodeWithContentDescription("Back to workspace").performClick()
+        awaitWindow("Exact work chat")
+        val chat = compose.onNodeWithText("Exact work chat").assertIsDisplayed()
+        assertTrue(chat.getUnclippedBoundsInRoot().top >= barBottom)
+        compose.onNodeWithContentDescription("Back to agents").performClick()
         window.assertIsDisplayed()
         assertEquals(top, window.getUnclippedBoundsInRoot().top)
     }
@@ -202,13 +145,13 @@ class WorkspaceScreenTest {
         val top = window.getUnclippedBoundsInRoot().top
 
         window.performClick()
-        awaitWindow("Current pane contents")
+        awaitWindow("Exact work chat")
         compose.onNodeWithText(windowName).assertIsDisplayed()
-        compose.onNodeWithText("Workspace").assertDoesNotExist()
+        compose.onNodeWithText("Agents").assertDoesNotExist()
 
         pressBack()
-        compose.onNodeWithText("Workspace").assertIsDisplayed()
-        compose.onNodeWithText("Current pane contents").assertDoesNotExist()
+        compose.onNodeWithText("Agents").assertIsDisplayed()
+        compose.onNodeWithText("Exact work chat").assertDoesNotExist()
         window.assertIsDisplayed()
         assertEquals(top, window.getUnclippedBoundsInRoot().top)
     }
@@ -247,18 +190,12 @@ class WorkspaceScreenTest {
         }
     }
 
-    private data class Target(val sessionId: String, val generation: String)
-
     private class WorkspaceServer(private val longList: Boolean, private val grouped: Boolean) : AutoCloseable {
         @Volatile var moved = false
         @Volatile var snapshotGate: CountDownLatch? = null
         @Volatile var pcWindow = false
         @Volatile var empty = false
-        @Volatile var rejectOpen = false
         @Volatile var workspaceStatus = "ready"
-        @Volatile var reachable = true
-        val failedReads = AtomicInteger()
-        val opens = CopyOnWriteArrayList<Target>()
         private val server = ServerSocket(0, 10, InetAddress.getByName("127.0.0.1"))
         val port: Int get() = server.localPort
         private val executor = Executors.newSingleThreadExecutor()
@@ -275,52 +212,28 @@ class WorkspaceScreenTest {
                                 put(line.substringBefore(':').lowercase(), line.substringAfter(':').trim())
                             }
                         }
-                        val contentType = if (request == "POST /v1/workspace/read-pane HTTP/1.1") "text/plain" else "application/json"
                         val (status, body) = when (request) {
-                            "GET /v1/connection/snapshot HTTP/1.1" -> if (reachable) {
+                            "GET /v1/connection/snapshot HTTP/1.1" -> {
                                 snapshotGate?.await(8, TimeUnit.SECONDS)
                                 "200 OK" to snapshot()
-                            } else {
-                                failedReads.incrementAndGet()
-                                "503 Service Unavailable" to ""
-                            }
-                            "POST /v1/workspace/open-shell HTTP/1.1" -> {
-                                check(headers["content-type"]?.substringBefore(';') == "application/json")
-                                val json = JSONObject(reader.readBody(headers))
-                                val target = Target(json.getString("sessionId"), json.getString("generation"))
-                                val firstOpen = opens.isEmpty()
-                                opens.add(target)
-                                when {
-                                    rejectOpen -> "403 Forbidden" to ""
-                                    firstOpen -> {
-                                        reachable = false
-                                        // The bridge received the request, but the client sees no response.
-                                        return@use
-                                    }
-                                    else -> "204 No Content" to ""
-                                }
                             }
                             "POST /v1/workspace/read-pi-chat HTTP/1.1" -> {
                                 val json = JSONObject(reader.readBody(headers))
-                                if (grouped && json.targets(0)) {
-                                    "200 OK" to """{"instanceId":"pi","draftRevision":"d","draft":null,
-                                        "messages":[{"id":"m","role":"assistant","text":"Exact editor chat"}],
-                                        "subagents":null,"activity":"idle","queued":false,"inputEnabled":false}"""
-                                } else "404 Not Found" to ""
-                            }
-                            "POST /v1/workspace/read-pane HTTP/1.1" -> {
-                                val json = JSONObject(reader.readBody(headers))
-                                when {
-                                    longList && json.targets(25) -> "200 OK" to "Current pane contents"
-                                    grouped && json.targets(2) -> "200 OK" to "Exact moving pane"
-                                    else -> error("Unexpected pane target: $json")
+                                val text = when {
+                                    grouped && json.targets(0) -> "Exact editor chat"
+                                    grouped && json.targets(2) -> "Exact moving chat"
+                                    longList && json.targets(25) -> "Exact work chat"
+                                    else -> error("Unexpected chat target: $json")
                                 }
+                                "200 OK" to """{"instanceId":"pi","draftRevision":"d","draft":null,
+                                    "messages":[{"id":"m","role":"assistant","text":"$text"}],
+                                    "subagents":null,"activity":"idle","queued":false,"inputEnabled":false}"""
                             }
                             else -> error("Unexpected request: $request")
                         }
                         val payload = body.toByteArray()
                         client.getOutputStream().apply {
-                            write(("HTTP/1.1 $status\r\nContent-Type: $contentType\r\n" +
+                            write(("HTTP/1.1 $status\r\nContent-Type: application/json\r\n" +
                                 "Content-Length: ${payload.size}\r\nConnection: close\r\n\r\n").toByteArray())
                             write(payload)
                             flush()
@@ -351,28 +264,21 @@ class WorkspaceScreenTest {
             if (status != "ready") {
                 return """{"protocolVersion":1,"revision":"bridge","workspace":{"status":"$status"}}"""
             }
-            val (id, generation, windows) = if (opens.isEmpty() || rejectOpen) {
-                Triple("\$0", "first-generation", buildList {
-                    if (!empty) add("Preexisting editor")
-                    if (pcWindow) add("PC terminal")
-                    if (longList) {
-                        repeat(24) { add("Window before ${it + 1}") }
-                        add("Readable work")
-                        repeat(24) { add("Window after ${it + 1}") }
-                    }
-                })
-            } else {
-                Triple("\$1", "recovered-generation", buildList {
-                    add("Recovered terminal")
-                    if (opens.size > 1) add("Manually opened terminal")
-                })
+            val windows = buildList {
+                if (!empty) add("Preexisting editor")
+                if (pcWindow) add("New PC window")
+                if (longList) {
+                    repeat(24) { add("Window before ${it + 1}") }
+                    add("Readable work")
+                    repeat(24) { add("Window after ${it + 1}") }
+                }
             }
             val inventory = windows.mapIndexed { index, name ->
-                val pane = if (name == "Readable work") ",\"paneId\":\"%25\"" else ""
+                val pane = if (name == "Readable work" || name == "New PC window") ",\"paneId\":\"%$index\"" else ""
                 """{"id":"@$index","name":"$name"$pane}"""
             }
             return """{"protocolVersion":1,"revision":"bridge","workspace":{"status":"ready",
-                "session":{"id":"$id","name":"work","generation":"$generation",
+                "session":{"id":"${'$'}0","name":"work","generation":"first-generation",
                 "windows":[${inventory.joinToString()}]}}}"""
         }
 

@@ -5,7 +5,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
-    os::unix::{ffi::OsStrExt, fs::PermissionsExt},
+    os::unix::{ffi::OsStrExt, fs::DirBuilderExt, fs::PermissionsExt, net::UnixListener},
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::mpsc,
@@ -19,6 +19,8 @@ const SNAPSHOT: &str = "/v1/connection/snapshot";
 const OPEN_SHELL: &str = "/v1/workspace/open-shell";
 const READ_PANE: &str = "/v1/workspace/read-pane";
 const SEND_INPUT: &str = "/v1/workspace/send-input";
+const READ_PI_CHAT: &str = "/v1/workspace/read-pi-chat";
+const SEND_PI_DRAFT: &str = "/v1/workspace/send-pi-draft";
 const ENABLE_PANE_INPUT: &str = "--enable-pane-input";
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -35,6 +37,157 @@ fn snapshot_advertises_the_input_flag_as_a_boolean() {
         assert_eq!(status, 200);
         let snapshot: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(snapshot["paneInputEnabled"], enabled);
+    }
+}
+
+#[test]
+fn send_pi_draft_requires_input_and_exact_target_and_distinguishes_socket_outcomes() {
+    let tmux = Tmux::new();
+    tmux.run(&[
+        "new-session",
+        "-d",
+        "-s",
+        "work",
+        "-n",
+        "pi",
+        "/bin/sleep 300",
+    ]);
+    let bridge = Bridge::start_with_input(&tmux);
+    let snapshot: Value = serde_json::from_str(&bridge.request("GET", SNAPSHOT, "", "").1).unwrap();
+    let mut target = pane_target(&snapshot["workspace"], "pi");
+    let instance_id = uuid::Uuid::new_v4().simple().to_string();
+    target["instanceId"] = json!(instance_id);
+    let mut body = target.clone();
+    body["bridgeRevision"] = snapshot["revision"].clone();
+    body["draftRevision"] = json!("c".repeat(32));
+    body["text"] = json!("/skill:literal\nπ\t ");
+
+    let disabled = Bridge::start(&tmux);
+    assert_eq!(disabled.post_json(SEND_PI_DRAFT, &body).0, 403);
+    let mut invalid = body.clone();
+    invalid["text"] = json!("\n\t\u{feff} ");
+    assert_eq!(bridge.post_json(SEND_PI_DRAFT, &invalid).0, 400);
+    invalid = body.clone();
+    invalid["bridgeRevision"] = json!("replaced bridge");
+    assert_eq!(bridge.post_json(SEND_PI_DRAFT, &invalid).0, 409);
+    assert_eq!(bridge.post_json(SEND_PI_DRAFT, &body).0, 409); // No exact instance.
+
+    let pane_id = target["paneId"].as_str().unwrap();
+    tmux.run(&[
+        "set-option",
+        "-p",
+        "-t",
+        pane_id,
+        "@glowkin-chat",
+        &format!("active:{instance_id}"),
+    ]);
+    assert_eq!(bridge.post_json(SEND_PI_DRAFT, &body).0, 503); // No socket.
+    invalid = body.clone();
+    invalid["instanceId"] = json!("b".repeat(32));
+    assert_eq!(bridge.post_json(SEND_PI_DRAFT, &invalid).0, 409);
+    invalid = body.clone();
+    invalid["paneId"] = json!("%99");
+    assert_eq!(bridge.post_json(SEND_PI_DRAFT, &invalid).0, 409);
+
+    let socket = PiSocket::bind(&instance_id);
+    for (reply, expected) in [
+        (Some(json!({"status":"unavailable"})), 404), // Legacy unknown operation.
+        (Some(json!({"status":"conflict"})), 409),
+        (Some(json!({"status":"blocked"})), 409),
+        (None, 503), // Outcome lost after reading the request, never retry.
+        (Some(json!({"status":"ok"})), 204),
+    ] {
+        let (status, seen) = thread::scope(|scope| {
+            let pi = scope.spawn(|| socket.reply_once(reply));
+            let (status, headers, response) = bridge.post_json(SEND_PI_DRAFT, &body);
+            assert_eq!(response, "");
+            assert!(headers.contains("cache-control: no-store\r\n"));
+            (status, pi.join().unwrap())
+        });
+        assert_eq!(status, expected);
+        let mut expected = body.clone();
+        expected.as_object_mut().unwrap().remove("bridgeRevision");
+        expected["op"] = json!("send");
+        assert_eq!(seen, expected);
+        assert_eq!(
+            socket.listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    let mut snapshot = json!({
+        "status":"ok", "instanceId":instance_id, "draftRevision":"c".repeat(32),
+        "draft":null, "activity":"idle", "queued":false, "subagents":null,
+        "messages":[{"id":"e0", "role":"user", "text":"summary"}]
+    });
+    for supported in [false, true] {
+        if supported {
+            snapshot["sendEpoch"] = json!("d".repeat(32));
+            snapshot["messages"][0]["textComplete"] = json!(false);
+        }
+        thread::scope(|scope| {
+            let pi = scope.spawn(|| socket.reply_once(Some(snapshot.clone())));
+            let (status, _, response) = bridge.post_json(READ_PI_CHAT, &target);
+            assert_eq!(status, 200);
+            let mut expected = snapshot.clone();
+            expected.as_object_mut().unwrap().remove("status");
+            expected["inputEnabled"] = json!(true);
+            assert_eq!(serde_json::from_str::<Value>(&response).unwrap(), expected);
+            let mut expected = target.clone();
+            expected["op"] = json!("read");
+            expected["includeSend"] = json!(true);
+            assert_eq!(pi.join().unwrap(), expected);
+        });
+    }
+}
+
+struct PiSocket {
+    listener: UnixListener,
+    path: PathBuf,
+}
+
+impl PiSocket {
+    fn bind(instance_id: &str) -> Self {
+        // Same guarded socket directory as the extension, with a unique test instance.
+        // SAFETY: geteuid has no arguments or memory preconditions.
+        let uid = unsafe { libc::geteuid() };
+        let dir = PathBuf::from(format!("/tmp/glowkin-chat-{uid}"));
+        if let Err(error) = fs::DirBuilder::new().mode(0o700).create(&dir) {
+            assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        }
+        let path = dir.join(format!("{instance_id}.sock"));
+        let listener = UnixListener::bind(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        Self { listener, path }
+    }
+
+    fn reply_once(&self, reply: Option<Value>) -> Value {
+        let deadline = Instant::now() + TIMEOUT;
+        let stream = loop {
+            match self.listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "bridge never connected to Pi");
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("Pi accept failed: {error}"),
+            }
+        };
+        stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut line = String::new();
+        stream.read_line(&mut line).unwrap();
+        if let Some(reply) = reply {
+            writeln!(stream.get_mut(), "{reply}").unwrap();
+        }
+        serde_json::from_str(&line).unwrap()
+    }
+}
+
+impl Drop for PiSocket {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
     }
 }
 
@@ -1800,6 +1953,19 @@ exec tmux -S "$GLOWKIN_TEST_SOCKET" "$@"
             SEND_INPUT,
             &format!(
                 "Content-Type: application/json\r\nContent-Length: {}\r\n{headers}",
+                body.len()
+            ),
+            &body,
+        )
+    }
+
+    fn post_json(&self, path: &str, body: &Value) -> (u16, String, String) {
+        let body = body.to_string();
+        self.raw_request(
+            "POST",
+            path,
+            &format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
                 body.len()
             ),
             &body,

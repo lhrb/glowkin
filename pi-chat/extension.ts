@@ -28,6 +28,7 @@ export default function (pi: ExtensionAPI) {
   let stopSocket: (() => void) | undefined;
   let release: ((exited: boolean) => Promise<void>) | undefined;
   let invalidateDraft: (() => void) | undefined;
+  let resetHistory: (() => void) | undefined;
   let compacting = false;
   let prompting = false;
   let live: Message | undefined;
@@ -35,12 +36,12 @@ export default function (pi: ExtensionAPI) {
   const ids = new WeakMap<AgentMessage, string>();
   const markSignal = () => { fromSignal = true; };
 
-  function* history(session: Session): Iterable<Message> {
+  function* history(session: Session, includeSend: boolean): Iterable<Message> {
     if (live) yield live;
     let entry = session.getLeafEntry();
     for (let scanned = 0; entry && scanned < 1024; scanned++) {
       if (entry.type === "message") {
-        const message = toMessage(ids.get(entry.message) ?? entry.id, entry.message);
+        const message = toMessage(ids.get(entry.message) ?? entry.id, entry.message, includeSend);
         if (message) yield message;
       }
       entry = entry.parentId === null ? undefined : session.getEntry(entry.parentId);
@@ -75,9 +76,10 @@ export default function (pi: ExtensionAPI) {
           // key repaints without replacing the editor or introducing UI text.
           ctx.ui.setStatus("glowkin-chat", undefined);
         },
+        send: (text) => pi.sendUserMessage(text, { expandPromptTemplates: false }),
         activity,
         queued: () => ctx.hasPendingMessages(),
-        history: () => history(ctx.sessionManager),
+        history: (includeSend) => history(ctx.sessionManager, includeSend),
         subagents: () => {
           try {
             return subagents?.listAgents().filter((agent) => agent.status === "running")
@@ -87,10 +89,29 @@ export default function (pi: ExtensionAPI) {
           }
         },
       });
+      let previousLeaf: string | null = null;
+      function checkAncestry() {
+        const session = ctx.sessionManager;
+        const leaf = session.getLeafId();
+        if (previousLeaf !== null && leaf !== previousLeaf) {
+          let entry = session.getLeafEntry();
+          // A preceding session_tree handler can await after Pi changes the
+          // branch. Do not expose that branch under an already observed epoch.
+          for (let scanned = 0; entry && entry.id !== previousLeaf && scanned < 1024; scanned++) {
+            entry = entry.parentId === null ? undefined : session.getEntry(entry.parentId);
+          }
+          if (entry?.id !== previousLeaf) chat.resetHistory();
+        }
+        previousLeaf = leaf;
+      }
       const close = await openEndpoint(directory, instanceId, async (request, connected) => {
-        if (request.instanceId !== instanceId || !sameTarget(request, target) || shutdown || fromSignal ||
-          !await pane.validate(target, marker) || !connected() || shutdown || fromSignal ||
-          ctx.sessionManager.getSessionId() !== sessionId || !pane.foreground(target)) return { status: "unavailable" };
+        const rejected = { status: request.op === "send" ? "conflict" : "unavailable" } as const;
+        if (request.instanceId !== instanceId || !sameTarget(request, target) || shutdown || fromSignal) return rejected;
+        const valid = await pane.validate(target, marker);
+        if (request.op === "send" && valid === undefined) throw new Error("Cannot verify Pi pane");
+        if (!valid || !connected() || shutdown || fromSignal ||
+          ctx.sessionManager.getSessionId() !== sessionId || !pane.foreground(target)) return rejected;
+        if (request.op === "send" || (request.op === "read" && request.includeSend)) checkAncestry();
         return chat.handle(request);
       });
       if (!close) return;
@@ -116,6 +137,10 @@ export default function (pi: ExtensionAPI) {
         return;
       }
       invalidateDraft = chat.invalidate;
+      resetHistory = () => {
+        previousLeaf = ctx.sessionManager.getLeafId();
+        chat.resetHistory();
+      };
       // Rotate the revision even if a PC edit is undone between two reads.
       stopInput = ctx.ui.onTerminalInput(() => {
         chat.invalidate();
@@ -134,7 +159,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_compact_failed", () => { compacting = false; invalidateDraft?.(); });
   pi.on("ui_prompt_start", () => { prompting = true; invalidateDraft?.(); });
   pi.on("ui_prompt_end", () => { prompting = false; invalidateDraft?.(); });
-  pi.on("session_tree", () => { live = undefined; liveId = undefined; invalidateDraft?.(); });
+  pi.on("session_tree", () => { live = undefined; liveId = undefined; resetHistory?.(); });
   pi.on("message_start", (event) => {
     if (event.message.role !== "assistant" || !invalidateDraft) return;
     live = undefined;

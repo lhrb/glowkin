@@ -6,6 +6,10 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -24,6 +28,9 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
+import dev.lhrb.app.glowkin.features.connection.PiSendNotice
 import dev.lhrb.app.glowkin.ui.theme.GlowkinTheme
 
 internal data class PiChatMessage(val id: String, val role: PiChatRole, val text: String, val tool: String? = null)
@@ -41,6 +48,12 @@ internal fun PiChatDetail(
     onDraftChange: (String) -> Unit,
     modifier: Modifier,
     syncingDraft: Boolean = false,
+    offersSend: Boolean = false,
+    sending: Boolean = false,
+    sendNotice: PiSendNotice? = null,
+    sendFeedback: String? = null,
+    onSend: (() -> Unit)? = null,
+    onStopTrackingSend: (() -> Unit)? = null,
 ) {
     val runningSubagents = subagents.orEmpty()
     // A zero-height end marker lets even a tall final entry scroll fully into view.
@@ -99,9 +112,81 @@ internal fun PiChatDetail(
             if (draft == null) {
                 Text("Draft unavailable. Send on PC.", style = MaterialTheme.typography.bodyMedium)
             } else {
-                PiDraftComposer(draft, canEdit, syncingDraft, onDraftChange)
+                PiDraftComposer(draft, canEdit, syncingDraft || sending, onDraftChange)
+                if (!offersSend && sendFeedback == null && sendNotice == null) {
+                    Text(if (canEdit) "Send on PC" else "Read-only draft. Send on PC.", style = MaterialTheme.typography.bodySmall)
+                }
             }
+            PiSendControls(offersSend, sending, sendNotice, sendFeedback, draft, onSend, onStopTrackingSend)
         }
+    }
+}
+
+@Composable
+internal fun PiSendControls(
+    offersSend: Boolean,
+    sending: Boolean,
+    notice: PiSendNotice?,
+    feedback: String?,
+    draft: String?,
+    onSend: (() -> Unit)?,
+    onStopTracking: (() -> Unit)?,
+) {
+    val attempt = (notice as? PiSendNotice.Unconfirmed)?.attempt
+    var reviewing by remember(attempt) { mutableStateOf(false) }
+    val status = when {
+        sending -> "Sending…"
+        notice == PiSendNotice.HandedToPi -> "Handed to Pi. Checking chat…"
+        notice == PiSendNotice.SeenInChat -> "Seen in chat"
+        attempt != null -> "Send unconfirmed"
+        else -> null
+    }
+    status?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+    feedback?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+    if (!sending && attempt != null) {
+        Button(onClick = { reviewing = true }) { Text("Review and resend") }
+        if (reviewing) {
+            val matches = draft == attempt.text
+            AlertDialog(
+                onDismissRequest = { reviewing = false },
+                properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+                title = { Text("Review unconfirmed send") },
+                text = {
+                    Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("This prompt may already have reached Pi. Resending may run it twice. Check the conversation before resending.")
+                        if (draft == null) {
+                            Text("The current PC draft is unavailable. Wait for it before resending.")
+                        } else if (!matches) {
+                            Text("The current PC draft is different. To resend, review it and enter the attempted text in Draft first.")
+                        } else if (onSend == null) {
+                            Text("Resend is unavailable until the current draft is synced and Pi is idle.")
+                        }
+                        Text("Stop tracking only clears this notice. It cannot undo anything in Pi. Sending this prompt later may duplicate it.")
+                        Text("Attempted text", style = MaterialTheme.typography.labelLarge)
+                        Text(attempt.text)
+                    }
+                },
+                confirmButton = {
+                    if (matches) {
+                        Button(onClick = {
+                            reviewing = false
+                            onSend?.invoke()
+                        }, enabled = onSend != null) { Text("Resend draft") }
+                    }
+                },
+                dismissButton = {
+                    Column(horizontalAlignment = Alignment.End) {
+                        TextButton(onClick = {
+                            reviewing = false
+                            onStopTracking?.invoke()
+                        }, enabled = onStopTracking != null) { Text("Stop tracking") }
+                        TextButton(onClick = { reviewing = false }) { Text("Back to draft") }
+                    }
+                },
+            )
+        }
+    } else if (offersSend && draft != null) {
+        Button(onClick = { onSend?.invoke() }, enabled = !sending && onSend != null) { Text("Send") }
     }
 }
 
@@ -203,6 +288,8 @@ private fun PiChatDetailPreview() {
                 queued = true,
                 onDraftChange = {},
                 modifier = Modifier,
+                offersSend = true,
+                onSend = {},
             )
         }
     }

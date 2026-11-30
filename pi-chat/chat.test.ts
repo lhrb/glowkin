@@ -16,23 +16,31 @@ function fixture() {
   let draft: string | null = "PC draft";
   let activity: Activity = "idle";
   let writes = 0;
+  let queued = false;
+  let onSend: () => void = () => {};
+  const sent: string[] = [];
   let messages: Message[] = [];
   const chat = createChat(instanceId, target, {
     getDraft: () => draft,
     setDraft: (text) => { draft = text; writes++; },
+    send: (text) => { sent.push(text); onSend(); },
     activity: () => activity,
-    queued: () => true,
+    queued: () => queued,
     history: () => messages,
     subagents: () => null,
   });
-  const read = () => {
-    const reply = chat.handle(request);
+  const read = (includeSend?: true) => {
+    const reply = chat.handle({ ...request, includeSend });
     assert.ok(reply.status === "ok" && "draftRevision" in reply);
     return reply;
   };
   return {
     chat, read,
     edit: (draftRevision: string, text = "phone draft") => chat.handle({ ...request, op: "edit", text, draftRevision }),
+    send: (draftRevision: string, text = "PC draft") => chat.handle({ ...request, op: "send", text, draftRevision }),
+    onSend: (value: () => void) => { onSend = value; },
+    setQueued: (value: boolean) => { queued = value; },
+    sent,
     setDraft: (value: string | null) => { draft = value; },
     setActivity: (value: Activity) => { activity = value; chat.invalidate(); },
     setMessages: (value: Message[]) => { messages = value; },
@@ -58,6 +66,7 @@ test("PC wins text changes and typing followed by undo; successful revisions can
 test("blocks during prompts/compaction and requires a fresh revision afterward", () => {
   const f = fixture();
   const initial = f.read().draftRevision;
+  f.setQueued(true);
   for (const activity of ["respond_on_pc", "compacting"] as const) {
     f.setActivity(activity);
     const snapshot = f.read();
@@ -91,12 +100,94 @@ test("draft and framing limits use UTF-8 bytes and reject invalid controls", () 
   assert.deepEqual(parseRequest(Buffer.from(JSON.stringify(payload))), payload);
   assert.equal(parseRequest(Buffer.alloc(REQUEST_LIMIT)), undefined);
   assert.equal(parseRequest(Buffer.from([0xc3])), undefined);
-  assert.equal(parseRequest(Buffer.from(JSON.stringify({ ...payload, op: "send" }))), undefined);
+  const send = { ...payload, op: "send" };
+  assert.deepEqual(parseRequest(Buffer.from(JSON.stringify(send))), send);
+  assert.equal(parseRequest(Buffer.from(JSON.stringify({ ...send, draftRevision: "bad" }))), undefined);
+  const extendedRead = { ...request, includeSend: true };
+  assert.deepEqual(parseRequest(Buffer.from(JSON.stringify(extendedRead))), extendedRead);
   assert.ok(supportsDraft("😀".repeat(4096)));
   assert.ok(!supportsDraft("😀".repeat(4096) + "a"));
   for (const char of ["\u0000", "\r", "\u0085", "\u2028", "\u2029", "\ud800"]) {
     assert.ok(!supportsDraft(char));
   }
+});
+
+test("sends exact literal draft and consumes its revision synchronously while Pi still reports idle", () => {
+  const f = fixture();
+  const text = "  /skill:fixture\nπ\t ";
+  f.setDraft(text);
+  const { draftRevision } = f.read();
+  assert.deepEqual(f.send(draftRevision, text.trim()), { status: "conflict" });
+  f.onSend(() => assert.deepEqual(f.send(draftRevision, text), { status: "conflict" }));
+  assert.deepEqual(f.send(draftRevision, text), { status: "ok" });
+  assert.deepEqual(f.send(draftRevision, text), { status: "conflict" });
+  assert.deepEqual(f.sent, [text]);
+  assert.equal(f.read().draft, "");
+  assert.equal(f.writes(), 1);
+});
+
+test("definitely rejects busy, blocked, queued, stale, blank or mismatched sends", () => {
+  const f = fixture();
+  const snapshot = f.read();
+  for (const change of [{ sessionId: "$5" }, { generation: "123-457" }, { windowId: "@5" }, { paneId: "%5" }, { instanceId: nonce() }]) {
+    assert.deepEqual(f.chat.handle({ ...request, op: "send", ...change, text: "PC draft", draftRevision: snapshot.draftRevision }),
+      { status: "conflict" });
+  }
+  for (const state of ["working", "respond_on_pc", "compacting"] as const) {
+    f.setActivity(state);
+    assert.deepEqual(f.send(f.read().draftRevision), { status: "blocked" });
+  }
+  f.setActivity("idle");
+  f.setQueued(true);
+  assert.deepEqual(f.send(f.read().draftRevision), { status: "blocked" });
+  f.setQueued(false);
+  f.setDraft("newer PC draft");
+  assert.deepEqual(f.send(snapshot.draftRevision), { status: "conflict" });
+  assert.deepEqual(f.send(f.read().draftRevision), { status: "conflict" });
+  assert.equal(f.read().draft, "newer PC draft");
+  for (const draft of [null, " \t\n", "😀".repeat(4097)]) {
+    f.setDraft(draft);
+    assert.deepEqual(f.send(f.read().draftRevision, draft ?? "PC draft"), { status: "blocked" });
+  }
+  assert.deepEqual(f.sent, []);
+  assert.equal(f.writes(), 0);
+});
+
+test("preserves the draft when handoff throws or changes the editor synchronously", () => {
+  const f = fixture();
+  const { draftRevision } = f.read();
+  f.onSend(() => { throw new Error("handoff outcome unknown"); });
+  assert.throws(() => f.send(draftRevision), /outcome unknown/);
+  assert.equal(f.read().draft, "PC draft");
+  assert.deepEqual(f.send(draftRevision), { status: "conflict" });
+  f.onSend(() => f.setDraft("newer PC draft"));
+  assert.deepEqual(f.send(f.read().draftRevision), { status: "ok" });
+  assert.equal(f.read().draft, "newer PC draft");
+  assert.equal(f.writes(), 0);
+});
+
+test("advertises send support on opt-in reads and invalidates revision and epoch on branch resets", () => {
+  const f = fixture();
+  assert.equal(f.read().sendEpoch, undefined);
+  const before = f.read(true);
+  assert.match(before.sendEpoch!, /^[a-f0-9]{32}$/);
+  f.chat.invalidate();
+  assert.equal(f.read(true).sendEpoch, before.sendEpoch);
+  const fresh = f.read(true);
+  f.chat.resetHistory();
+  assert.notEqual(f.read(true).sendEpoch, before.sendEpoch);
+  assert.deepEqual(f.send(fresh.draftRevision), { status: "conflict" });
+});
+
+test("opt-in reads retain long literal drafts but flag truncated and lossy user messages", () => {
+  const text = "a".repeat(16 * 1024 - 4) + "😀";
+  const user = (content: unknown) => ({ role: "user", content });
+  assert.deepEqual(toMessage("id", user([{ type: "text", text }]), true), { id: "id", role: "user", text });
+  assert.match(toMessage("id", user(text))!.text, /\[Truncated\]$/);
+  assert.equal(toMessage("id", user(text))!.textComplete, undefined);
+  for (const content of ["a".repeat(16 * 1024 + 1), "a\ud800", [
+    { type: "text", text: "a".repeat(16 * 1024) }, { type: "text", text: "additional" },
+  ]]) assert.equal(toMessage("id", user(content), true)!.textComplete, false);
 });
 
 test("bounds encoded history without truncating the draft or leaking non-text blocks", () => {
@@ -113,6 +204,21 @@ test("bounds encoded history without truncating the draft or leaking non-text bl
   assert.equal(reply.draft, draft);
   assert.equal(reply.subagents, null);
   assert.ok(Buffer.byteLength(JSON.stringify(reply)) + 1 <= RESPONSE_LIMIT);
+});
+
+test("opt-in history leaves room for the bridge's HTTP input capability", () => {
+  const f = fixture();
+  f.setDraft('"'.repeat(16 * 1024));
+  const base = Buffer.byteLength(JSON.stringify(f.read(true)));
+  const messages: Message[] = Array.from({ length: 3 }, (_, i) => ({ id: `${i}`, role: "tool", text: "\0".repeat(12 * 1024) }));
+  const last: Message = { id: "older", role: "assistant", text: "" };
+  const size = (message: Message) => Buffer.byteLength(JSON.stringify(message)) + 1;
+  const room = RESPONSE_LIMIT - base - messages.reduce((total, message) => total + size(message), 0) - size(last) - 1;
+  last.text = "\0".repeat(Math.floor(room / 6)) + "x".repeat(room % 6);
+  f.setMessages([...messages, last]);
+  const reply = f.read(true);
+  assert.equal(reply.messages.length, 3);
+  assert.ok(Buffer.byteLength(JSON.stringify({ ...reply, inputEnabled: false })) <= RESPONSE_LIMIT);
 });
 
 test("pane probe rejects stale generations, split panes, multiple sessions and wrong foreground", () => {
@@ -133,8 +239,9 @@ test("Unix endpoint is private and dispatches at most once per connection", asyn
   const directory = await mkdtemp(join(tmpdir(), "glowkin-chat-test-"));
   const path = join(directory, `${instanceId}.sock`);
   let calls = 0;
-  const close = await openEndpoint(directory, instanceId, async () => {
+  const close = await openEndpoint(directory, instanceId, async (request) => {
     calls++;
+    if (request.op === "send") throw new Error("handoff outcome unknown");
     return { status: "ok" };
   });
   assert.ok(close);
@@ -156,6 +263,9 @@ test("Unix endpoint is private and dispatches at most once per connection", asyn
     assert.equal(await exchange(line + line), '{"status":"unavailable"}\n');
     assert.equal(await exchange(Buffer.concat([Buffer.alloc(REQUEST_LIMIT, 32), Buffer.from("\n")])), '{"status":"unavailable"}\n');
     assert.equal(calls, 1);
+    const send = { ...request, op: "send", draftRevision: nonce(), text: "exact" };
+    assert.equal(await exchange(`${JSON.stringify(send)}\n`), "");
+    assert.equal(calls, 2);
   } finally {
     close();
     await rm(directory, { recursive: true, force: true });

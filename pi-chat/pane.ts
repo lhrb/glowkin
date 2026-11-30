@@ -62,11 +62,15 @@ export function tmuxPane(env: NodeJS.ProcessEnv) {
     }
   }
 
-  async function inspect(): Promise<Snapshot | undefined> {
-    const out = await run(["list-panes", "-a", "-F", [
+  function probe() {
+    return run(["list-panes", "-a", "-F", [
       "#{pid}-#{start_time}", "#{server_sessions}", "#{session_id}", "#{window_id}", "#{window_panes}",
       "#{pane_id}", "#{pane_tty}", "#{pane_dead}", "#{pane_in_mode}", "#{pane_input_off}", `#{${OPTION}}`,
     ].join("\t")]);
+  }
+
+  async function inspect(): Promise<Snapshot | undefined> {
+    const out = await probe();
     return out === undefined ? undefined : parsePaneList(out, pid!, paneId!);
   }
 
@@ -94,7 +98,9 @@ export function tmuxPane(env: NodeJS.ProcessEnv) {
     inspect,
     claim: (target: Snapshot, active: string) => ownsForeground(target.tty, true) && marker(target, target.marker, active, true),
     async validate(target: Snapshot, active: string) {
-      const current = await inspect();
+      const out = await probe();
+      if (out === undefined) return undefined;
+      const current = parsePaneList(out, pid!, paneId!);
       return current !== undefined && current.marker === active && current.tty === target.tty &&
         sameTarget(current, target) && current.editable;
     },

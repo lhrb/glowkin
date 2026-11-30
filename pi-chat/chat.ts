@@ -15,15 +15,19 @@ export interface Target {
 }
 
 export type Request = Target & { instanceId: string } & (
-  | { op: "read" }
-  | { op: "edit"; draftRevision: string; text: string }
+  | { op: "read"; includeSend?: true }
+  | ({ op: "edit" } & DraftMutation)
+  | ({ op: "send" } & DraftMutation)
 );
+
+type DraftMutation = { draftRevision: string; text: string };
 
 export interface Message {
   id: string;
   role: "user" | "assistant" | "tool";
   text: string;
   tool?: string;
+  textComplete?: false;
 }
 
 export type Activity = "idle" | "working" | "compacting" | "respond_on_pc";
@@ -32,6 +36,7 @@ export type Reply = { status: "ok" | "conflict" | "blocked" | "unavailable" } | 
   status: "ok";
   instanceId: string;
   draftRevision: string;
+  sendEpoch?: string;
   draft: string | null;
   messages: Message[];
   subagents: string[] | null;
@@ -63,9 +68,13 @@ export function parseRequest(line: Uint8Array): Request | undefined {
     if (!matches(sessionId, SESSION_ID) || !matches(generation, GENERATION) ||
       !matches(windowId, WINDOW_ID) || !matches(paneId, PANE_ID) || !matches(instanceId, INSTANCE_ID)) return;
     const target = { sessionId, generation, windowId, paneId, instanceId };
-    if (value.op === "read") return { ...target, op: "read" };
-    if (value.op === "edit" && matches(value.draftRevision, INSTANCE_ID) && supportsDraft(value.text)) {
-      return { ...target, op: "edit", draftRevision: value.draftRevision, text: value.text };
+    if (value.op === "read") {
+      // Older bridges reject unknown reply fields, so only opt-in reads get them.
+      return value.includeSend === true ? { ...target, op: "read", includeSend: true } : { ...target, op: "read" };
+    }
+    if ((value.op === "edit" || value.op === "send") &&
+      matches(value.draftRevision, INSTANCE_ID) && supportsDraft(value.text)) {
+      return { ...target, op: value.op, draftRevision: value.draftRevision, text: value.text };
     }
   } catch {
     // Don't report untrusted input in any diagnostics.
@@ -84,27 +93,52 @@ export function nonce(): string {
 export interface ChatPort {
   getDraft(): string | null;
   setDraft(text: string): void;
+  send(text: string): void;
   activity(): Activity;
   queued(): boolean;
-  history(): Iterable<Message>; // Newest first.
+  history(includeSend: boolean): Iterable<Message>; // Newest first.
   subagents(): string[] | null;
 }
 
 export function createChat(instanceId: string, target: Target, pi: ChatPort) {
   let draftRevision = nonce();
+  let sendEpoch = nonce();
   let lastDraft: string | null | undefined;
   function invalidate() {
     draftRevision = nonce();
   }
 
+  function resetHistory() {
+    sendEpoch = nonce();
+    invalidate();
+  }
+
   function handle(request: Request): Reply {
-    if (request.instanceId !== instanceId || !sameTarget(target, request)) return { status: "unavailable" };
+    if (request.instanceId !== instanceId || !sameTarget(target, request)) {
+      return { status: request.op === "send" ? "conflict" : "unavailable" };
+    }
     const activity = pi.activity();
     const candidate = pi.getDraft();
     const draft = supportsDraft(candidate) ? candidate : null;
     if (draft !== lastDraft) {
       lastDraft = draft;
       invalidate();
+    }
+    if (request.op === "send") {
+      if (activity !== "idle" || pi.queued() || draft === null || !request.text.trim()) {
+        return { status: "blocked" };
+      }
+      if (request.draftRevision !== draftRevision || request.text !== draft) return { status: "conflict" };
+      // Consume the revision before the fire-and-forget handoff. Pi can still
+      // report idle while preflight is running. Never clear from a later callback.
+      invalidate();
+      const consumed = draftRevision;
+      pi.send(draft);
+      if (draftRevision === consumed && pi.getDraft() === draft) {
+        pi.setDraft("");
+        lastDraft = "";
+      }
+      return { status: "ok" };
     }
     if (request.op === "edit") {
       if (activity === "compacting" || activity === "respond_on_pc" || draft === null || !supportsDraft(request.text)) {
@@ -119,12 +153,16 @@ export function createChat(instanceId: string, target: Target, pi: ChatPort) {
       return { status: "ok" };
     }
 
+    const includeSend = request.includeSend === true;
     const reply = {
       status: "ok" as const, instanceId, draftRevision, draft, activity,
+      ...(includeSend ? { sendEpoch } : {}),
       queued: pi.queued(), subagents: pi.subagents(), messages: [] as Message[],
     };
-    let remaining = RESPONSE_LIMIT - Buffer.byteLength(JSON.stringify(reply)) - 1;
-    for (const message of pi.history()) {
+    // Leave room for the bridge's HTTP-only capability on opted-in reads.
+    const httpOverhead = includeSend ? Buffer.byteLength(',"inputEnabled":false') : 0;
+    let remaining = RESPONSE_LIMIT - Buffer.byteLength(JSON.stringify(reply)) - httpOverhead - 1;
+    for (const message of pi.history(includeSend)) {
       remaining -= Buffer.byteLength(JSON.stringify(message)) + 1;
       if (remaining < 0) break;
       reply.messages.push(message);
@@ -133,29 +171,40 @@ export function createChat(instanceId: string, target: Target, pi: ChatPort) {
     reply.messages.reverse();
     return reply;
   }
-  return { handle, invalidate };
+  return { handle, invalidate, resetHistory };
 }
 
 export function boundedText(text: string, limit = TEXT_LIMIT): string {
   return text.slice(0, limit).replace(/\p{Cs}/gu, "\ufffd") + (text.length > limit ? "\n[Truncated]" : "");
 }
 
-export function toMessage(id: string, message: { role: string; content?: unknown; toolName?: string }): Message | undefined {
+export function toMessage(id: string, message: { role: string; content?: unknown; toolName?: string }, includeSend = false): Message | undefined {
   const role = message.role === "toolResult" ? "tool" : message.role;
   if (role !== "user" && role !== "assistant" && role !== "tool") return;
+  const confirmable = includeSend && role === "user";
+  const limit = confirmable ? DRAFT_LIMIT : TEXT_LIMIT;
+  let incomplete = false;
+  function project(value: string, remaining: number) {
+    if (confirmable && (value.length > remaining || /\p{Cs}/u.test(value))) incomplete = true;
+    return boundedText(value, remaining);
+  }
   let text = "";
   if (typeof message.content === "string") {
-    text = boundedText(message.content);
+    text = project(message.content, limit);
   } else if (Array.isArray(message.content)) {
     for (const block of message.content) {
       if (block?.type !== "text" || typeof block.text !== "string" || block.text.length === 0) continue;
+      if (confirmable && text.length >= limit) {
+        if (!incomplete) text += "\n[Truncated]";
+        incomplete = true;
+        break;
+      }
       if (text) text += "\n";
-      text += boundedText(block.text, Math.max(0, TEXT_LIMIT - text.length));
-      if (text.length >= TEXT_LIMIT) break;
+      text += project(block.text, Math.max(0, limit - text.length));
+      if (text.length > limit || (!confirmable && text.length === limit)) break;
     }
   }
   if (!text && role !== "tool") return;
-  return role === "tool"
-    ? { id, role, text, tool: boundedText(message.toolName ?? "", 128) }
-    : { id, role, text };
+  if (role === "tool") return { id, role, text, tool: boundedText(message.toolName ?? "", 128) };
+  return incomplete ? { id, role, text, textComplete: false } : { id, role, text };
 }

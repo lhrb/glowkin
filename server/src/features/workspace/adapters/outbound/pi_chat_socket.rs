@@ -37,8 +37,14 @@ struct Request<'a> {
 #[derive(Serialize)]
 #[serde(tag = "op", rename_all = "lowercase", rename_all_fields = "camelCase")]
 enum Operation<'a> {
-    Read,
+    Read {
+        include_send: bool,
+    },
     Edit {
+        draft_revision: &'a str,
+        text: &'a str,
+    },
+    Send {
         draft_revision: &'a str,
         text: &'a str,
     },
@@ -55,6 +61,8 @@ enum ReadReply {
 pub(crate) struct ChatSnapshot {
     instance_id: String,
     draft_revision: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    send_epoch: Option<String>,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     draft: Option<String>,
     messages: Vec<ChatMessage>,
@@ -65,13 +73,15 @@ pub(crate) struct ChatSnapshot {
 }
 
 #[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ChatMessage {
     id: String,
     role: Role,
     text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text_complete: Option<bool>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -93,7 +103,7 @@ enum Activity {
 
 #[derive(Deserialize)]
 #[serde(tag = "status", rename_all = "lowercase", deny_unknown_fields)]
-enum EditReply {
+enum DraftReply {
     Ok {},
     Conflict {},
     Blocked {},
@@ -104,8 +114,13 @@ pub(super) async fn read(
     target: &PaneTarget,
     instance: PiInstanceId<'_>,
 ) -> Result<ChatSnapshot, PiChatError> {
-    let ReadReply::Ok(snapshot) = exchange(target, instance, Operation::Read).await?;
+    let ReadReply::Ok(snapshot) =
+        exchange(target, instance, Operation::Read { include_send: true }).await?;
     if snapshot.instance_id != instance.as_str()
+        || snapshot
+            .send_epoch
+            .as_deref()
+            .is_some_and(|epoch| PiInstanceId::new(epoch).is_none())
         || snapshot
             .draft
             .as_deref()
@@ -132,10 +147,34 @@ pub(super) async fn edit(
     )
     .await?
     {
-        EditReply::Ok {} => Ok(()),
-        EditReply::Conflict {} | EditReply::Blocked {} | EditReply::Unavailable {} => {
+        DraftReply::Ok {} => Ok(()),
+        DraftReply::Conflict {} | DraftReply::Blocked {} | DraftReply::Unavailable {} => {
             Err(PiChatError::Conflict)
         }
+    }
+}
+
+pub(super) async fn send(
+    target: &PaneTarget,
+    instance: PiInstanceId<'_>,
+    draft_revision: &str,
+    text: DraftText<'_>,
+) -> Result<(), PiChatError> {
+    match exchange(
+        target,
+        instance,
+        Operation::Send {
+            draft_revision,
+            text: text.as_str(),
+        },
+    )
+    .await?
+    {
+        DraftReply::Ok {} => Ok(()),
+        DraftReply::Conflict {} | DraftReply::Blocked {} => Err(PiChatError::Conflict),
+        // A legacy extension rejects unknown operations before dispatch. New
+        // extensions close without this reply when the outcome is uncertain.
+        DraftReply::Unavailable {} => Err(PiChatError::Unsupported),
     }
 }
 
@@ -297,13 +336,13 @@ mod tests {
         });
         let (result, seen) = timeout(DEADLINE, async {
             tokio::join!(
-                exchange_at::<EditReply>(&fixture.root, fixture.uid, &request),
+                exchange_at::<DraftReply>(&fixture.root, fixture.uid, &request),
                 fake_pi(fixture.bind(), b"{\"status\":\"ok\"}\n")
             )
         })
         .await
         .unwrap();
-        assert!(matches!(result, Ok(EditReply::Ok {})));
+        assert!(matches!(result, Ok(DraftReply::Ok {})));
         assert_eq!(
             seen,
             json!({
@@ -322,7 +361,7 @@ mod tests {
             "subagents":null,"activity":"respond_on_pc","queued":false,
         });
         let wire = format!("{response}\n");
-        let request = request(Operation::Read);
+        let request = request(Operation::Read { include_send: true });
         let (result, seen) = timeout(DEADLINE, async {
             tokio::join!(
                 exchange_at::<ReadReply>(&fixture.root, fixture.uid, &request),
@@ -333,7 +372,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             seen,
-            json!({"op":"read","sessionId":"$1","generation":"2-3","windowId":"@4","paneId":"%5","instanceId":ID})
+            json!({"op":"read","includeSend":true,"sessionId":"$1","generation":"2-3","windowId":"@4","paneId":"%5","instanceId":ID})
         );
         let ReadReply::Ok(snapshot) = result.unwrap();
         let actual = serde_json::to_value(snapshot).unwrap();
@@ -389,7 +428,7 @@ mod tests {
             });
             let (result, _) = timeout(DEADLINE, async {
                 tokio::join!(
-                    exchange_at::<EditReply>(&fixture.root, fixture.uid, &request),
+                    exchange_at::<DraftReply>(&fixture.root, fixture.uid, &request),
                     fake_pi(fixture.bind(), reply)
                 )
             })

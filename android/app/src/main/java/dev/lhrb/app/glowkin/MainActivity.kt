@@ -23,6 +23,7 @@ import androidx.lifecycle.ViewModelProvider
 import dev.lhrb.app.glowkin.features.connection.ConnectionModule
 import dev.lhrb.app.glowkin.features.connection.ConnectionViewModel
 import dev.lhrb.app.glowkin.features.connection.PanePreview
+import dev.lhrb.app.glowkin.features.connection.PiSendNotice
 import dev.lhrb.app.glowkin.features.connection.domain.*
 import dev.lhrb.app.glowkin.ui.theme.GlowkinTheme
 
@@ -32,7 +33,6 @@ class MainActivity : ComponentActivity() {
     private var storageError by mutableStateOf<String?>(null)
     private var mutating by mutableStateOf(false)
     private var preview by mutableStateOf(PanePreview())
-    private var paneDraft by mutableStateOf("")
     private var previewProtected = false
     private var paneName by mutableStateOf<String?>(null)
     private var recovering by mutableStateOf(true)
@@ -59,8 +59,8 @@ class MainActivity : ComponentActivity() {
                 Scaffold(
                     modifier = Modifier.fillMaxSize().imePadding(),
                     topBar = {
-                        WorkspaceHeader(
-                            title = if (showConnection) "PC bridge" else selectedName ?: "Workspace",
+                        AppHeader(
+                            title = if (showConnection) "PC bridge" else selectedName ?: "Agents",
                             onBack = returnToOverview.takeIf { selectedName != null || canCloseConnection },
                             onConnection = if (showConnection) null else {
                                 {
@@ -72,6 +72,14 @@ class MainActivity : ComponentActivity() {
                     },
                 ) { padding ->
                     val modifier = Modifier.padding(padding).consumeWindowInsets(padding)
+                    val pane = preview
+                    val chat = pane.chat
+                    val snapshot = chat?.snapshot
+                    val chosen = pane.selection
+                    val reviewed = (pane.sendNotice as? PiSendNotice.Unconfirmed)?.attempt
+                    val stopTracking: (() -> Unit)? = if (chosen != null && reviewed != null && !mutating) {
+                        { connection.stopTrackingSend(chosen, reviewed) }
+                    } else null
                     when {
                         showConnection -> ConnectionScreen(
                             state, storageError, mutating,
@@ -90,13 +98,15 @@ class MainActivity : ComponentActivity() {
                             },
                             modifier = modifier,
                         )
-                        selectedName != null && preview.showsChat -> {
-                            val pane = preview
-                            val chat = pane.chat!!
-                            val snapshot = chat.snapshot
+                        selectedName != null && chat != null && snapshot != null -> {
                             val permit = pane.editablePiDraft(state)
-                            val messages = remember(snapshot?.messages) {
-                                snapshot?.messages.orEmpty().map {
+                            val sendable = pane.sendablePiDraft(state)
+                            val onSend: (() -> Unit)? = if (chosen != null && sendable != null && !mutating &&
+                                pane.sendNotice != PiSendNotice.HandedToPi && (reviewed == null || sendable.basis.text == reviewed.text)) {
+                                { connection.sendPiDraft(chosen, sendable, reviewed) }
+                            } else null
+                            val messages = remember(snapshot.messages) {
+                                snapshot.messages.map {
                                     val role = when (it.role) {
                                         ChatRole.USER -> PiChatRole.USER
                                         ChatRole.ASSISTANT -> PiChatRole.ASSISTANT
@@ -107,47 +117,39 @@ class MainActivity : ComponentActivity() {
                             }
                             PiChatDetail(
                                 messages = messages,
-                                subagents = snapshot?.subagents,
-                                draft = pane.draftEdit?.text ?: snapshot?.draft,
+                                subagents = snapshot.subagents,
+                                draft = pane.draftEdit?.text ?: snapshot.draft,
                                 canEdit = permit != null && !mutating,
                                 syncingDraft = chat.pause == PiChatPause.SYNCING,
-                                notice = chat.notice ?: pane.inputFeedback,
-                                queued = snapshot?.queued == true,
+                                notice = chat.notice ?: pane.draftFeedback,
+                                queued = snapshot.queued,
                                 onDraftChange = { text ->
-                                    val chosen = pane.selection
                                     if (chosen != null && permit != null) connection.editPiDraft(chosen, permit, text)
                                 },
                                 modifier = modifier,
+                                offersSend = pane.offersSend,
+                                sending = pane.sending,
+                                sendNotice = pane.sendNotice,
+                                sendFeedback = pane.sendFeedback ?: if (pane.offersSend && chat.pause == null &&
+                                    (snapshot.activity == PiActivity.WORKING || snapshot.queued)) "Send available when Pi is idle." else null,
+                                onSend = onSend,
+                                onStopTrackingSend = stopTracking,
                             )
                         }
-                        selectedName != null -> {
-                            val shown = state
-                            val pane = preview
-                            // A known terminal can show paused controls while the new selection still probes Pi.
-                            val displayState = if (pane.terminalControlsPending) shown.copy(needsReconciliation = true) else shown
-                            val displayPane = if (pane.terminalControlsPending) pane.copy(chat = null) else pane
-                            PaneDetail(
-                                displayState, displayPane, paneDraft, mutating,
-                                onDraft = { draft ->
-                                    if (pane.selection === preview.selection && preview.offersInput(state) && !mutating) {
-                                        paneDraft = draft
-                                    }
-                                },
-                                onInput = { input ->
-                                    val chosen = pane.selection
-                                    val currentDraft = input !is PaneInput.Text || input.value == paneDraft
-                                    val accepted = !pane.terminalControlsPending && chosen != null && currentDraft &&
-                                        connection.sendInput(shown, chosen, input)
-                                    if (accepted && input is PaneInput.Text) paneDraft = ""
-                                    accepted
-                                },
-                                modifier = modifier,
+                        selectedName != null -> AgentEntryStatus(pane.route, state.error, modifier) {
+                            PiSendControls(
+                                offersSend = false,
+                                sending = pane.sending,
+                                notice = pane.sendNotice,
+                                feedback = null,
+                                draft = null,
+                                onSend = null,
+                                onStopTracking = stopTracking,
                             )
                         }
-                        else -> SessionOverview(
+                        else -> AgentList(
                             state, mutating, storageError, listState,
                             onRefresh = connection::retry,
-                            onOpenShell = { connection.openShell(state) },
                             onSelectPane = { window, target ->
                                 if (connection.selectPane(state, target)) paneName = window.name
                             },
@@ -160,13 +162,11 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun renderConnection(current: ConnectionState, error: String?, busy: Boolean, pane: PanePreview) {
-        val offersInput = pane.offersInput(current)
-        if ((pane.chat != null || offersInput || pane.text?.isNotBlank() == true) && !previewProtected) {
-            // Protect drafts and previews before composition, even before the first pane read.
+        if (pane.selection != null && !previewProtected) {
+            // Protect chat and drafts before the first read reaches composition.
             window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
             previewProtected = true
         }
-        if (!offersInput || pane.selection !== preview.selection) paneDraft = ""
         state = current
         storageError = error
         mutating = busy
@@ -176,10 +176,7 @@ class MainActivity : ComponentActivity() {
                 recovering = false
                 if (reconnectRequested) closeConnectionPage()
             }
-            current.error != null && !pane.showsChat -> {
-                recovering = true
-                if (paneName != null) leaveDetail()
-            }
+            current.error != null && paneName == null -> recovering = true
         }
     }
 
@@ -191,7 +188,6 @@ class MainActivity : ComponentActivity() {
     private fun leaveDetail() {
         connection.clearPane()
         preview = PanePreview()
-        paneDraft = ""
         paneName = null
     }
 
@@ -206,13 +202,13 @@ class MainActivity : ComponentActivity() {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun WorkspaceHeader(title: String, onBack: (() -> Unit)?, onConnection: (() -> Unit)?) {
+private fun AppHeader(title: String, onBack: (() -> Unit)?, onConnection: (() -> Unit)?) {
     TopAppBar(
         title = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
         navigationIcon = {
             if (onBack != null) {
                 IconButton(onClick = onBack) {
-                    Icon(painterResource(R.drawable.ic_back), contentDescription = "Back to workspace")
+                    Icon(painterResource(R.drawable.ic_back), contentDescription = "Back to agents")
                 }
             }
         },
@@ -268,21 +264,50 @@ private fun ConnectionScreen(
             Text(if (state.stale) "Stale snapshot — not current PC state" else "Current bridge snapshot")
             Text("Bridge revision: ${it.revision}")
         }
-        Text("Disconnection does not stop PC work or confirm whether a command succeeded.")
-        Text("Unauthenticated HTTP PC control: use trusted networks only. Any reachable peer can read eligible panes on bridges that support pane reading. WLAN alone does not authorize peers. Restrict access with firewall or Tailscale policy; never expose publicly.")
+        Text("Disconnection does not stop PC work or confirm whether a send succeeded.")
+        Text("Use trusted networks only. The unauthenticated bridge lets any reachable peer read chat, drafts, and eligible panes. Enabling input also allows PC control. Restrict access with firewall or Tailscale policy; never expose publicly.")
     }
 }
 
 internal val ConnectionState.uncertainMessage: String?
-    get() = if (changeOutcome != ChangeOutcome.UNCERTAIN) null else when (changeKind) {
-        ChangeKind.OPEN_SHELL -> "Open shell may have succeeded. Check the PC windows before trying again."
-        ChangeKind.PANE_INPUT -> "Input may have been injected. Check the pane before trying again."
-        ChangeKind.PI_DRAFT -> "The Pi draft may have changed. Check it on the PC."
+    get() = "The Pi draft may have changed. Check it on the PC.".takeIf { changeOutcome == ChangeOutcome.UNCERTAIN }
+
+@Composable
+private fun AgentEntryStatus(
+    route: PiPaneRoute?,
+    error: ConnectionError?,
+    modifier: Modifier,
+    sendRecovery: @Composable () -> Unit,
+) {
+    val (title, detail) = when (route) {
+        PiPaneRoute.NoStructuredChat -> "No structured chat" to
+            "Start Pi with the pi-chat extension in this tmux window. If it is already loaded, update the PC bridge. Go back and select the window again."
+        PiPaneRoute.Exited -> "Pi exited" to
+            "This conversation has ended. Go back to choose a window."
+        is PiPaneRoute.Chat -> when (route.pause) {
+            PiChatPause.UNCERTAIN -> "Draft update uncertain" to "Check the draft on the PC. Waiting for a fresh Pi read."
+            PiChatPause.UNAVAILABLE -> "Pi conversation unavailable" to when (error) {
+                ConnectionError.UNREACHABLE -> "Cannot reach the PC bridge. Check Connection or go back to choose a window."
+                ConnectionError.PROTOCOL -> "Check or update the PC bridge in Connection, or go back to choose a window."
+                null -> "Checking only this target. Check Pi and the bridge on the PC, or go back to choose a window."
+            }
+            else -> "Checking for Pi…" to "Looking for structured chat in this window."
+        }
+        null -> "Checking for Pi…" to "Looking for structured chat in this window."
     }
+    Column(
+        modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(title, style = MaterialTheme.typography.titleMedium)
+        Text(detail, style = MaterialTheme.typography.bodyMedium)
+        if (route is PiPaneRoute.Chat) sendRecovery()
+    }
+}
 
 private val PiPaneRoute.Chat.notice: String?
     get() = when (pause) {
-        PiChatPause.UNAVAILABLE -> "Pi conversation unavailable. Retrying while this pane is open."
+        PiChatPause.UNAVAILABLE -> "Pi conversation unavailable"
         PiChatPause.CONFLICT -> "Pi changed on the PC. Waiting for the current draft."
         PiChatPause.SYNCING -> "Syncing draft…"
         PiChatPause.UNCERTAIN -> "Draft update uncertain. Waiting for a fresh Pi read."

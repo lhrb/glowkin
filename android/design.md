@@ -1,6 +1,6 @@
 # Glowkin Android design guide
 
-Design for the task, not the component catalog. Make the PC workspace easy to scan, keep routine status quiet, and make blockers and recovery easy to find.
+Design for the task, not the component catalog. Make the PC agent list easy to scan, keep routine status quiet, and make blockers and recovery easy to find.
 
 ## Design and handoff
 
@@ -10,21 +10,20 @@ For a new or substantially changed screen, hand off **goal → sketch/reading or
 
 There is no approved visual theme or screenshot reference. The current UI is not a visual standard; consult code only for behavior, state, and safety. Start implementation with stock Compose Material 3 and `GlowkinTheme`; neither decides the layout. Defer custom colors and mascot work. No palette decision is needed to proceed.
 
-## Worked example: Workspace
+## Worked example: Agent entry
 
-**Goal:** Find a tmux window and view its pane. Treat Workspace as a window switcher, not a dashboard.
+**Goal:** Find a candidate tmux window and open its Pi conversation. The inventory does not confirm Pi is running.
 
-**Reading order:** `Workspace title + secondary actions → inline notice when needed → window list`. The list is the focal point and gets most of the space. Start with names like `Editor`, `Tests`, and `Logs`. Keep session name, window count, and routine connection status out of the main reading path. Don’t repeat “Terminal output” on every row.
+**Reading order:** `List title and secondary actions → inline notice when needed → window list`. The list is the focal point. In chat, the conversation and shared draft take priority.
 
-**Interactions:** Tap anywhere on an eligible row to open its pane. Give an ineligible row a short reason and no tap action. Group routine **Refresh** and **Open shell** in one clearly labeled actions menu. Surface the relevant recovery action beside a blocker instead of making people look in the menu.
+**Interactions:** Tap an eligible row to check for Pi chat. Give an ineligible row a short reason without a tap action. Keep Connection available without competing with the list. Surface recovery next to the blocker.
 
 **State overrides:**
 
-- Put “Stale snapshot — not current PC state” directly above the retained list. Keep the names visible but don’t let stale rows open panes. Offer Refresh there when eligible, or direct users to Connection when reconnecting is needed.
-- Replace an absent or empty list with the reason and next step. Distinguish no snapshot (use Connection), an unsupported bridge (update it), no session (start one on the PC), multiple sessions (manage them on the PC), unreadable tmux (check it on the PC), and a session with no reported windows (check the session on the PC).
-- Preserve `paneTarget` and `shellTarget` eligibility and pending-action guards. Keep errors and recovery visible. Distinguish a stale snapshot from an uncertain action outcome: if Open shell may have succeeded, tell users to check the PC windows before retrying.
+- Keep stale rows visible but inactive. Distinguish missing inventory, no sessions, multiple sessions, unreadable tmux, and an empty session. Give each an actionable next step.
+- Show chat setup or bridge update guidance when structured chat is missing. Distinguish temporary unavailability from confirmed exit. An opened chat stays bound to the original pane and Pi instance. Never fall back to terminal output or raw input.
 
-**Component picks:** Use a title bar, a quiet actions menu, inline notice text, and a scrolling list with one row per window.
+**Component picks:** Use a title bar, inline notice text, and a scrolling list with one row per window.
 
 ## Implementation defaults
 
@@ -47,9 +46,9 @@ Use this table as a fallback **after** sketching, not as a screen recipe. Compos
 
 Open only the matching reference. Preserve the behavior, not the layout.
 
-- [Workspace overview][overview] and [connection state][state]: snapshot states, recovery, and row/action eligibility.
-- [Pane detail][pane]: scrollable monospace output, read-only or paused status, and separate **Insert text** and **Enter** actions. Inserting never submits.
-- [Connection screen and uncertain-outcome messages][activity]: label host and port, distinguish saving or replacing an endpoint from retrying the saved one, and tell users to check the PC before retrying an action that may have succeeded.
+- [Connection state][state]: snapshot states, recovery, and row eligibility.
+- [Pi chat][chat]: conversation, shared draft, and deliberate Send recovery without automatic replay.
+- [Connection screen][activity]: label host and port and distinguish saving or replacing an endpoint from retrying the saved one.
 
 ## Rendered acceptance and handoff
 
@@ -64,7 +63,6 @@ Report what was checked and name any unrun checks. Screenshots are optional hand
 
 [Material 3 components](https://developer.android.com/develop/ui/compose/components) · [Android content structure](https://developer.android.com/design/ui/mobile/guides/layout-and-content/content-structure) · [Compose accessibility defaults](https://developer.android.com/develop/ui/compose/accessibility/api-defaults)
 
-[overview]: app/src/main/java/dev/lhrb/app/glowkin/SessionOverview.kt
 [state]: app/src/main/java/dev/lhrb/app/glowkin/features/connection/domain/ConnectionUseCase.kt
 [activity]: app/src/main/java/dev/lhrb/app/glowkin/MainActivity.kt
-[pane]: app/src/main/java/dev/lhrb/app/glowkin/PaneDetail.kt
+[chat]: app/src/main/java/dev/lhrb/app/glowkin/PiChatDetail.kt

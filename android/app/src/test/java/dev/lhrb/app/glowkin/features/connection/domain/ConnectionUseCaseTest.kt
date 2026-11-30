@@ -247,15 +247,6 @@ class ConnectionUseCaseTest {
         assertEquals("reconciliation must not replay the uncertain change", 1, sends)
     }
 
-    @Test fun `literal input is one valid UTF-8 line and capped in bytes`() {
-        for (valid in listOf(" ", "π".repeat(128), "😀".repeat(64), "a".repeat(256))) {
-            assertTrue(PaneInput.Text.isValid(valid))
-        }
-        for (invalid in listOf("", "a".repeat(257), "π".repeat(129), "\n", "\u007f", "\u0085", "\u2028", "\u2029", "\ud800")) {
-            assertFalse(PaneInput.Text.isValid(invalid))
-        }
-    }
-
     @Test fun `held older read and failed newer read cannot reconcile uncertain delivery`() {
         val transport = FakeTransport()
         val connection = ConnectionUseCase(MemoryStore(Endpoint.parse("pc", 8787)), transport)

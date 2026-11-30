@@ -62,7 +62,6 @@ internal fun PiDraftComposer(draft: String, canEdit: Boolean, syncing: Boolean, 
             }
         },
     )
-    Text(if (canEdit) "Send on PC" else "Read-only draft. Send on PC.", style = typography.bodySmall)
 }
 
 // Compose's value-based fields expose draft values to semantic autofill even without hints.
