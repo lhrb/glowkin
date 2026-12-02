@@ -137,9 +137,9 @@ class PiDraftComposerTest {
     private fun showComposer(acceptEdits: Boolean = true) = compose.setContent {
         GlowkinTheme {
             Surface {
-                PiChatDetail(messages.value, null, draft.value, canEdit.value, null, false, {
-                    changes += it
-                    if (acceptEdits) draft.value = it
+                PiChatDetail(messages.value, null, draft.value, canEdit.value, null, false, { _, text ->
+                    changes += text
+                    if (acceptEdits) draft.value = text
                 }, Modifier, syncingDraft = syncing.value)
             }
         }

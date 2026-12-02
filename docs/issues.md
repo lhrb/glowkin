@@ -1,0 +1,2 @@
+- Keep the Android composer stationary during sync — deferred.
+- Investigate unavailable Gboard dictation — deferred.

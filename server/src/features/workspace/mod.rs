@@ -6,6 +6,7 @@ mod tmux;
 
 pub(crate) use pi_chat::{
     DraftText, PiChatError, PiInstanceId, edit_pi_draft, read_pi_chat, send_pi_draft,
+    stream_pi_draft,
 };
 pub(crate) use pi_chat_socket::{ChatSnapshot, REQUEST_LIMIT as CHAT_REQUEST_LIMIT};
 pub(crate) use tmux::Tmux;

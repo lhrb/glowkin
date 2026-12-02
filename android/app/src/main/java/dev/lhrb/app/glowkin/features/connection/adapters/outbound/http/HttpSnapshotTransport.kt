@@ -5,12 +5,16 @@ import android.util.JsonToken
 import dev.lhrb.app.glowkin.features.connection.domain.*
 import dev.lhrb.app.glowkin.features.connection.domain.ports.SnapshotTransportPort
 import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.StringReader
 import java.net.HttpURLConnection
 import java.net.Proxy
 import java.net.URI
 
+private const val DraftAck = "X-Glowkin-Draft-Revision"
+private val DraftId = Regex("[0-9a-f]{32}")
 private val PiSendEpoch = Regex("[0-9a-fA-F]{32}")
 
 class HttpSnapshotTransport(private val timeoutMillis: Int = 3000) : SnapshotTransportPort {
@@ -85,6 +89,100 @@ class HttpSnapshotTransport(private val timeoutMillis: Int = 3000) : SnapshotTra
             return PiChatRead.Unavailable
         } catch (_: IllegalStateException) {
             return PiChatRead.Unavailable
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    internal fun openDraftFeed(endpoint: Endpoint, target: PaneTarget, bridgeRevision: String, instanceId: String): DraftFeed {
+        val request = paneBody(target).put("instanceId", instanceId).put("bridgeRevision", bridgeRevision)
+        return DraftFeed(connection(endpoint, "/v1/workspace/stream-pi-draft"), request.toString().encodeToByteArray(), instanceId)
+    }
+
+    internal inner class DraftFeed(
+        private val connection: HttpURLConnection,
+        private val body: ByteArray,
+        private val instanceId: String,
+    ) {
+        @Volatile private var closed = false
+
+        fun close() {
+            closed = true
+            connection.disconnect()
+        }
+
+        /** Returns true only for an unsupported route, not a transient failure. */
+        fun read(accept: (PiDraftFrame) -> Unit): Boolean {
+            try {
+                if (closed) return false
+                connection.setRequestProperty("Accept", "application/x-ndjson")
+                connection.postJson(body)
+                if (connection.responseCode == 404) return true
+                if (connection.responseCode != 200 || connection.contentType != "application/x-ndjson") return false
+                BufferedInputStream(connection.inputStream).use { input ->
+                    var previous: PiDraftFrame? = null
+                    while (!closed) {
+                        val line = ByteArrayOutputStream()
+                        while (true) {
+                            val byte = input.read()
+                            if (byte == -1) return false
+                            if (byte == 10) break
+                            if (line.size() == 256 * 1024) invalidProtocol()
+                            line.write(byte)
+                        }
+                        previous = parseDraftFrame(line.toByteArray().decodeToString(throwOnInvalidSequence = true), instanceId, previous)
+                        if (!closed) accept(previous)
+                    }
+                }
+            } catch (_: IOException) {
+                // No replay; the caller must open a new baseline.
+            } catch (_: ConnectionFailure) {
+            } catch (_: IllegalStateException) {
+            } finally {
+                connection.disconnect()
+            }
+            return false
+        }
+    }
+
+    private fun parseDraftFrame(body: String, instance: String, previous: PiDraftFrame?): PiDraftFrame =
+        JsonReader(StringReader(body)).use { reader ->
+            var id: String? = null
+            var revision: String? = null
+            var editable: Boolean? = null
+            var sendable: Boolean? = null
+            var text = previous?.text
+            var textSeen = false
+            reader.readFields { field ->
+                when (field) {
+                    "instanceId" -> id = reader.readString()
+                    "draftRevision" -> revision = reader.readString()
+                    "editable" -> editable = reader.nextBoolean()
+                    "sendable" -> sendable = reader.nextBoolean()
+                    "draft" -> {
+                        textSeen = true
+                        text = reader.readNullable { readString() }
+                        if (text?.let(::isValidPiDraft) == false) invalidProtocol()
+                    }
+                    else -> invalidProtocol()
+                }
+            }
+            if (id != instance || revision?.matches(DraftId) != true || reader.peek() != JsonToken.END_DOCUMENT ||
+                (previous == null && !textSeen) || (text == null && (editable == true || sendable == true)) ||
+                (sendable == true && editable != true)) invalidProtocol()
+            PiDraftFrame(instance, checkNotNull(revision), text, editable ?: invalidProtocol(), sendable ?: invalidProtocol())
+        }
+
+    internal fun editLiveDraft(endpoint: Endpoint, target: PaneTarget, bridgeRevision: String, edit: PiDraftSync.Flight): String? {
+        val body = draftBody(target, bridgeRevision, edit.basis, edit.text).toString().encodeToByteArray()
+        val connection = connection(endpoint, "/v1/workspace/edit-pi-draft")
+        try {
+            connection.setRequestProperty(DraftAck, "1")
+            connection.postJson(body)
+            if (connection.responseCode != 204) return null
+            return connection.getHeaderField(DraftAck)?.takeIf(DraftId::matches)
+        } catch (_: IOException) {
+            return null
         } finally {
             connection.disconnect()
         }

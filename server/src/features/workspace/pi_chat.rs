@@ -1,6 +1,6 @@
 use super::{
     PaneTarget, Tmux,
-    pi_chat_socket::{self, ChatSnapshot},
+    pi_chat_socket::{self, ChatSnapshot, DraftStream},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -61,16 +61,27 @@ pub(crate) async fn read_pi_chat(
     pi_chat_socket::read(&target, instance).await
 }
 
+pub(crate) async fn stream_pi_draft(
+    tmux: &Tmux,
+    target: PaneTarget,
+    expected: PiInstanceId<'_>,
+) -> Result<DraftStream, PiChatError> {
+    let marker = tmux.pi_chat_marker(&target).await?;
+    let instance = active_instance(marker.as_deref(), Some(expected))?;
+    pi_chat_socket::subscribe(&target, instance).await
+}
+
 pub(crate) async fn edit_pi_draft(
     tmux: &Tmux,
     target: PaneTarget,
     expected: PiInstanceId<'_>,
     draft_revision: &str,
     text: DraftText<'_>,
-) -> Result<(), PiChatError> {
+    include_revision: bool,
+) -> Result<Option<String>, PiChatError> {
     let marker = tmux.pi_chat_marker(&target).await?;
     let instance = active_instance(marker.as_deref(), Some(expected))?;
-    pi_chat_socket::edit(&target, instance, draft_revision, text).await
+    pi_chat_socket::edit(&target, instance, draft_revision, text, include_revision).await
 }
 
 pub(crate) async fn send_pi_draft(

@@ -88,7 +88,7 @@ class PiToolResultTest {
     private fun show(messages: () -> List<PiChatMessage>) = compose.setContent {
         GlowkinTheme(dynamicColor = false) {
             Surface {
-                PiChatDetail(messages(), null, null, false, null, false, {}, Modifier.fillMaxSize())
+                PiChatDetail(messages(), null, null, false, null, false, { _, _ -> }, Modifier.fillMaxSize())
             }
         }
     }

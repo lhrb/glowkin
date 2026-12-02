@@ -16,7 +16,8 @@ export interface Target {
 
 export type Request = Target & { instanceId: string } & (
   | { op: "read"; includeSend?: true }
-  | ({ op: "edit" } & DraftMutation)
+  | { op: "subscribe" }
+  | ({ op: "edit"; includeRevision?: true } & DraftMutation)
   | ({ op: "send" } & DraftMutation)
 );
 
@@ -32,7 +33,15 @@ export interface Message {
 
 export type Activity = "idle" | "working" | "compacting" | "respond_on_pc";
 
-export type Reply = { status: "ok" | "conflict" | "blocked" | "unavailable" } | {
+export interface DraftFrame {
+  instanceId: string;
+  draftRevision: string;
+  editable: boolean;
+  sendable: boolean;
+  draft?: string | null;
+}
+
+export type Reply = { status: "ok"; draftRevision: string } | { status: "ok" | "conflict" | "blocked" | "unavailable" } | {
   status: "ok";
   instanceId: string;
   draftRevision: string;
@@ -72,9 +81,12 @@ export function parseRequest(line: Uint8Array): Request | undefined {
       // Older bridges reject unknown reply fields, so only opt-in reads get them.
       return value.includeSend === true ? { ...target, op: "read", includeSend: true } : { ...target, op: "read" };
     }
+    if (value.op === "subscribe") return { ...target, op: "subscribe" };
     if ((value.op === "edit" || value.op === "send") &&
       matches(value.draftRevision, INSTANCE_ID) && supportsDraft(value.text)) {
-      return { ...target, op: value.op, draftRevision: value.draftRevision, text: value.text };
+      const mutation = { ...target, draftRevision: value.draftRevision, text: value.text };
+      return value.op === "send" ? { ...mutation, op: "send" } :
+        { ...mutation, op: "edit", ...(value.includeRevision === true ? { includeRevision: true } : {}) };
     }
   } catch {
     // Don't report untrusted input in any diagnostics.
@@ -113,17 +125,31 @@ export function createChat(instanceId: string, target: Target, pi: ChatPort) {
     invalidate();
   }
 
-  function handle(request: Request): Reply {
-    if (request.instanceId !== instanceId || !sameTarget(target, request)) {
-      return { status: request.op === "send" ? "conflict" : "unavailable" };
-    }
-    const activity = pi.activity();
+  function readDraft() {
     const candidate = pi.getDraft();
     const draft = supportsDraft(candidate) ? candidate : null;
     if (draft !== lastDraft) {
       lastDraft = draft;
       invalidate();
     }
+    return draft;
+  }
+
+  function draftFrame(): Required<DraftFrame> {
+    const draft = readDraft();
+    const activity = pi.activity();
+    return { instanceId, draftRevision, draft,
+      editable: draft !== null && (activity === "idle" || activity === "working"),
+      sendable: !!draft?.trim() && activity === "idle" && !pi.queued(),
+    };
+  }
+
+  function handle(request: Exclude<Request, { op: "subscribe" }>): Reply {
+    if (request.instanceId !== instanceId || !sameTarget(target, request)) {
+      return { status: request.op === "send" ? "conflict" : "unavailable" };
+    }
+    const activity = pi.activity();
+    const draft = readDraft();
     if (request.op === "send") {
       if (activity !== "idle" || pi.queued() || draft === null || !request.text.trim()) {
         return { status: "blocked" };
@@ -150,7 +176,7 @@ export function createChat(instanceId: string, target: Target, pi: ChatPort) {
       invalidate();
       if (request.text !== draft) pi.setDraft(request.text);
       lastDraft = request.text;
-      return { status: "ok" };
+      return request.includeRevision ? { status: "ok", draftRevision } : { status: "ok" };
     }
 
     const includeSend = request.includeSend === true;
@@ -171,7 +197,7 @@ export function createChat(instanceId: string, target: Target, pi: ChatPort) {
     reply.messages.reverse();
     return reply;
   }
-  return { handle, invalidate, resetHistory };
+  return { handle, invalidate, resetHistory, draftFrame };
 }
 
 export function boundedText(text: string, limit = TEXT_LIMIT): string {

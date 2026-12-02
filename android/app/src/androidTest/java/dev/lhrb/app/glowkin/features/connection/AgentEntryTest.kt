@@ -1,6 +1,9 @@
 package dev.lhrb.app.glowkin.features.connection
 
 import android.content.Context
+import android.text.Spannable
+import android.view.inputmethod.BaseInputConnection
+import android.view.inputmethod.EditorInfo
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -19,10 +22,13 @@ import org.junit.Rule
 import org.junit.Test
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.net.Socket
+import java.io.IOException
 import java.net.SocketException
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 class AgentEntryTest {
     @get:Rule val compose = createEmptyComposeRule()
@@ -213,6 +219,7 @@ class AgentEntryTest {
         awaitText("Pi conversation unavailable")
         click("Review and resend")
         awaitText("Original attempt")
+        awaitText("The current PC draft is unavailable. Wait for it before resending.")
         compose.onNodeWithText("Resend draft").assertDoesNotExist()
         click("Stop tracking")
         compose.onNodeWithText("Send unconfirmed").assertDoesNotExist()
@@ -273,9 +280,9 @@ class AgentEntryTest {
         }
         val edit = checkNotNull(server.piEdits.poll(7, TimeUnit.SECONDS))
         assertEquals(prompt, edit.body.getString("text"))
-        assertEquals("r2", edit.body.getString("draftRevision"))
+        assertEquals(revision("r2"), edit.body.getString("draftRevision"))
         server.piChat = chat(prompt, "r3")
-        edit.reply("204 No Content")
+        edit.reply("204 No Content", revision("r3"))
         compose.waitUntil(timeoutMillis = 8_000) { server.chatReadCount >= 4 }
         backToAgents()
         click("Pane A")
@@ -285,7 +292,7 @@ class AgentEntryTest {
         assertEquals(1, server.piSendCount)
         click("Resend draft")
         val retry = server.nextPiSend(prompt)
-        assertEquals("r3", retry.body.getString("draftRevision"))
+        assertEquals(revision("r3"), retry.body.getString("draftRevision"))
         server.piChat = chat("", "r4", listOf(chatUser("accepted", prompt)))
         retry.reply("503 Service Unavailable")
         awaitText("Seen in chat")
@@ -309,10 +316,10 @@ class AgentEntryTest {
         assertEquals(0, server.piEditCount)
         assertEquals(1, server.piSendCount)
         compose.onNodeWithText("Send").assertIsEnabled()
-        activity.onActivity { assertEquals("Different PC draft", findDraftEditor(it.window.decorView)!!.text.toString()) }
+        awaitDraft(activity, "Different PC draft")
         click("Send")
         val next = server.nextPiSend("Different PC draft")
-        assertEquals("r2", next.body.getString("draftRevision"))
+        assertEquals(revision("r2"), next.body.getString("draftRevision"))
         next.reply("409 Conflict")
         awaitText("Send rejected. Review the current Pi chat and draft.")
         compose.onNodeWithText("Send unconfirmed").assertDoesNotExist()
@@ -346,7 +353,7 @@ class AgentEntryTest {
         assertEquals("Latest phone edit", edit.body.getString("text"))
         compose.onNodeWithText("Send").assertIsNotEnabled()
         server.piChat = chat("Latest phone edit", "r2")
-        edit.reply("204 No Content")
+        edit.reply("204 No Content", revision("r2"))
         assertNull(server.piSends.poll(500, TimeUnit.MILLISECONDS))
     }
 
@@ -364,8 +371,79 @@ class AgentEntryTest {
         assertEquals(0, server.piSendCount)
     }
 
+    @Test fun liveDraftKeepsImeCompositionAndUsesFreshBaselineAfterStoppedForeground() = withApp { server, activity ->
+        server.piChat = chat("Start")
+        click("Pane A")
+        awaitText("Send")
+        val firstFeed = checkNotNull(server.feeds.poll(5, TimeUnit.SECONDS))
+        assertChatTarget(firstFeed, "%1", "pi")
+        assertEquals("bridge", firstFeed.getString("bridgeRevision"))
+        activity.onActivity {
+            val editor = findDraftEditor(it.window.decorView)!!
+            assertTrue(editor.requestFocus())
+            editor.setSelection(editor.length())
+            editor.onCreateInputConnection(EditorInfo())!!.setComposingText(" a", 1)
+        }
+        val first = checkNotNull(server.piEdits.poll(5, TimeUnit.SECONDS))
+        activity.onActivity {
+            val editor = findDraftEditor(it.window.decorView)!!
+            editor.onCreateInputConnection(EditorInfo())!!.setComposingText(" ab", 1)
+            editor.setSelection(6)
+        }
+        first.reply("204 No Content", revision("r2"))
+        server.piChat = chat("Start a", "r2")
+        val second = checkNotNull(server.piEdits.poll(5, TimeUnit.SECONDS))
+        assertEquals("Start ab", second.body.getString("text"))
+        assertEquals(revision("r2"), second.body.getString("draftRevision"))
+        activity.onActivity {
+            val editor = findDraftEditor(it.window.decorView)!!
+            assertEquals("Start ab", editor.text.toString())
+            assertTrue(editor.hasFocus())
+            assertEquals(6, editor.selectionStart)
+            assertTrue(BaseInputConnection.getComposingSpanStart(editor.text as Spannable) >= 0)
+        }
+
+        activity.moveToState(Lifecycle.State.CREATED)
+        second.reply("409 Conflict")
+        server.piChat = chat("Fresh PC", "r3")
+        compose.waitUntil(5_000) { server.activeFeeds.get() == 0 }
+        activity.moveToState(Lifecycle.State.RESUMED)
+        assertChatTarget(checkNotNull(server.feeds.poll(5, TimeUnit.SECONDS)), "%1", "pi")
+        awaitText("Phone draft not confirmed. Review the PC draft before applying it again.")
+        awaitText("Start ab")
+        awaitDraft(activity, "Fresh PC")
+        assertEquals(2, server.piEditCount)
+        assertEquals(0, server.piSendCount)
+        click("Dismiss phone draft")
+        compose.onNodeWithText("Phone draft not confirmed.", substring = true).assertDoesNotExist()
+    }
+
+    @Test fun oldBridgeReadsChatButNeverFallsBackToPhoneWrites() = withApp { server, activity ->
+        server.legacyDraft = true
+        server.piChat = chat("Old draft", messages = listOf(chatUser("old", "Read still works")))
+        click("Pane A")
+        awaitText("Read still works")
+        awaitText("Live draft unavailable. Update the PC bridge and Pi extension.")
+        activity.onActivity {
+            assertNull(findDraftEditor(it.window.decorView)!!.onCreateInputConnection(EditorInfo()))
+        }
+        compose.onNodeWithText("Send").assertDoesNotExist()
+        assertEquals(0, server.piEditCount)
+        assertEquals(0, server.piSendCount)
+    }
+
+    private fun awaitDraft(activity: ActivityScenario<MainActivity>, expected: String) {
+        compose.waitUntil(5_000) {
+            var actual: String? = null
+            activity.onActivity { actual = findDraftEditor(it.window.decorView)?.text?.toString() }
+            actual == expected
+        }
+    }
+
+    private fun revision(value: String): String = "%032x".format(value.removePrefix("r").toInt())
+
     private fun chat(draft: String, revision: String = "r1", messages: List<JSONObject> = emptyList()): JSONObject =
-        JSONObject().put("instanceId", "pi").put("draftRevision", revision).put("draft", draft)
+        JSONObject().put("instanceId", "pi").put("draftRevision", revision(revision)).put("draft", draft)
             .put("messages", JSONArray(messages)).put("subagents", JSONObject.NULL).put("activity", "idle")
             .put("queued", false).put("inputEnabled", true).put("sendEpoch", "a".repeat(32))
 
@@ -424,8 +502,8 @@ class AgentEntryTest {
     }
 
     private class Input(val body: JSONObject) {
-        val response = LinkedBlockingQueue<String>(1)
-        fun reply(status: String) { check(response.offer(status)) }
+        val response = LinkedBlockingQueue<Pair<String, String?>>(1)
+        fun reply(status: String, revision: String? = null) { check(response.offer(status to revision)) }
     }
 
     private inner class PaneServer(initialCapability: String?) : AutoCloseable {
@@ -443,6 +521,9 @@ class AgentEntryTest {
         @Volatile var piEditCount = 0
         val piSends = LinkedBlockingQueue<Input>()
         val piEdits = LinkedBlockingQueue<Input>()
+        val feeds = LinkedBlockingQueue<JSONObject>()
+        val activeFeeds = AtomicInteger()
+        @Volatile var legacyDraft = false
         @Volatile var failSnapshots = false
         @Volatile var snapshotRequests = 0
             private set
@@ -450,80 +531,134 @@ class AgentEntryTest {
         private val listener = ServerSocket(0, 10, InetAddress.getByName("127.0.0.1"))
         val port: Int get() = listener.localPort
         private val executor = Executors.newSingleThreadExecutor()
+        private val clients = Executors.newCachedThreadPool()
+        private val failures = LinkedBlockingQueue<Throwable>()
         private val worker = executor.submit {
             try {
                 while (!listener.isClosed) {
-                    listener.accept().use { client ->
-                        client.soTimeout = 3000
-                        val input = client.getInputStream().bufferedReader(Charsets.ISO_8859_1)
-                        val request = input.readLine()
-                        val headers = generateSequence { input.readLine()?.takeUnless(String::isEmpty) }
-                            .associate { it.substringBefore(':').lowercase() to it.substringAfter(':').trim() }
-                        var status = if (request.startsWith("GET ") && failSnapshots) "503 Unavailable" else "200 OK"
-                        fun body(): JSONObject = JSONObject(ByteArray(headers.getValue("content-length").toInt()) {
-                            input.read().also { check(it >= 0) }.toByte()
-                        }.toString(Charsets.UTF_8))
-                        val (type, text) = when (request) {
-                            "GET /v1/connection/snapshot HTTP/1.1" -> {
-                                snapshotRequests++
-                                "application/json" to snapshot()
-                            }
-                            "POST /v1/workspace/send-input HTTP/1.1" -> {
-                                body()
-                                inputCount++
-                                status = "204 No Content"
-                                "application/json" to ""
-                            }
-                            "POST /v1/workspace/open-shell HTTP/1.1" -> {
-                                body()
-                                openCount++
-                                status = "204 No Content"
-                                "application/json" to ""
-                            }
-                            "POST /v1/workspace/read-pi-chat HTTP/1.1" -> {
-                                val target = body()
-                                lastChatRead = target
-                                chatReadCount++
-                                val snapshot = if (holdChat) {
-                                    val read = Read(target, snapshotRequests)
-                                    reads.add(read)
-                                    read.response.poll(2500, TimeUnit.MILLISECONDS)
-                                } else piChat
-                                status = chatStatus ?: if (snapshot == null) "404 Not Found" else "200 OK"
-                                "application/json" to (snapshot?.toString() ?: "")
-                            }
-                            "POST /v1/workspace/send-pi-draft HTTP/1.1", "POST /v1/workspace/edit-pi-draft HTTP/1.1" -> {
-                                assertFalse(headers.containsKey("transfer-encoding"))
-                                assertEquals("application/json", headers["content-type"])
-                                val action = Input(body())
-                                if (request.contains("/send-pi-draft")) {
-                                    piSendCount++
-                                    piSends.add(action)
-                                } else {
-                                    piEditCount++
-                                    piEdits.add(action)
-                                }
-                                status = action.response.poll(5, TimeUnit.SECONDS) ?: "503 Fixture timeout"
-                                if (status == "drop") return@use
-                                "application/json" to ""
-                            }
-                            "POST /v1/workspace/read-pane HTTP/1.1" -> {
-                                body()
-                                captureCount++
-                                "text/plain; charset=utf-8" to "TERMINAL_ONLY_MARKER"
-                            }
-                            else -> error("Unexpected request: $request")
-                        }
-                        val bytes = text.toByteArray()
-                        client.getOutputStream().apply {
-                            write(("HTTP/1.1 $status\r\nContent-Type: $type\r\nContent-Length: ${bytes.size}\r\n" +
-                                "Cache-Control: no-store\r\nConnection: close\r\n\r\n").toByteArray())
-                            write(bytes)
-                        }
+                    val client = listener.accept()
+                    clients.execute {
+                        try { client.use(::serve) }
+                        catch (_: IOException) { /* Lifecycle changes cancel requests. */ }
+                        catch (failure: Throwable) { failures.add(failure) }
                     }
                 }
             } catch (failure: SocketException) {
                 if (!listener.isClosed) throw failure
+            }
+        }
+
+        private fun serve(client: Socket) {
+
+            client.soTimeout = 3000
+            val input = client.getInputStream().bufferedReader(Charsets.ISO_8859_1)
+            val request = input.readLine() ?: return
+            val headers = generateSequence { input.readLine()?.takeUnless(String::isEmpty) }
+                .associate { it.substringBefore(':').lowercase() to it.substringAfter(':').trim() }
+            var status = if (request.startsWith("GET ") && failSnapshots) "503 Unavailable" else "200 OK"
+            fun body(): JSONObject = JSONObject(ByteArray(headers.getValue("content-length").toInt()) {
+                input.read().also { check(it >= 0) }.toByte()
+            }.toString(Charsets.UTF_8))
+            var ack: String? = null
+            val (type, text) = when (request) {
+                "GET /v1/connection/snapshot HTTP/1.1" -> {
+                    snapshotRequests++
+                    "application/json" to snapshot()
+                }
+                "POST /v1/workspace/send-input HTTP/1.1" -> {
+                    body()
+                    inputCount++
+                    status = "204 No Content"
+                    "application/json" to ""
+                }
+                "POST /v1/workspace/open-shell HTTP/1.1" -> {
+                    body()
+                    openCount++
+                    status = "204 No Content"
+                    "application/json" to ""
+                }
+                "POST /v1/workspace/read-pi-chat HTTP/1.1" -> {
+                    val target = body()
+                    lastChatRead = target
+                    chatReadCount++
+                    val snapshot = if (holdChat) {
+                        val read = Read(target, snapshotRequests)
+                        reads.add(read)
+                        read.response.poll(2500, TimeUnit.MILLISECONDS)
+                    } else piChat
+                    status = chatStatus ?: if (snapshot == null) "404 Not Found" else "200 OK"
+                    "application/json" to (snapshot?.toString() ?: "")
+                }
+                "POST /v1/workspace/stream-pi-draft HTTP/1.1" -> {
+                    serveDraft(client, body())
+                    return
+                }
+                "POST /v1/workspace/send-pi-draft HTTP/1.1", "POST /v1/workspace/edit-pi-draft HTTP/1.1" -> {
+                    assertFalse(headers.containsKey("transfer-encoding"))
+                    assertEquals("application/json", headers["content-type"])
+                    val action = Input(body())
+                    if (request.contains("/send-pi-draft")) {
+                        piSendCount++
+                        piSends.add(action)
+                    } else {
+                        piEditCount++
+                        piEdits.add(action)
+                    }
+                    val response = action.response.poll(5, TimeUnit.SECONDS)
+                    status = response?.first ?: "503 Fixture timeout"
+                    ack = response?.second
+                    if (request.contains("/edit-pi-draft")) assertEquals("1", headers["x-glowkin-draft-revision"])
+                    if (status == "drop") return
+                    "application/json" to ""
+                }
+                "POST /v1/workspace/read-pane HTTP/1.1" -> {
+                    body()
+                    captureCount++
+                    "text/plain; charset=utf-8" to "TERMINAL_ONLY_MARKER"
+                }
+                else -> error("Unexpected request: $request")
+            }
+            val bytes = text.toByteArray()
+            client.getOutputStream().apply {
+                write(("HTTP/1.1 $status\r\nContent-Type: $type\r\nContent-Length: ${bytes.size}\r\n" +
+                    "Cache-Control: no-store\r\nConnection: close\r\n" +
+                    (ack?.let { "X-Glowkin-Draft-Revision: $it\r\n" } ?: "") + "\r\n").toByteArray())
+                write(bytes)
+            }
+        }
+
+        private fun serveDraft(client: Socket, target: JSONObject) {
+            feeds.add(target)
+            val output = client.getOutputStream()
+            if (legacyDraft) {
+                output.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                return
+            }
+            val initial = piChat
+            if (initial == null || chatStatus != null || initial.getString("instanceId") != target.getString("instanceId")) {
+                output.write("HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                return
+            }
+            activeFeeds.incrementAndGet()
+            try {
+                output.write("HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nConnection: close\r\n\r\n".toByteArray())
+                var previous: String? = null
+                while (!listener.isClosed && !failSnapshots && chatStatus == null && target.getString("bridgeRevision") == revision) {
+                    val chat = piChat ?: return
+                    if (chat.getString("instanceId") != target.getString("instanceId")) return
+                    val text = chat.getString("draft")
+                    val editable = chat.getBoolean("inputEnabled") && chat.getString("activity") in listOf("idle", "working")
+                    val frame = JSONObject().put("instanceId", chat.getString("instanceId"))
+                        .put("draftRevision", chat.getString("draftRevision")).put("editable", editable)
+                        .put("sendable", editable && text.isNotBlank() && chat.getString("activity") == "idle" && !chat.getBoolean("queued"))
+                    if (previous != text) frame.put("draft", text)
+                    previous = text
+                    output.write("$frame\n".toByteArray())
+                    output.flush()
+                    Thread.sleep(30)
+                }
+            } finally {
+                activeFeeds.decrementAndGet()
             }
         }
 
@@ -559,6 +694,9 @@ class AgentEntryTest {
                 worker.get(7, TimeUnit.SECONDS)
             } finally {
                 executor.shutdownNow()
+                clients.shutdown()
+                check(clients.awaitTermination(7, TimeUnit.SECONDS))
+                failures.peek()?.let { throw AssertionError("Fixture failed", it) }
             }
         }
     }

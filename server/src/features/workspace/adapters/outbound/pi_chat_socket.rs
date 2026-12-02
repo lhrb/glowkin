@@ -40,7 +40,10 @@ enum Operation<'a> {
     Read {
         include_send: bool,
     },
+    Subscribe,
     Edit {
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        include_revision: bool,
         draft_revision: &'a str,
         text: &'a str,
     },
@@ -101,6 +104,99 @@ enum Activity {
     RespondOnPc,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct DraftFrame {
+    instance_id: String,
+    draft_revision: String,
+    pub(crate) editable: bool,
+    pub(crate) sendable: bool,
+    #[serde(
+        default,
+        deserialize_with = "draft_delta",
+        skip_serializing_if = "Option::is_none"
+    )]
+    draft: Option<Option<String>>,
+}
+
+fn draft_delta<'de, D: serde::Deserializer<'de>>(
+    decoder: D,
+) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(decoder).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SubscriptionReply {
+    Frame(DraftFrame),
+    Rejected(SubscriptionRejection),
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "lowercase", deny_unknown_fields)]
+enum SubscriptionRejection {
+    Unavailable {}, // Older extensions reject the unknown operation.
+    Conflict {},
+}
+
+pub(crate) struct DraftStream {
+    stream: BufReader<UnixStream>,
+    instance: String,
+    has_draft: bool,
+}
+
+impl DraftStream {
+    pub(crate) async fn next(&mut self, initial: bool) -> Result<DraftFrame, PiChatError> {
+        let reply = timeout(DEADLINE, read_frame(&mut self.stream))
+            .await
+            .map_err(|_| PiChatError::Uncertain)??;
+        let frame = match reply {
+            SubscriptionReply::Frame(frame) => frame,
+            SubscriptionReply::Rejected(SubscriptionRejection::Unavailable {}) if initial => {
+                return Err(PiChatError::Unsupported);
+            }
+            SubscriptionReply::Rejected(SubscriptionRejection::Conflict {}) if initial => {
+                return Err(PiChatError::Conflict);
+            }
+            _ => return Err(PiChatError::Uncertain),
+        };
+        if frame.instance_id != self.instance
+            || PiInstanceId::new(&frame.draft_revision).is_none()
+            || (initial && frame.draft.is_none())
+            || frame
+                .draft
+                .as_ref()
+                .and_then(Option::as_deref)
+                .is_some_and(|text| DraftText::new(text).is_none())
+        {
+            return Err(PiChatError::Uncertain);
+        }
+        if let Some(draft) = &frame.draft {
+            self.has_draft = draft.is_some();
+        }
+        if (frame.editable && !self.has_draft) || (frame.sendable && !frame.editable) {
+            return Err(PiChatError::Uncertain);
+        }
+        Ok(frame)
+    }
+}
+
+pub(super) async fn subscribe(
+    target: &PaneTarget,
+    instance: PiInstanceId<'_>,
+) -> Result<DraftStream, PiChatError> {
+    let request = request(target, instance, Operation::Subscribe);
+    let (directory, uid) = socket_directory();
+    let stream = timeout(DEADLINE, connect_and_request(&directory, uid, &request))
+        .await
+        .map_err(|_| PiChatError::Uncertain)??;
+    Ok(DraftStream {
+        stream,
+        instance: instance.as_str().into(),
+        has_draft: false,
+    })
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "status", rename_all = "lowercase", deny_unknown_fields)]
 enum DraftReply {
@@ -131,24 +227,48 @@ pub(super) async fn read(
     Ok(snapshot)
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "lowercase", deny_unknown_fields)]
+enum EditReply {
+    Ok {
+        #[serde(rename = "draftRevision")]
+        draft_revision: Option<String>,
+    },
+    Conflict {},
+    Blocked {},
+    Unavailable {},
+}
+
 pub(super) async fn edit(
     target: &PaneTarget,
     instance: PiInstanceId<'_>,
     draft_revision: &str,
     text: DraftText<'_>,
-) -> Result<(), PiChatError> {
+    include_revision: bool,
+) -> Result<Option<String>, PiChatError> {
     match exchange(
         target,
         instance,
         Operation::Edit {
+            include_revision,
             draft_revision,
             text: text.as_str(),
         },
     )
     .await?
     {
-        DraftReply::Ok {} => Ok(()),
-        DraftReply::Conflict {} | DraftReply::Blocked {} | DraftReply::Unavailable {} => {
+        EditReply::Ok { draft_revision } => {
+            if include_revision
+                && draft_revision
+                    .as_deref()
+                    .and_then(PiInstanceId::new)
+                    .is_none()
+            {
+                return Err(PiChatError::Uncertain);
+            }
+            Ok(draft_revision)
+        }
+        EditReply::Conflict {} | EditReply::Blocked {} | EditReply::Unavailable {} => {
             Err(PiChatError::Conflict)
         }
     }
@@ -183,7 +303,19 @@ async fn exchange<T: DeserializeOwned>(
     instance: PiInstanceId<'_>,
     operation: Operation<'_>,
 ) -> Result<T, PiChatError> {
-    let request = Request {
+    let request = request(target, instance, operation);
+    let (directory, uid) = socket_directory();
+    timeout(DEADLINE, exchange_at(&directory, uid, &request))
+        .await
+        .map_err(|_| PiChatError::Uncertain)?
+}
+
+fn request<'a>(
+    target: &PaneTarget,
+    instance: PiInstanceId<'a>,
+    operation: Operation<'a>,
+) -> Request<'a> {
+    Request {
         operation,
         session_id: format!("${}", target.session.session_id),
         generation: format!(
@@ -193,13 +325,13 @@ async fn exchange<T: DeserializeOwned>(
         window_id: format!("@{}", target.window_id),
         pane_id: format!("%{}", target.pane_id),
         instance_id: instance.as_str(),
-    };
+    }
+}
+
+fn socket_directory() -> (PathBuf, u32) {
     // SAFETY: geteuid has no arguments or memory preconditions.
     let uid = unsafe { libc::geteuid() };
-    let directory = PathBuf::from(format!("/tmp/glowkin-chat-{uid}"));
-    timeout(DEADLINE, exchange_at(&directory, uid, &request))
-        .await
-        .map_err(|_| PiChatError::Uncertain)?
+    (PathBuf::from(format!("/tmp/glowkin-chat-{uid}")), uid)
 }
 
 async fn exchange_at<T: DeserializeOwned>(
@@ -207,6 +339,14 @@ async fn exchange_at<T: DeserializeOwned>(
     uid: u32,
     request: &Request<'_>,
 ) -> Result<T, PiChatError> {
+    read_frame(&mut connect_and_request(directory, uid, request).await?).await
+}
+
+async fn connect_and_request(
+    directory: &Path,
+    uid: u32,
+    request: &Request<'_>,
+) -> Result<BufReader<UnixStream>, PiChatError> {
     let mut bytes = serde_json::to_vec(request).map_err(|_| PiChatError::Uncertain)?;
     bytes.push(b'\n');
     if bytes.len() > REQUEST_LIMIT {
@@ -219,8 +359,14 @@ async fn exchange_at<T: DeserializeOwned>(
         .write_all(&bytes)
         .await
         .map_err(|_| PiChatError::Uncertain)?;
-    bytes.clear();
-    BufReader::new(stream)
+    Ok(BufReader::new(stream))
+}
+
+async fn read_frame<T: DeserializeOwned>(
+    stream: &mut BufReader<UnixStream>,
+) -> Result<T, PiChatError> {
+    let mut bytes = Vec::new();
+    stream
         .take((REPLY_LIMIT + 1) as u64)
         .read_until(b'\n', &mut bytes)
         .await
@@ -331,6 +477,7 @@ mod tests {
     async fn exchanges_one_edit_with_exact_identity_and_literal_draft() {
         let fixture = Fixture::new();
         let request = request(Operation::Edit {
+            include_revision: false,
             draft_revision: "13",
             text: "π\n\t",
         });
@@ -423,6 +570,7 @@ mod tests {
         ] {
             let fixture = Fixture::new();
             let request = request(Operation::Edit {
+                include_revision: false,
                 draft_revision: "1",
                 text: "",
             });

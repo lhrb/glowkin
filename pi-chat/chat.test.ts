@@ -3,6 +3,9 @@ import { mkdtemp, rm, stat } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { once } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
 import { createChat, nonce, parseRequest, REQUEST_LIMIT, RESPONSE_LIMIT, supportsDraft, toMessage, type Activity, type Message } from "./chat.ts";
 import { isForegroundProcStat, parsePaneList } from "./pane.ts";
@@ -31,7 +34,7 @@ function fixture() {
   });
   const read = (includeSend?: true) => {
     const reply = chat.handle({ ...request, includeSend });
-    assert.ok(reply.status === "ok" && "draftRevision" in reply);
+    assert.ok(reply.status === "ok" && "messages" in reply);
     return reply;
   };
   return {
@@ -267,6 +270,86 @@ test("Unix endpoint is private and dispatches at most once per connection", asyn
     assert.equal(await exchange(`${JSON.stringify(send)}\n`), "");
     assert.equal(calls, 2);
   } finally {
+    close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+
+test("real Unix subscription sends only changed editor text and leaves revision invalidation independent", { timeout: 3500 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "glowkin-chat-draft-"));
+  const path = join(directory, `${instanceId}.sock`);
+  const f = fixture();
+  let samples = 0;
+  let exactTarget = true;
+  const close = await openEndpoint(directory, instanceId, async (request) => {
+    if (request.op !== "subscribe") return f.chat.handle(request);
+    if (request.instanceId !== instanceId || request.paneId !== target.paneId) return { status: "conflict" };
+    return {
+      sample: () => { samples++; return exactTarget ? f.chat.draftFrame() : undefined; },
+      validate: async () => exactTarget,
+    };
+  });
+  assert.ok(close);
+  const clients: ReturnType<typeof createConnection>[] = [];
+  async function connect(data: object) {
+    const client = createConnection(path);
+    clients.push(client);
+    const lines = createInterface({ input: client })[Symbol.asyncIterator]();
+    await once(client, "connect");
+    client.write(`${JSON.stringify(data)}\n`);
+    return { client, lines };
+  }
+  async function next(lines: AsyncIterator<string>) {
+    const line = await lines.next();
+    assert.equal(line.done, false);
+    return JSON.parse(line.value!);
+  }
+  try {
+    assert.equal(samples, 0);
+    const rejected = await connect({ ...request, op: "subscribe", paneId: "%9" });
+    assert.deepEqual(await next(rejected.lines), { status: "conflict" });
+    assert.equal(samples, 0);
+
+    const live = await connect({ ...request, op: "subscribe" });
+    const initial = await next(live.lines);
+    assert.equal(initial.draft, "PC draft");
+    assert.equal(initial.editable, true);
+
+    f.chat.invalidate(); // Cursor movement or typing then undo: no new text.
+    const revisionOnly = await next(live.lines);
+    assert.notEqual(revisionOnly.draftRevision, initial.draftRevision);
+    assert.equal(Object.hasOwn(revisionOnly, "draft"), false);
+
+    async function edit(revision: string) {
+      const client = await connect({ ...request, op: "edit", draftRevision: revision, text: "phone\nπ", includeRevision: true });
+      return next(client.lines);
+    }
+    assert.deepEqual(await edit(initial.draftRevision), { status: "conflict" });
+    const ack = await edit(revisionOnly.draftRevision);
+    assert.equal(ack.status, "ok");
+    const echo = await next(live.lines);
+    assert.equal(echo.draftRevision, ack.draftRevision);
+    assert.equal(echo.draft, "phone\nπ");
+
+    f.setActivity("respond_on_pc");
+    const blocked = await next(live.lines);
+    assert.equal(blocked.editable, false);
+    assert.equal(Object.hasOwn(blocked, "draft"), false);
+    assert.deepEqual(await edit(blocked.draftRevision), { status: "blocked" });
+    f.setDraft(null);
+    const unavailable = await next(live.lines);
+    assert.equal(unavailable.draft, null);
+    assert.equal(f.writes(), 1);
+    assert.deepEqual(f.sent, []);
+
+    exactTarget = false;
+    assert.equal((await live.lines.next()).done, true);
+    const done = samples;
+    await delay(65);
+    assert.equal(samples, done, "closed subscriber must stop sampling");
+  } finally {
+    clients.forEach((client) => client.destroy());
     close();
     await rm(directory, { recursive: true, force: true });
   }

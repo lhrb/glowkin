@@ -8,6 +8,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
@@ -45,7 +46,7 @@ internal fun PiChatDetail(
     canEdit: Boolean,
     notice: String?,
     queued: Boolean,
-    onDraftChange: (String) -> Unit,
+    onDraftChange: (String, String) -> Unit,
     modifier: Modifier,
     syncingDraft: Boolean = false,
     offersSend: Boolean = false,
@@ -54,6 +55,10 @@ internal fun PiChatDetail(
     sendFeedback: String? = null,
     onSend: (() -> Unit)? = null,
     onStopTrackingSend: (() -> Unit)? = null,
+    pendingDraft: Boolean = false,
+    draftRecovery: String? = null,
+    onDiscardDraftRecovery: () -> Unit = {},
+    sendDraft: String? = draft,
 ) {
     val runningSubagents = subagents.orEmpty()
     // A zero-height end marker lets even a tall final entry scroll fully into view.
@@ -117,9 +122,21 @@ internal fun PiChatDetail(
                     Text(if (canEdit) "Send on PC" else "Read-only draft. Send on PC.", style = MaterialTheme.typography.bodySmall)
                 }
             }
-            PiSendControls(offersSend, sending, sendNotice, sendFeedback, draft, onSend, onStopTrackingSend)
+            if (pendingDraft) Text("Syncing draft…", style = MaterialTheme.typography.bodySmall)
+            if (draftRecovery != null) PiDraftRecovery(draftRecovery, onDiscardDraftRecovery)
+            PiSendControls(offersSend, sending, sendNotice, sendFeedback, sendDraft, onSend, onStopTrackingSend)
         }
     }
+}
+
+@Composable
+internal fun PiDraftRecovery(text: String, onDiscard: () -> Unit) {
+    Text("Phone draft not confirmed. Review the PC draft before applying it again.",
+        style = MaterialTheme.typography.bodyMedium)
+    SelectionContainer(Modifier.heightIn(max = 96.dp).verticalScroll(rememberScrollState())) {
+        Text(text.ifEmpty { "(Empty draft)" }, style = MaterialTheme.typography.bodyMedium)
+    }
+    TextButton(onClick = onDiscard) { Text("Dismiss phone draft") }
 }
 
 @Composable
@@ -286,7 +303,7 @@ private fun PiChatDetailPreview() {
                 canEdit = true,
                 notice = null,
                 queued = true,
-                onDraftChange = {},
+                onDraftChange = { _, _ -> },
                 modifier = Modifier,
                 offersSend = true,
                 onSend = {},

@@ -76,6 +76,8 @@ class MainActivity : ComponentActivity() {
                     val chat = pane.chat
                     val snapshot = chat?.snapshot
                     val chosen = pane.selection
+                    val recovery = pane.draft?.recovery
+                    val discardRecovery = { if (chosen != null) connection.discardDraftRecovery(chosen) }
                     val reviewed = (pane.sendNotice as? PiSendNotice.Unconfirmed)?.attempt
                     val stopTracking: (() -> Unit)? = if (chosen != null && reviewed != null && !mutating) {
                         { connection.stopTrackingSend(chosen, reviewed) }
@@ -99,7 +101,6 @@ class MainActivity : ComponentActivity() {
                             modifier = modifier,
                         )
                         selectedName != null && chat != null && snapshot != null -> {
-                            val permit = pane.editablePiDraft(state)
                             val sendable = pane.sendablePiDraft(state)
                             val onSend: (() -> Unit)? = if (chosen != null && sendable != null && !mutating &&
                                 pane.sendNotice != PiSendNotice.HandedToPi && (reviewed == null || sendable.basis.text == reviewed.text)) {
@@ -115,28 +116,40 @@ class MainActivity : ComponentActivity() {
                                     PiChatMessage(it.id, role, it.text, it.tool)
                                 }
                             }
-                            PiChatDetail(
-                                messages = messages,
-                                subagents = snapshot.subagents,
-                                draft = pane.draftEdit?.text ?: snapshot.draft,
-                                canEdit = permit != null && !mutating,
-                                syncingDraft = chat.pause == PiChatPause.SYNCING,
-                                notice = chat.notice ?: pane.draftFeedback,
-                                queued = snapshot.queued,
-                                onDraftChange = { text ->
-                                    if (chosen != null && permit != null) connection.editPiDraft(chosen, permit, text)
-                                },
-                                modifier = modifier,
-                                offersSend = pane.offersSend,
-                                sending = pane.sending,
-                                sendNotice = pane.sendNotice,
-                                sendFeedback = pane.sendFeedback ?: if (pane.offersSend && chat.pause == null &&
-                                    (snapshot.activity == PiActivity.WORKING || snapshot.queued)) "Send available when Pi is idle." else null,
-                                onSend = onSend,
-                                onStopTrackingSend = stopTracking,
-                            )
+                            key(chosen) {
+                                PiChatDetail(
+                                    messages = messages,
+                                    subagents = snapshot.subagents,
+                                    draft = if (pane.draft?.link == DraftLink.LIVE) pane.draft.text else snapshot.draft,
+                                    canEdit = pane.draft?.editable == true && !mutating,
+                                    notice = when (pane.draft?.link) {
+                                        DraftLink.UNSUPPORTED -> chat.notice ?: "Live draft unavailable. Update the PC bridge and Pi extension."
+                                        DraftLink.DISCONNECTED -> chat.notice ?: "Draft sync disconnected. Checking the same Pi draft…"
+                                        DraftLink.CONNECTING -> "Connecting draft sync…"
+                                        DraftLink.LIVE -> chat.notice
+                                        null -> chat.notice
+                                    },
+                                    pendingDraft = pane.draft?.pending != null,
+                                    draftRecovery = recovery,
+                                    onDiscardDraftRecovery = discardRecovery,
+                                    queued = snapshot.queued,
+                                    onDraftChange = { before, text ->
+                                        if (chosen != null) connection.editPiDraft(chosen, before, text)
+                                    },
+                                    modifier = modifier,
+                                    offersSend = pane.offersSend,
+                                    sendDraft = pane.draft?.frame?.text?.takeIf { pane.draft.link == DraftLink.LIVE && chat.pause == null },
+                                    sending = pane.sending,
+                                    sendNotice = pane.sendNotice,
+                                    sendFeedback = pane.sendFeedback ?: if (pane.offersSend && chat.pause == null &&
+                                        (snapshot.activity == PiActivity.WORKING || snapshot.queued)) "Send available when Pi is idle." else null,
+                                    onSend = onSend,
+                                    onStopTrackingSend = stopTracking,
+                                )
+                            }
                         }
                         selectedName != null -> AgentEntryStatus(pane.route, state.error, modifier) {
+                            if (recovery != null) PiDraftRecovery(recovery, discardRecovery)
                             PiSendControls(
                                 offersSend = false,
                                 sending = pane.sending,
@@ -277,7 +290,7 @@ private fun AgentEntryStatus(
     route: PiPaneRoute?,
     error: ConnectionError?,
     modifier: Modifier,
-    sendRecovery: @Composable () -> Unit,
+    recovery: @Composable () -> Unit,
 ) {
     val (title, detail) = when (route) {
         PiPaneRoute.NoStructuredChat -> "No structured chat" to
@@ -301,7 +314,7 @@ private fun AgentEntryStatus(
     ) {
         Text(title, style = MaterialTheme.typography.titleMedium)
         Text(detail, style = MaterialTheme.typography.bodyMedium)
-        if (route is PiPaneRoute.Chat) sendRecovery()
+        recovery()
     }
 }
 

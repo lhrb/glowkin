@@ -29,7 +29,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.widget.doAfterTextChanged
 
 @Composable
-internal fun PiDraftComposer(draft: String, canEdit: Boolean, syncing: Boolean, onDraftChange: (String) -> Unit) {
+internal fun PiDraftComposer(draft: String, canEdit: Boolean, syncing: Boolean, onDraftChange: (String, String) -> Unit) {
     val colors = MaterialTheme.colorScheme
     val typography = MaterialTheme.typography
     val padding = with(LocalDensity.current) { 12.dp.roundToPx() }
@@ -56,8 +56,8 @@ internal fun PiDraftComposer(draft: String, canEdit: Boolean, syncing: Boolean, 
             editor.setTextColor(colors.onSurface.toArgb())
             editor.highlightColor = colors.primary.copy(alpha = 0.3f).toArgb()
             editor.setTextSize(TypedValue.COMPLEX_UNIT_SP, typography.bodyLarge.fontSize.value)
-            if (canEdit) editor.onDraftChange = {
-                onDraftChange(it)
+            if (canEdit) editor.onDraftChange = { before, text ->
+                onDraftChange(before, text)
                 localEdits.intValue++
             }
         },
@@ -70,7 +70,8 @@ private class DraftEditor(context: Context) : EditText(context) {
         inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
         keyListener
     }
-    var onDraftChange: ((String) -> Unit)? = null
+    var onDraftChange: ((String, String) -> Unit)? = null
+    private var previousText = ""
     private var syncing = false
 
     init {
@@ -86,7 +87,11 @@ private class DraftEditor(context: Context) : EditText(context) {
             EditorInfo.IME_FLAG_NO_FULLSCREEN or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
         maxLines = 4
         background = null
-        doAfterTextChanged { onDraftChange?.invoke(it.toString()) }
+        doAfterTextChanged {
+            val before = previousText
+            previousText = it.toString()
+            onDraftChange?.invoke(before, previousText)
+        }
     }
 
     fun render(draft: String, canEdit: Boolean, syncing: Boolean) {

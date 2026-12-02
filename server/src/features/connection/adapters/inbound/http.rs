@@ -1,9 +1,10 @@
 use std::{convert::Infallible, io, sync::Arc, time::Duration};
 
-use http_body_util::{BodyExt, Full, Limited};
+use futures_util::stream;
+use http_body_util::{BodyExt, Full, Limited, StreamBody, combinators::UnsyncBoxBody};
 use hyper::{
     Method, Request, Response, StatusCode,
-    body::{Bytes, Incoming},
+    body::{Bytes, Frame, Incoming},
     header,
     server::conn::http1,
     service::service_fn,
@@ -11,13 +12,17 @@ use hyper::{
 use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::{net::TcpListener, time::timeout};
+use tokio::{
+    net::TcpListener,
+    sync::{Notify, Semaphore},
+    time::timeout,
+};
 
 use super::domain::Snapshot;
 use crate::features::workspace::{
     CHAT_REQUEST_LIMIT, ChatSnapshot, DraftText, InputError, LiteralText, OpenError, PaneInput,
     PaneInputCommand, PaneKey, PaneTarget, PiChatError, PiInstanceId, ReadError, Target, Tmux,
-    Workspace, edit_pi_draft, read_pi_chat, send_pi_draft,
+    Workspace, edit_pi_draft, read_pi_chat, send_pi_draft, stream_pi_draft,
 };
 
 const SNAPSHOT_PATH: &str = "/v1/connection/snapshot";
@@ -27,6 +32,11 @@ const SEND_INPUT_PATH: &str = "/v1/workspace/send-input";
 const READ_PI_CHAT_PATH: &str = "/v1/workspace/read-pi-chat";
 const EDIT_PI_DRAFT_PATH: &str = "/v1/workspace/edit-pi-draft";
 const SEND_PI_DRAFT_PATH: &str = "/v1/workspace/send-pi-draft";
+const STREAM_PI_DRAFT_PATH: &str = "/v1/workspace/stream-pi-draft";
+const DRAFT_ACK: &str = "x-glowkin-draft-revision";
+const NDJSON: &str = "application/x-ndjson";
+type ResponseBody = UnsyncBoxBody<Bytes, Infallible>;
+
 const SNAPSHOT_BODY_LIMIT: usize = 65536;
 const TARGET_BODY_LIMIT: usize = 256;
 const INPUT_BODY_LIMIT: usize = 2048;
@@ -43,21 +53,52 @@ pub(super) async fn serve(
         .timer(TokioTimer::new())
         .header_read_timeout(Duration::from_secs(5));
 
+    let draft_slots = Arc::new(Semaphore::new(8));
     loop {
         let (stream, _) = listener.accept().await?;
         let snapshot = Arc::clone(&snapshot);
         let tmux = Arc::clone(&tmux);
-        let service = service_fn(move |request| {
+        let slots = Arc::clone(&draft_slots);
+        let streaming = Arc::new(Notify::new());
+        let started = Arc::clone(&streaming);
+        let service = service_fn(move |request: Request<Incoming>| {
+            let slots = Arc::clone(&slots);
+            let started = Arc::clone(&started);
             let snapshot = Arc::clone(&snapshot);
             let tmux = Arc::clone(&tmux);
             async move {
-                Ok::<_, Infallible>(respond(request, &snapshot, &tmux, enable_pane_input).await)
+                if request.method() == Method::POST
+                    && request
+                        .uri()
+                        .path_and_query()
+                        .is_some_and(|p| p.as_str() == STREAM_PI_DRAFT_PATH)
+                {
+                    return Ok::<_, Infallible>(
+                        draft_stream(
+                            request,
+                            &tmux,
+                            &snapshot.revision,
+                            enable_pane_input,
+                            slots,
+                            started,
+                        )
+                        .await,
+                    );
+                }
+                Ok(respond(request, &snapshot, &tmux, enable_pane_input)
+                    .await
+                    .map(BodyExt::boxed_unsync))
             }
         });
         let connection = http.serve_connection(TokioIo::new(stream), service);
         tokio::spawn(async move {
             // A disconnected or stalled client must not stop the listener.
-            let _ = timeout(Duration::from_secs(10), connection).await;
+            tokio::pin!(connection);
+            tokio::select! {
+                _ = &mut connection => (),
+                _ = tokio::time::sleep(Duration::from_secs(10)) => (),
+                _ = streaming.notified() => { let _ = connection.await; }
+            }
         });
     }
 }
@@ -70,7 +111,7 @@ async fn respond(
 ) -> Response<Full<Bytes>> {
     let is_chat = matches!(
         request.uri().path(),
-        READ_PI_CHAT_PATH | EDIT_PI_DRAFT_PATH | SEND_PI_DRAFT_PATH
+        READ_PI_CHAT_PATH | EDIT_PI_DRAFT_PATH | SEND_PI_DRAFT_PATH | STREAM_PI_DRAFT_PATH
     );
     let mut response = dispatch(request, snapshot, tmux, enable_pane_input).await;
     if is_chat {
@@ -102,7 +143,7 @@ async fn dispatch(
         Some(SNAPSHOT_PATH) => Method::GET,
         Some(
             OPEN_PATH | READ_PATH | SEND_INPUT_PATH | READ_PI_CHAT_PATH | EDIT_PI_DRAFT_PATH
-            | SEND_PI_DRAFT_PATH,
+            | SEND_PI_DRAFT_PATH | STREAM_PI_DRAFT_PATH,
         ) => Method::POST,
         _ => return empty(StatusCode::NOT_FOUND),
     };
@@ -126,10 +167,23 @@ async fn dispatch(
                 return empty(StatusCode::FORBIDDEN);
             }
             let send = path == Some(SEND_PI_DRAFT_PATH);
-            let status = mutate_draft(request, tmux, &snapshot.revision, send)
-                .await
-                .map_or_else(|status| status, |()| StatusCode::NO_CONTENT);
-            return empty(status);
+            let ack = !send
+                && request
+                    .headers()
+                    .get(DRAFT_ACK)
+                    .is_some_and(|value| value == "1");
+            return match mutate_draft(request, tmux, &snapshot.revision, send, ack).await {
+                Ok(revision) => {
+                    let mut response = empty(StatusCode::NO_CONTENT);
+                    if let Some(revision) = revision.filter(|_| ack) {
+                        response
+                            .headers_mut()
+                            .insert(DRAFT_ACK, header::HeaderValue::from_str(&revision).unwrap());
+                    }
+                    response
+                }
+                Err(status) => empty(status),
+            };
         }
         Some(SEND_INPUT_PATH) => {
             if !enable_pane_input {
@@ -438,12 +492,89 @@ async fn read_chat(request: Request<Incoming>, tmux: &Tmux) -> Result<ChatSnapsh
         .map_err(chat_error_status)
 }
 
+async fn draft_stream(
+    request: Request<Incoming>,
+    tmux: &Tmux,
+    bridge_revision: &str,
+    input_enabled: bool,
+    slots: Arc<Semaphore>,
+    started: Arc<Notify>,
+) -> Response<ResponseBody> {
+    let opened = async {
+        let request: StreamDraftRequest = read_target(request).await?;
+        let target = pane_target(
+            &request.session_id,
+            &request.generation,
+            &request.window_id,
+            &request.pane_id,
+        )
+        .ok_or(StatusCode::BAD_REQUEST)?;
+        let instance = PiInstanceId::new(&request.instance_id).ok_or(StatusCode::BAD_REQUEST)?;
+        if request.bridge_revision != bridge_revision {
+            return Err(StatusCode::CONFLICT);
+        }
+        let slot = slots
+            .try_acquire_owned()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let mut stream = stream_pi_draft(tmux, target, instance)
+            .await
+            .map_err(chat_error_status)?;
+        let first = stream.next(true).await.map_err(chat_error_status)?;
+        Ok((stream, Some(first), slot))
+    }
+    .await;
+    let mut response = match opened {
+        Err(status) => empty(status).map(BodyExt::boxed_unsync),
+        Ok(state) => {
+            started.notify_one();
+            let body = stream::unfold(state, move |(mut stream, first, slot)| async move {
+                let mut frame = match first {
+                    Some(first) => first,
+                    None => stream.next(false).await.ok()?,
+                };
+                frame.editable &= input_enabled;
+                frame.sendable &= input_enabled;
+                let mut line = serde_json::to_vec(&frame).ok()?;
+                line.push(b'\n');
+                Some((Ok(Frame::data(Bytes::from(line))), (stream, None, slot)))
+            });
+            let mut response = Response::new(StreamBody::new(body).boxed_unsync());
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                header::HeaderValue::from_static(NDJSON),
+            );
+            response.headers_mut().insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                header::HeaderValue::from_static("nosniff"),
+            );
+            response
+        }
+    };
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StreamDraftRequest {
+    session_id: String,
+    generation: String,
+    window_id: String,
+    pane_id: String,
+    instance_id: String,
+    bridge_revision: String,
+}
+
 async fn mutate_draft(
     request: Request<Incoming>,
     tmux: &Tmux,
     bridge_revision: &str,
     send: bool,
-) -> Result<(), StatusCode> {
+    ack: bool,
+) -> Result<Option<String>, StatusCode> {
     let body = read_json_body(request, CHAT_REQUEST_LIMIT).await?;
     let request: DraftRequest = parse_object(&body).ok_or(StatusCode::BAD_REQUEST)?;
     let target = pane_target(
@@ -462,9 +593,11 @@ async fn mutate_draft(
         return Err(StatusCode::CONFLICT);
     }
     let result = if send {
-        send_pi_draft(tmux, target, expected, &request.draft_revision, text).await
+        send_pi_draft(tmux, target, expected, &request.draft_revision, text)
+            .await
+            .map(|()| None)
     } else {
-        edit_pi_draft(tmux, target, expected, &request.draft_revision, text).await
+        edit_pi_draft(tmux, target, expected, &request.draft_revision, text, ack).await
     };
     result.map_err(chat_error_status)
 }

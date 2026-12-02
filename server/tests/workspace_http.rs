@@ -5,7 +5,12 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
-    os::unix::{ffi::OsStrExt, fs::DirBuilderExt, fs::PermissionsExt, net::UnixListener},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::DirBuilderExt,
+        fs::PermissionsExt,
+        net::{UnixListener, UnixStream},
+    },
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::mpsc,
@@ -20,6 +25,8 @@ const OPEN_SHELL: &str = "/v1/workspace/open-shell";
 const READ_PANE: &str = "/v1/workspace/read-pane";
 const SEND_INPUT: &str = "/v1/workspace/send-input";
 const READ_PI_CHAT: &str = "/v1/workspace/read-pi-chat";
+const STREAM_PI_DRAFT: &str = "/v1/workspace/stream-pi-draft";
+const EDIT_PI_DRAFT: &str = "/v1/workspace/edit-pi-draft";
 const SEND_PI_DRAFT: &str = "/v1/workspace/send-pi-draft";
 const ENABLE_PANE_INPUT: &str = "--enable-pane-input";
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -141,6 +148,215 @@ fn send_pi_draft_requires_input_and_exact_target_and_distinguishes_socket_outcom
     }
 }
 
+#[test]
+fn draft_stream_pins_the_trusted_socket_and_preserves_input_gating_and_legacy_edits() {
+    let tmux = Tmux::new();
+    tmux.run(&[
+        "new-session",
+        "-d",
+        "-s",
+        "work",
+        "-n",
+        "pi",
+        "/bin/sleep 300",
+    ]);
+    let disabled = Bridge::start(&tmux);
+    let enabled = Bridge::start_with_input(&tmux);
+    let snapshot = |bridge: &Bridge| -> Value {
+        serde_json::from_str(&bridge.request("GET", SNAPSHOT, "", "").1).unwrap()
+    };
+    let initial = snapshot(&enabled);
+    let mut target = pane_target(&initial["workspace"], "pi");
+    let instance = uuid::Uuid::new_v4().simple().to_string();
+    target["instanceId"] = json!(instance);
+    target["bridgeRevision"] = initial["revision"].clone();
+    let pane = target["paneId"].as_str().unwrap();
+    let mark = |id: &str| {
+        tmux.run(&[
+            "set-option",
+            "-p",
+            "-t",
+            pane,
+            "@glowkin-chat",
+            &format!("active:{id}"),
+        ])
+    };
+    mark(&instance);
+    let socket = PiSocket::bind(&instance);
+
+    let mut stale = target.clone();
+    for (field, value) in [
+        ("bridgeRevision", json!("stale")),
+        ("instanceId", json!("d".repeat(32))),
+        ("paneId", json!("%9999")),
+    ] {
+        stale[field] = value;
+        assert_eq!(enabled.post_json(STREAM_PI_DRAFT, &stale).0, 409);
+        stale = target.clone();
+    }
+    let body = target.to_string();
+    let headers = format!(
+        "Content-Type: application/json\r\nContent-Length: {}\r\nOrigin: https://untrusted.invalid\r\n",
+        body.len()
+    );
+    assert_eq!(
+        enabled
+            .raw_request("POST", STREAM_PI_DRAFT, &headers, &body)
+            .0,
+        403
+    );
+    fs::set_permissions(&socket.path, fs::Permissions::from_mode(0o660)).unwrap();
+    assert_eq!(enabled.post_json(STREAM_PI_DRAFT, &target).0, 503);
+    fs::set_permissions(&socket.path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        socket.listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+
+    let revision = "a".repeat(32);
+    let next = "b".repeat(32);
+    let frame = json!({"instanceId":instance,"draftRevision":revision,"editable":true,"sendable":true,"draft":"draft π"});
+    let metadata =
+        json!({"instanceId":instance,"draftRevision":next,"editable":false,"sendable":false});
+    let mut expected = target.clone();
+    expected.as_object_mut().unwrap().remove("bridgeRevision");
+    expected["op"] = json!("subscribe");
+    for (bridge, input_enabled) in [(&enabled, true), (&disabled, false)] {
+        let mut request = target.clone();
+        request["bridgeRevision"] = snapshot(bridge)["revision"].clone();
+        thread::scope(|scope| {
+            let pi = scope.spawn(|| {
+                let (seen, mut conn) = socket.accept_request();
+                assert_eq!(seen, expected);
+                writeln!(conn, "{frame}\n{metadata}").unwrap();
+                // The bridge must close its Unix subscription on HTTP disconnect.
+                assert_eq!(conn.read(&mut [0]).unwrap(), 0);
+            });
+            let mut reader = BufReader::new(bridge.connect_request(
+                "POST",
+                STREAM_PI_DRAFT,
+                &format!(
+                    "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                    request.to_string().len()
+                ),
+                &request.to_string(),
+            ));
+            let mut response_headers = String::new();
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                response_headers.push_str(&line);
+            }
+            assert!(response_headers.starts_with("HTTP/1.1 200 OK\r\n"));
+            assert!(response_headers.contains("content-type: application/x-ndjson\r\n"));
+            assert!(response_headers.contains("cache-control: no-store\r\n"));
+            assert!(response_headers.contains("transfer-encoding: chunked\r\n"));
+            let mut content = Vec::new();
+            while content.iter().filter(|byte| **byte == b'\n').count() < 2 {
+                let mut size = String::new();
+                reader.read_line(&mut size).unwrap();
+                let size = usize::from_str_radix(size.trim(), 16).unwrap();
+                assert_ne!(size, 0);
+                let mut chunk = vec![0; size + 2];
+                reader.read_exact(&mut chunk).unwrap();
+                assert_eq!(&chunk[size..], b"\r\n");
+                content.extend(&chunk[..size]);
+            }
+            let frames: Vec<Value> = String::from_utf8(content)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let mut first = frame.clone();
+            first["editable"] = json!(input_enabled);
+            first["sendable"] = json!(input_enabled);
+            assert_eq!(frames, [first, metadata.clone()]);
+            drop(reader);
+            pi.join().unwrap();
+        });
+    }
+
+    let mut wrong_instance = frame.clone();
+    wrong_instance["instanceId"] = json!("d".repeat(32));
+    let mut oversized = frame.clone();
+    oversized["draft"] = json!("π".repeat(8_193));
+    for (rejected, status) in [
+        (json!({"status":"unavailable"}), 404), // Old Pi extension.
+        (json!({"status":"conflict"}), 409),    // Matching instance, pane is blocked.
+        (wrong_instance, 503),
+        (metadata.clone(), 503), // Required initial text missing.
+        (oversized, 503),
+    ] {
+        thread::scope(|scope| {
+            let pi = scope.spawn(|| socket.reply_once(Some(rejected)));
+            assert_eq!(enabled.post_json(STREAM_PI_DRAFT, &target).0, status);
+            assert_eq!(pi.join().unwrap(), expected);
+        });
+    }
+
+    let mut edit = target.clone();
+    edit["draftRevision"] = json!(revision);
+    edit["text"] = json!("phone\nπ");
+    let body = edit.to_string();
+    let headers = format!(
+        "Content-Type: application/json\r\nContent-Length: {}\r\nX-Glowkin-Draft-Revision: 1\r\n",
+        body.len()
+    );
+    assert_eq!(
+        disabled
+            .raw_request("POST", EDIT_PI_DRAFT, &headers, &body)
+            .0,
+        403
+    );
+    thread::scope(|scope| {
+        let pi =
+            scope.spawn(|| socket.reply_once(Some(json!({"status":"ok","draftRevision":next}))));
+        let (status, response_headers, response_body) =
+            enabled.raw_request("POST", EDIT_PI_DRAFT, &headers, &body);
+        assert_eq!(status, 204);
+        assert!(response_headers.contains(&format!("x-glowkin-draft-revision: {next}\r\n")));
+        assert!(response_body.is_empty());
+        let mut expected = edit.clone();
+        expected.as_object_mut().unwrap().remove("bridgeRevision");
+        expected["op"] = json!("edit");
+        expected["includeRevision"] = json!(true);
+        assert_eq!(pi.join().unwrap(), expected);
+    });
+    thread::scope(|scope| {
+        let pi = scope.spawn(|| socket.reply_once(Some(json!({"status":"ok"}))));
+        assert_eq!(
+            enabled
+                .raw_request("POST", EDIT_PI_DRAFT, &headers, &body)
+                .0,
+            503
+        );
+        assert_eq!(pi.join().unwrap()["includeRevision"], true);
+    });
+    thread::scope(|scope| {
+        let pi = scope.spawn(|| socket.reply_once(Some(json!({"status":"ok"}))));
+        let (status, headers, body) = enabled.post_json(EDIT_PI_DRAFT, &edit);
+        assert_eq!(status, 204);
+        assert!(!headers.contains("x-glowkin-draft-revision"));
+        assert!(body.is_empty());
+        assert!(pi.join().unwrap().get("includeRevision").is_none());
+    });
+    mark(&"d".repeat(32));
+    assert_eq!(
+        enabled
+            .raw_request("POST", EDIT_PI_DRAFT, &headers, &body)
+            .0,
+        409
+    );
+    assert_eq!(enabled.post_json(STREAM_PI_DRAFT, &target).0, 409);
+    assert_eq!(
+        socket.listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
 struct PiSocket {
     listener: UnixListener,
     path: PathBuf,
@@ -163,6 +379,14 @@ impl PiSocket {
     }
 
     fn reply_once(&self, reply: Option<Value>) -> Value {
+        let (request, mut stream) = self.accept_request();
+        if let Some(reply) = reply {
+            writeln!(stream, "{reply}").unwrap();
+        }
+        request
+    }
+
+    fn accept_request(&self) -> (Value, UnixStream) {
         let deadline = Instant::now() + TIMEOUT;
         let stream = loop {
             match self.listener.accept() {
@@ -178,10 +402,7 @@ impl PiSocket {
         let mut stream = BufReader::new(stream);
         let mut line = String::new();
         stream.read_line(&mut line).unwrap();
-        if let Some(reply) = reply {
-            writeln!(stream.get_mut(), "{reply}").unwrap();
-        }
-        serde_json::from_str(&line).unwrap()
+        (serde_json::from_str(&line).unwrap(), stream.into_inner())
     }
 }
 
@@ -1984,11 +2205,7 @@ exec tmux -S "$GLOWKIN_TEST_SOCKET" "$@"
         headers: &str,
         body: &str,
     ) -> (u16, String, String) {
-        let address = self.address;
-        let mut stream = TcpStream::connect_timeout(&address, TIMEOUT).unwrap();
-        stream.set_read_timeout(Some(TIMEOUT)).unwrap();
-        stream.set_write_timeout(Some(TIMEOUT)).unwrap();
-        write!(stream, "{method} {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n{headers}\r\n{body}").unwrap();
+        let mut stream = self.connect_request(method, path, headers, body);
         let mut response = String::new();
         stream.read_to_string(&mut response).unwrap();
         let (head, body) = response
@@ -1999,6 +2216,15 @@ exec tmux -S "$GLOWKIN_TEST_SOCKET" "$@"
             format!("{head}\r\n"),
             body.to_owned(),
         )
+    }
+
+    fn connect_request(&self, method: &str, path: &str, headers: &str, body: &str) -> TcpStream {
+        let address = self.address;
+        let mut stream = TcpStream::connect_timeout(&address, TIMEOUT).unwrap();
+        stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+        stream.set_write_timeout(Some(TIMEOUT)).unwrap();
+        write!(stream, "{method} {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n{headers}\r\n{body}").unwrap();
+        stream
     }
 }
 

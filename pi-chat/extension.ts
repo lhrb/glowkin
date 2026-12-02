@@ -105,12 +105,20 @@ export default function (pi: ExtensionAPI) {
         previousLeaf = leaf;
       }
       const close = await openEndpoint(directory, instanceId, async (request, connected) => {
-        const rejected = { status: request.op === "send" ? "conflict" : "unavailable" } as const;
+        const rejected = { status: request.op === "send" || request.op === "subscribe" ? "conflict" : "unavailable" } as const;
         if (request.instanceId !== instanceId || !sameTarget(request, target) || shutdown || fromSignal) return rejected;
         const valid = await pane.validate(target, marker);
         if (request.op === "send" && valid === undefined) throw new Error("Cannot verify Pi pane");
         if (!valid || !connected() || shutdown || fromSignal ||
           ctx.sessionManager.getSessionId() !== sessionId || !pane.foreground(target)) return rejected;
+        if (request.op === "subscribe") {
+          const liveTarget = () => !shutdown && !fromSignal &&
+            ctx.sessionManager.getSessionId() === sessionId && pane.foreground(target);
+          return {
+            sample: () => liveTarget() ? chat.draftFrame() : undefined,
+            validate: async () => await pane.validate(target, marker) === true && liveTarget(),
+          };
+        }
         if (request.op === "send" || (request.op === "read" && request.includeSend)) checkAncestry();
         return chat.handle(request);
       });
