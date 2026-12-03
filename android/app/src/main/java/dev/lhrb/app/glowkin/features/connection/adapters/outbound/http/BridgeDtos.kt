@@ -1,0 +1,205 @@
+@file:OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+
+package dev.lhrb.app.glowkin.features.connection.adapters.outbound.http
+
+import dev.lhrb.app.glowkin.features.connection.domain.*
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonIgnoreUnknownKeys
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+
+// The bridge expects a flat target. Optional request keys are omitted, not encoded as null.
+@Serializable
+internal data class PaneRequest(
+    val sessionId: String,
+    val generation: String,
+    val windowId: String,
+    val paneId: String,
+    val instanceId: String? = null,
+    val bridgeRevision: String? = null,
+    val draftRevision: String? = null,
+    val text: String? = null,
+    val token: String? = null,
+)
+
+@Serializable
+@JsonIgnoreUnknownKeys
+internal data class SnapshotDto(
+    val protocolVersion: JsonPrimitive,
+    val revision: String,
+    val workspace: WorkspaceDto? = null,
+    val paneInputEnabled: JsonElement? = null,
+) {
+    fun toDomain(): Snapshot {
+        if (protocolVersion.isString || protocolVersion.content != "1") invalidProtocol()
+        paneInputEnabled?.strictBoolean() // Legacy v1 capability, not a chat input policy.
+        return Snapshot(revision.requireId(), workspace?.toDomain())
+    }
+}
+
+@Serializable
+@JsonIgnoreUnknownKeys
+internal data class WorkspaceDto(val status: String, val session: SessionDto? = null) {
+    fun toDomain(): Workspace {
+        val mapped = session?.toDomain()
+        return when (status) {
+            "ready" -> mapped ?: invalidProtocol()
+            "no_session" -> Workspace.NoSession
+            "multiple_sessions" -> Workspace.MultipleSessions
+            "unavailable" -> Workspace.Unavailable
+            else -> invalidProtocol()
+        }
+    }
+}
+
+@Serializable
+@JsonIgnoreUnknownKeys
+internal data class SessionDto(val id: String, val generation: String, val name: String, val windows: List<WindowDto>) {
+    fun toDomain() = Workspace.Ready(SessionTarget(id.requireId(), generation.requireId()), name, windows.map(WindowDto::toDomain))
+}
+
+@Serializable
+@JsonIgnoreUnknownKeys
+internal data class WindowDto(
+    val id: String,
+    val name: String,
+    val paneId: String? = null,
+    val folder: JsonElement? = null,
+    val activity: JsonElement? = null,
+    val unread: JsonElement? = null,
+) {
+    fun toDomain() = WorkspaceWindow(
+        id.requireId(), name, paneId?.requireId(), folder.toFolder(),
+        activity.toActivity().takeIf { paneId != null }, unread?.booleanOrNull() ?: false,
+    )
+}
+
+private fun JsonElement?.toFolder(): WorkspaceFolder? {
+    val folder = this as? JsonObject ?: return null
+    val key = folder["key"].stringOrNull()?.takeIf(String::isNotEmpty) ?: return null
+    val name = folder["name"].stringOrNull()?.takeIf { it.isNotBlank() && (it == "/" || '/' !in it) } ?: return null
+    return WorkspaceFolder(key, name)
+}
+
+private fun JsonElement?.toActivity(): PaneActivity? = when (stringOrNull()) {
+    "busy" -> PaneActivity.BUSY
+    "idle" -> PaneActivity.IDLE
+    "done" -> PaneActivity.DONE
+    "needs_input" -> PaneActivity.NEEDS_INPUT
+    "permission" -> PaneActivity.PERMISSION
+    else -> null
+}
+
+@Serializable
+@JsonIgnoreUnknownKeys
+internal data class ChatDto(
+    val instanceId: String,
+    val draftRevision: String,
+    val draft: String?,
+    val messages: List<MessageDto>,
+    val subagents: List<String>?,
+    val activity: ChatActivityDto,
+    val queued: JsonElement,
+    val inputEnabled: JsonElement,
+    val sendEpoch: String? = null,
+    val model: String? = null,
+    val toolRuns: List<ToolRunDto> = emptyList(),
+) {
+    fun toDomain(): PiChatSnapshot {
+        if (draft?.let(::isValidPiDraft) == false || sendEpoch?.let(SendEpoch::matches) == false || toolRuns.size > 20) {
+            invalidProtocol()
+        }
+        val conversation = messages.map(MessageDto::toDomain)
+        val runs = toolRuns.map(ToolRunDto::toDomain)
+        val ids = HashSet<String>()
+        if (conversation.any { !ids.add(it.id) } || runs.any { !ids.add(it.id) }) invalidProtocol()
+        return PiChatSnapshot(
+            instanceId.requireId(), draftRevision.requireId(), draft, conversation, subagents, activity.domain,
+            queued.strictBoolean(), inputEnabled.strictBoolean(), sendEpoch, model?.requireLabel(), runs,
+        )
+    }
+}
+
+@Serializable
+@JsonIgnoreUnknownKeys
+internal data class MessageDto(
+    val id: String,
+    val role: ChatRoleDto,
+    val text: String,
+    val tool: String? = null,
+    val textComplete: JsonElement = JsonPrimitive(true),
+    val toolState: ToolStateDto? = null,
+) {
+    fun toDomain(): ChatMessage {
+        if (toolState != null && (role != ChatRoleDto.TOOL || toolState == ToolStateDto.RUNNING)) invalidProtocol()
+        return ChatMessage(id.requireId(), role.domain, text, tool, textComplete.strictBoolean(), toolState?.domain)
+    }
+}
+
+@Serializable
+@JsonIgnoreUnknownKeys
+internal data class ToolRunDto(val id: String, val tool: String, val state: ToolStateDto) {
+    fun toDomain() = PiToolRun(id.requireId(), tool.requireLabel(), state.domain)
+}
+
+@Serializable
+internal enum class ChatActivityDto(val domain: PiActivity) {
+    @SerialName("idle") IDLE(PiActivity.IDLE),
+    @SerialName("working") WORKING(PiActivity.WORKING),
+    @SerialName("compacting") COMPACTING(PiActivity.COMPACTING),
+    @SerialName("respond_on_pc") RESPOND_ON_PC(PiActivity.RESPOND_ON_PC),
+}
+
+@Serializable
+internal enum class ChatRoleDto(val domain: ChatRole) {
+    @SerialName("user") USER(ChatRole.USER),
+    @SerialName("assistant") ASSISTANT(ChatRole.ASSISTANT),
+    @SerialName("tool") TOOL(ChatRole.TOOL),
+}
+
+@Serializable
+internal enum class ToolStateDto(val domain: PiToolState) {
+    @SerialName("running") RUNNING(PiToolState.RUNNING),
+    @SerialName("finished") FINISHED(PiToolState.FINISHED),
+    @SerialName("failed") FAILED(PiToolState.FAILED),
+}
+
+// An omitted delta field retains the previous text; JSON null clears it.
+private val DraftOmitted = JsonObject(emptyMap())
+
+@Serializable
+internal data class DraftFrameDto(
+    val instanceId: String,
+    val draftRevision: String,
+    val editable: JsonElement,
+    val sendable: JsonElement,
+    val draft: JsonElement = DraftOmitted,
+) {
+    fun toDomain(instance: String, previous: PiDraftFrame?): PiDraftFrame {
+        val canEdit = editable.strictBoolean()
+        val canSend = sendable.strictBoolean()
+        val text = when {
+            draft === DraftOmitted -> (previous ?: invalidProtocol()).text
+            draft === JsonNull -> null
+            else -> draft.stringOrNull()?.takeIf(::isValidPiDraft) ?: invalidProtocol()
+        }
+        if (instanceId != instance || !DraftId.matches(draftRevision) ||
+            (text == null && (canEdit || canSend)) || (canSend && !canEdit)) invalidProtocol()
+        return PiDraftFrame(instance, draftRevision, text, canEdit, canSend)
+    }
+}
+
+internal val DraftId = Regex("[0-9a-f]{32}")
+private val SendEpoch = Regex("[0-9a-fA-F]{32}")
+private fun String.requireId() = takeIf(String::isNotEmpty) ?: invalidProtocol()
+private fun String.requireLabel() = takeIf { it.isNotBlank() && it.length <= 128 } ?: invalidProtocol()
+private fun JsonElement?.stringOrNull() = (this as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.content
+private fun JsonElement.booleanOrNull(): Boolean? = when ((this as? JsonPrimitive)?.takeUnless(JsonPrimitive::isString)?.content) {
+    "true" -> true
+    "false" -> false
+    else -> null
+}
+private fun JsonElement.strictBoolean() = booleanOrNull() ?: invalidProtocol()

@@ -1,0 +1,156 @@
+package dev.lhrb.app.glowkin.features.connection.adapters.outbound.http
+
+import kotlinx.serialization.json.Json
+import okhttp3.Authenticator
+import okhttp3.CookieJar
+import okhttp3.HttpUrl
+import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.RequestBody
+import okhttp3.ResponseBody
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.BufferedSink
+import okio.Buffer
+import retrofit2.Call
+import retrofit2.Converter
+import retrofit2.Invocation
+import retrofit2.Response
+import retrofit2.Retrofit
+import retrofit2.converter.kotlinx.serialization.asConverterFactory
+import retrofit2.http.Body
+import retrofit2.http.GET
+import retrofit2.http.Header
+import retrofit2.http.Headers
+import retrofit2.http.POST
+import retrofit2.http.Streaming
+import retrofit2.http.Url
+import java.lang.reflect.Type
+import java.net.Proxy
+import java.util.concurrent.TimeUnit
+
+internal const val DraftAck = "X-Glowkin-Draft-Revision"
+internal const val ChatUnread = "X-Glowkin-Pi-Unread"
+internal const val DraftFrameLimit = 256 * 1024
+private const val JsonType = "application/json"
+private val JsonMediaType = JsonType.toMediaType()
+private const val NdjsonType = "application/x-ndjson"
+
+private enum class Reply(val mediaType: String, val shape: WireShape? = null, val limit: Long = 0) {
+    SNAPSHOT(JsonType, WireShape.SNAPSHOT, 64 * 1024),
+    CHAT(JsonType, WireShape.CHAT, 256 * 1024),
+    FEED(NdjsonType),
+}
+
+@Target(AnnotationTarget.FUNCTION)
+private annotation class ReadReply(val value: Reply)
+
+internal interface BridgeApi {
+    @GET @ReadReply(Reply.SNAPSHOT)
+    @Headers("Accept: application/json", "Cache-Control: no-cache, no-store")
+    suspend fun snapshot(@Url url: HttpUrl): Response<SnapshotDto>
+
+    @POST @ReadReply(Reply.CHAT)
+    @Headers("Accept: application/json", "Cache-Control: no-cache, no-store", "X-Glowkin-Chat-Details: 1")
+    suspend fun readChat(@Url url: HttpUrl, @Body body: PaneRequest, @Header(ChatUnread) opening: String?): Response<ChatDto>
+
+    @POST
+    suspend fun editDraft(@Url url: HttpUrl, @Body body: PaneRequest, @Header(DraftAck) ack: String?): Response<Unit>
+
+    @POST
+    suspend fun sendDraft(@Url url: HttpUrl, @Body body: PaneRequest): Response<Unit>
+
+    @POST
+    suspend fun acknowledgeUnread(@Url url: HttpUrl, @Body body: PaneRequest): Response<Unit>
+
+    // Keep an explicit Call so the owner can cancel while reading the NDJSON body.
+    @Streaming @POST @ReadReply(Reply.FEED)
+    @Headers("Accept: application/x-ndjson")
+    fun draftFeed(@Url url: HttpUrl, @Body body: PaneRequest): Call<ResponseBody>
+}
+
+internal class BridgeHttp(timeoutMillis: Int = 3000) {
+    val json = Json { encodeDefaults = false }
+
+    init { require(timeoutMillis > 0) }
+
+    private val client = OkHttpClient.Builder()
+        .proxy(Proxy.NO_PROXY)
+        .cookieJar(CookieJar.NO_COOKIES)
+        .authenticator(Authenticator.NONE) // The trusted-network bridge is anonymous.
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .retryOnConnectionFailure(false)
+        .connectTimeout(timeoutMillis.toLong(), TimeUnit.MILLISECONDS)
+        .readTimeout(timeoutMillis.toLong(), TimeUnit.MILLISECONDS)
+        .writeTimeout(timeoutMillis.toLong(), TimeUnit.MILLISECONDS)
+        .addInterceptor(::applyWirePolicy)
+        .build()
+
+    // Each call supplies an absolute URL from the configured endpoint, including its current port.
+    val api: BridgeApi = Retrofit.Builder()
+        .baseUrl("http://localhost/")
+        .client(client)
+        .addConverterFactory(CheckedResponseConverter(json))
+        .addConverterFactory(json.asConverterFactory(JsonMediaType))
+        .build()
+        .create(BridgeApi::class.java)
+}
+
+private fun applyWirePolicy(chain: Interceptor.Chain): okhttp3.Response {
+    val request = chain.request()
+    val body = request.body
+    // Preserve fixed-length POSTs without automatic replay, including status-driven follow-ups.
+    val outgoing = if (body == null) request else request.newBuilder().method(request.method, object : RequestBody() {
+        // The bridge requires the exact media type, without the converter’s charset parameter.
+        override fun contentType() = JsonMediaType
+        override fun contentLength() = body.contentLength()
+        override fun writeTo(sink: BufferedSink) = body.writeTo(sink)
+        override fun isOneShot() = true
+    }).build()
+    val reply = request.tag(Invocation::class.java)?.method()?.getAnnotation(ReadReply::class.java)?.value
+    val response = chain.proceed(outgoing)
+    if (reply == null || response.code != 200) {
+        response.body.discard()
+        if (reply?.shape != null && response.isSuccessful) invalidProtocol()
+        // Retrofit buffers error responses even for @Streaming methods. Their bodies are not part of this contract.
+        return response.newBuilder().body(byteArrayOf().toResponseBody()).build()
+    }
+    val contentType = response.header("Content-Type")
+    val actualType = if (reply == Reply.FEED) contentType else contentType?.substringBefore(';')?.trim()
+    if (actualType != reply.mediaType) {
+        response.body.discard()
+        invalidProtocol()
+    }
+    return response
+}
+
+private fun ResponseBody.discard() {
+    // OkHttp normally tries to drain unread HTTP/1 bodies before closing. Do not wait for them.
+    if (contentLength() != 0L) source().timeout().deadlineNanoTime(System.nanoTime())
+    close()
+}
+
+private class CheckedResponseConverter(private val json: Json) : Converter.Factory() {
+    override fun responseBodyConverter(type: Type, annotations: Array<Annotation>, retrofit: Retrofit): Converter<ResponseBody, *>? {
+        val reply = annotations.filterIsInstance<ReadReply>().singleOrNull()?.value ?: return null
+        val shape = reply.shape ?: return null
+        val delegate = retrofit.nextResponseBodyConverter<Any>(this, type, annotations)
+        return Converter { response ->
+            val bytes = response.use { it.readBounded(reply.limit) }
+            val body = bytes.decodeToString(throwOnInvalidSequence = reply != Reply.SNAPSHOT)
+            delegate.convert(json.checkWireJson(body, shape).encodeToByteArray().toResponseBody())
+        }
+    }
+}
+
+private fun ResponseBody.readBounded(limit: Long): ByteArray {
+    if (contentLength() > limit) invalidProtocol()
+    val source = source()
+    val buffer = Buffer()
+    while (true) {
+        val read = source.read(buffer, minOf(8192L, limit + 1 - buffer.size))
+        if (read == -1L) return buffer.readByteArray()
+        if (buffer.size > limit) invalidProtocol()
+    }
+}

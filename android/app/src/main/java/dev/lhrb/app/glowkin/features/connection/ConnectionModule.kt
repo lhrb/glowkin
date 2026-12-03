@@ -7,6 +7,7 @@ import android.os.Looper
 import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import dev.lhrb.app.glowkin.features.connection.adapters.outbound.endpoint.SharedPreferencesEndpointStore
+import dev.lhrb.app.glowkin.features.connection.adapters.outbound.http.BridgeHttp
 import dev.lhrb.app.glowkin.features.connection.adapters.outbound.http.HttpSnapshotTransport
 import dev.lhrb.app.glowkin.features.connection.domain.*
 import java.util.concurrent.Executors
@@ -103,7 +104,7 @@ internal class ConnectionModule(context: Context) {
     // Memory only. A return to the same chat cannot bypass review by reopening the pane.
     private val pendingSends = mutableMapOf<PiConversation, PendingSend>()
     private var seenSend: SeenSend? = null
-    private val transport = HttpSnapshotTransport()
+    private val transport = HttpSnapshotTransport(BridgeHttp())
 
     init {
         worker.execute {

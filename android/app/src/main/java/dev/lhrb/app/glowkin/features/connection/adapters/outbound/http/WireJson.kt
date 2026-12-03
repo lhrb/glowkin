@@ -1,0 +1,125 @@
+package dev.lhrb.app.glowkin.features.connection.adapters.outbound.http
+
+import kotlinx.serialization.json.Json
+import java.io.IOException
+import java.util.regex.Pattern
+
+internal class WireProtocolException : IOException("Invalid bridge response")
+internal fun invalidProtocol(): Nothing = throw WireProtocolException()
+
+internal enum class WireShape {
+    SNAPSHOT, WORKSPACE, SESSION, WINDOWS, WINDOW, FOLDER, CHAT, MESSAGES, MESSAGE, TOOL_RUNS, TOOL_RUN, DRAFT, OTHER;
+
+    fun child(field: String): WireShape = when {
+        this == SNAPSHOT && field == "workspace" -> WORKSPACE
+        this == WORKSPACE && field == "session" -> SESSION
+        this == SESSION && field == "windows" -> WINDOWS
+        this == WINDOW && field == "folder" -> FOLDER
+        this == CHAT && field == "messages" -> MESSAGES
+        this == CHAT && field == "toolRuns" -> TOOL_RUNS
+        else -> OTHER
+    }
+
+    fun item(): WireShape = when (this) {
+        WINDOWS -> WINDOW
+        MESSAGES -> MESSAGE
+        TOOL_RUNS -> TOOL_RUN
+        else -> OTHER
+    }
+
+    fun checksDuplicate(field: String): Boolean = when (this) {
+        SNAPSHOT -> field in SnapshotFields
+        OTHER -> false
+        else -> true
+    }
+
+    fun forbidsNull(field: String): Boolean = when (this) {
+        SNAPSHOT -> field == "workspace" || field == "paneInputEnabled"
+        WORKSPACE -> field == "session"
+        WINDOW -> field == "paneId"
+        CHAT -> field == "sendEpoch" || field == "model"
+        MESSAGE -> field == "toolState"
+        else -> false
+    }
+}
+
+private val SnapshotFields = setOf("protocolVersion", "revision", "workspace", "paneInputEnabled")
+private val JsonToken = Pattern.compile(
+    """\G[ \r\n\t]*(("(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*+")(?:[ \r\n\t]*(:))?|[{}\[\],]|(?:true|false|null|-?(?:0|[1-9][0-9]*+)(?:\.[0-9]++)?(?:[eE][+-]?[0-9]++)?)(?=[\],} \r\n\t]|\z))""",
+)
+
+private enum class Next { FIELD_OR_END, FIELD, VALUE_OR_END, VALUE, COMMA_OR_END }
+
+private val FieldPositions = setOf(Next.FIELD, Next.FIELD_OR_END)
+private val EndPositions = setOf(Next.COMMA_OR_END, Next.FIELD_OR_END, Next.VALUE_OR_END)
+
+private class Scope(val shape: WireShape, val start: Int, val array: Boolean) {
+    val seen = mutableSetOf<String>()
+    var next = if (array) Next.VALUE_OR_END else Next.FIELD_OR_END
+    var pending: String? = null
+    var discard = false
+}
+
+/** Check syntax even in ignored subtrees, and enforce v1's duplicate policy before binding DTOs. */
+internal fun Json.checkWireJson(raw: String, shape: WireShape): String {
+    val body = raw.removePrefix("\uFEFF")
+    val scopes = ArrayDeque<Scope>()
+    val discarded = mutableListOf<IntRange>()
+    val matcher = JsonToken.matcher(body)
+    var end = 0
+    var rootSeen = false
+    while (matcher.find()) {
+        end = matcher.end()
+        val token = matcher.group(1)
+        val scope = scopes.lastOrNull()
+        if (matcher.group(3) != null) {
+            if (scope == null || scope.next !in FieldPositions) invalidProtocol()
+            val key = decodeFromString<String>(matcher.group(2))
+            if (scope.shape.checksDuplicate(key) && !scope.seen.add(key)) {
+                // Ambiguous optional folder metadata must not hide an otherwise valid window.
+                if (scope.shape != WireShape.FOLDER) invalidProtocol()
+                scope.discard = true
+            }
+            scope.pending = key
+            scope.next = Next.VALUE
+            continue
+        }
+        if (token == "}" || token == "]") {
+            if (scope == null || scope.array != (token == "]") || scope.next !in EndPositions) invalidProtocol()
+            scopes.removeLast()
+            if (scope.discard) discarded += scope.start until end
+            continue
+        }
+        if (token == ",") {
+            if (scope == null || scope.next != Next.COMMA_OR_END) invalidProtocol()
+            scope.next = if (scope.array) Next.VALUE else Next.FIELD
+            continue
+        }
+        val field = scope?.pending
+        if (scope == null) {
+            if (rootSeen) invalidProtocol()
+            rootSeen = true
+        } else {
+            if (scope.next != Next.VALUE && scope.next != Next.VALUE_OR_END) invalidProtocol()
+            scope.pending = null
+            scope.next = Next.COMMA_OR_END
+        }
+        when (token) {
+            "{", "[" -> {
+                val child = when {
+                    scope == null -> shape
+                    scope.array -> scope.shape.item()
+                    field != null -> scope.shape.child(field)
+                    else -> WireShape.OTHER
+                }
+                scopes.addLast(Scope(child, matcher.start(1), array = token == "["))
+            }
+            "null" -> if (field != null && scope.shape.forbidsNull(field)) invalidProtocol()
+        }
+    }
+    if (!rootSeen || scopes.isNotEmpty() || (end until body.length).any { body[it] !in " \t\r\n" }) invalidProtocol()
+    if (discarded.isEmpty()) return body
+    return StringBuilder(body).apply {
+        for (range in discarded.asReversed()) replace(range.first, range.last + 1, "{}")
+    }.toString()
+}
