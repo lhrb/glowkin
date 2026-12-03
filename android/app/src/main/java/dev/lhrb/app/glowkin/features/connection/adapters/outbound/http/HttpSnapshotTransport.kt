@@ -1,5 +1,6 @@
 package dev.lhrb.app.glowkin.features.connection.adapters.outbound.http
 
+import dagger.hilt.android.scopes.ViewModelScoped
 import dev.lhrb.app.glowkin.features.connection.domain.*
 import dev.lhrb.app.glowkin.features.connection.domain.ports.SnapshotTransportPort
 import kotlinx.coroutines.runBlocking
@@ -10,10 +11,13 @@ import okhttp3.ResponseBody
 import retrofit2.Call
 import retrofit2.Response
 import java.io.IOException
+import javax.inject.Inject
 
 private val UnreadToken = Regex("[0-9a-f]{64}")
 
-internal class HttpSnapshotTransport(private val http: BridgeHttp) : SnapshotTransportPort {
+// Snapshot, chat, and draft operations share one HTTP client per ViewModel.
+@ViewModelScoped
+internal class HttpSnapshotTransport @Inject constructor(private val http: BridgeHttp) : SnapshotTransportPort {
     private val api = http.api
 
     // The existing workers own ordering and invalidation. Only this adapter bridges their blocking ports to Retrofit.

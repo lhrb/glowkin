@@ -19,9 +19,12 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.Text
@@ -60,6 +63,7 @@ import dev.lhrb.app.glowkin.ui.theme.terminalMetadata
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun AgentListHeader(onConnection: () -> Unit) {
+    var settingsOpen by remember { mutableStateOf(false) }
     TopAppBar(
         title = {
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -70,7 +74,22 @@ internal fun AgentListHeader(onConnection: () -> Unit) {
                 }
             }
         },
-        actions = { TextButton(onClick = onConnection) { Text("Connection") } },
+        actions = {
+            Box {
+                IconButton(onClick = { settingsOpen = true }) {
+                    Icon(painterResource(R.drawable.ic_settings), contentDescription = "Settings")
+                }
+                DropdownMenu(expanded = settingsOpen, onDismissRequest = { settingsOpen = false }) {
+                    DropdownMenuItem(
+                        text = { Text("Connection") },
+                        onClick = {
+                            settingsOpen = false
+                            onConnection()
+                        },
+                    )
+                }
+            }
+        },
     )
 }
 
@@ -141,7 +160,7 @@ private fun AgentListNotice(state: ConnectionState, mutating: Boolean, actionErr
                 Workspace.MultipleSessions -> "Glowkin supports one tmux session at a time. Manage sessions on the PC."
                 Workspace.Unavailable -> "Cannot read tmux. Check that tmux and a session are running on the PC."
                 null -> if (state.snapshot == null) {
-                    "No window list. Check Connection to reconnect."
+                    "No window list. Open Settings → Connection to reconnect."
                 } else {
                     "This bridge does not report tmux windows. Update the PC bridge to open Pi chat."
                 }

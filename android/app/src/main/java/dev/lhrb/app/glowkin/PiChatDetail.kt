@@ -59,7 +59,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.core.view.SoftwareKeyboardControllerCompat
-import dev.lhrb.app.glowkin.features.connection.PiSendNotice
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PiSendNotice
 import dev.lhrb.app.glowkin.features.connection.domain.PiActivity
 import dev.lhrb.app.glowkin.features.connection.domain.PiToolRun
 import dev.lhrb.app.glowkin.features.connection.domain.PiToolState

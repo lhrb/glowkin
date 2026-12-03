@@ -34,7 +34,7 @@ class AgentListTest {
         }
         assertTrue(tops.zipWithNext().all { (before, after) -> before < after })
         compose.onNodeWithText("Agents").assertIsDisplayed()
-        compose.onNodeWithText("Connection").assertIsDisplayed().assertHasClickAction()
+        compose.onNodeWithContentDescription("Settings").assertIsDisplayed().assertHasClickAction()
 
         list.performScrollToNode(hasText("Readable work"))
         val row = compose.onNodeWithText("Readable work")
@@ -142,12 +142,12 @@ class AgentListTest {
         }
     }
 
-    @Test fun lastRowAndChatStayBelowPersistentConnectionAction() = withApp(longList = true) {
-        val connection = compose.onNodeWithText("Connection")
+    @Test fun lastRowAndChatStayBelowPersistentSettingsAction() = withApp(longList = true) {
+        val settings = compose.onNodeWithContentDescription("Settings")
         val list = compose.onNode(hasScrollToIndexAction())
         list.performScrollToNode(hasText("Window after 24"))
         val last = compose.onNodeWithText("Window after 24").assertIsDisplayed()
-        val barBottom = connection.assertIsDisplayed().getUnclippedBoundsInRoot().bottom
+        val barBottom = settings.assertIsDisplayed().getUnclippedBoundsInRoot().bottom
         val lastBounds = last.getUnclippedBoundsInRoot()
         assertTrue(lastBounds.top >= barBottom)
         assertTrue(lastBounds.bottom <= list.getUnclippedBoundsInRoot().bottom)

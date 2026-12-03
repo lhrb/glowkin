@@ -4,8 +4,9 @@ import android.content.SharedPreferences
 import dev.lhrb.app.glowkin.features.connection.domain.Endpoint
 import dev.lhrb.app.glowkin.features.connection.domain.InvalidEndpoint
 import dev.lhrb.app.glowkin.features.connection.domain.ports.EndpointStorePort
+import javax.inject.Inject
 
-class SharedPreferencesEndpointStore(private val preferences: SharedPreferences) : EndpointStorePort {
+class SharedPreferencesEndpointStore @Inject constructor(private val preferences: SharedPreferences) : EndpointStorePort {
     override fun load(): Endpoint? {
         val host = preferences.getString("host", null) ?: return null
         return try { Endpoint.parse(host, preferences.getInt("port", 0)) } catch (_: InvalidEndpoint) { null }

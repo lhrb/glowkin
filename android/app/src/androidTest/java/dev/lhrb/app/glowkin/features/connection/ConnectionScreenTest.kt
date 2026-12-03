@@ -3,9 +3,12 @@ package dev.lhrb.app.glowkin.features.connection
 import android.content.Context
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.lhrb.app.glowkin.MainActivity
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ConnectionViewModel
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -28,10 +31,13 @@ class ConnectionScreenTest {
         compose.onNodeWithText("Open shell").assertDoesNotExist()
         compose.onNodeWithText("Hostname or IP address").assertDoesNotExist()
 
+        lateinit var retained: ConnectionViewModel
+        scenario.onActivity { retained = ViewModelProvider(it)[ConnectionViewModel::class.java] }
         server.revision.set("after-recreation")
         scenario.recreate()
+        scenario.onActivity { assertSame(retained, ViewModelProvider(it)[ConnectionViewModel::class.java]) }
         awaitText("Agents")
-        click("Connection")
+        openConnectionFromSettings()
         awaitText("Connected")
         awaitText("Bridge revision: after-recreation")
         compose.onNodeWithText("Saved endpoint: 127.0.0.1 · port ${server.port}").assertExists()
@@ -40,7 +46,7 @@ class ConnectionScreenTest {
 
         compose.onNodeWithContentDescription("Back to agents").performClick()
         awaitText("Agents")
-        click("Connection")
+        openConnectionFromSettings()
         click("Disconnect")
         awaitText("Disconnected")
         compose.onNodeWithContentDescription("Back to agents").assertDoesNotExist()
@@ -54,7 +60,7 @@ class ConnectionScreenTest {
         awaitFailure()
         server.failing = false
         awaitText("Agents")
-        click("Connection")
+        openConnectionFromSettings()
         awaitText("PC bridge")
         awaitText("Connected")
 
@@ -77,6 +83,12 @@ class ConnectionScreenTest {
         compose.onNode(hasSetTextAction() and hasText("Hostname or IP address")).performTextReplacement("127.0.0.1")
         compose.onNode(hasSetTextAction() and hasText("Port")).performTextReplacement(server.port.toString())
         click("Save and connect")
+    }
+
+    private fun openConnectionFromSettings() {
+        compose.onNodeWithText("Connection").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Settings").performClick()
+        compose.onNodeWithText("Connection").assertIsDisplayed().performClick()
     }
 
     private fun click(text: String) = compose.onNodeWithText(text).performClick()

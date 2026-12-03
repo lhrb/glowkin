@@ -6,6 +6,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -22,18 +23,20 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.view.SoftwareKeyboardControllerCompat
-import androidx.lifecycle.ViewModelProvider
-import dev.lhrb.app.glowkin.features.connection.ConnectionModule
-import dev.lhrb.app.glowkin.features.connection.ConnectionViewModel
-import dev.lhrb.app.glowkin.features.connection.PanePreview
-import dev.lhrb.app.glowkin.features.connection.PiSendNotice
+import dagger.hilt.android.AndroidEntryPoint
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ConnectionController
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ConnectionViewModel
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PanePreview
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PiSendNotice
 import dev.lhrb.app.glowkin.features.connection.domain.*
 import dev.lhrb.app.glowkin.ui.theme.GlowkinTheme
 import dev.lhrb.app.glowkin.ui.theme.PlexMono
 import dev.lhrb.app.glowkin.ui.theme.terminalMetadata
 
+@AndroidEntryPoint
 class MainActivity : ComponentActivity() {
-    private lateinit var connection: ConnectionModule
+    private val viewModel: ConnectionViewModel by viewModels()
+    private val connection: ConnectionController get() = viewModel.connection
     private var state by mutableStateOf(ConnectionState())
     private var storageError by mutableStateOf<String?>(null)
     private var mutating by mutableStateOf(false)
@@ -48,7 +51,6 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         connectionRequested = savedInstanceState?.getBoolean("connectionRequested") == true
-        connection = ViewModelProvider(this)[ConnectionViewModel::class.java].connection
         connection.attachActivity()
         setContent {
             GlowkinTheme {

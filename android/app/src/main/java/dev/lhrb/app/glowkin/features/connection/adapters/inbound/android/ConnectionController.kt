@@ -1,13 +1,10 @@
-package dev.lhrb.app.glowkin.features.connection
+package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android
 
-import android.app.Application
-import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import androidx.lifecycle.AndroidViewModel
-import dev.lhrb.app.glowkin.features.connection.adapters.outbound.endpoint.SharedPreferencesEndpointStore
-import dev.lhrb.app.glowkin.features.connection.adapters.outbound.http.BridgeHttp
+import dagger.Lazy
+import dagger.hilt.android.scopes.ViewModelScoped
 import dev.lhrb.app.glowkin.features.connection.adapters.outbound.http.HttpSnapshotTransport
 import dev.lhrb.app.glowkin.features.connection.domain.*
 import java.util.concurrent.Executors
@@ -15,6 +12,7 @@ import java.util.concurrent.FutureTask
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
+import javax.inject.Inject
 
 // Each selection is distinct, even A → B → A or across foreground epochs.
 internal class PaneSelection(
@@ -72,16 +70,13 @@ private class PendingSend(val attempt: PiSendAttempt, val handoffDeadline: Long?
     } else PiSendNotice.Unconfirmed(attempt)
 }
 
-// Rotation must not start a second worker or forget an outstanding delivery. No view is retained.
-internal class ConnectionViewModel(application: Application) : AndroidViewModel(application) {
-    val connection = ConnectionModule(application)
-    override fun onCleared() { connection.close() }
-}
-
 /** Main owns draft sync; separate I/O workers keep it independent of conversation reads. */
-internal class ConnectionModule(context: Context) {
+@ViewModelScoped
+internal class ConnectionController @Inject constructor(
+    private val transport: HttpSnapshotTransport,
+    useCaseProvider: Lazy<ConnectionUseCase>,
+) {
     private var listener: ((ConnectionState, String?, Boolean, PanePreview) -> Unit)? = null
-    private val preferences = context.getSharedPreferences("connection", Context.MODE_PRIVATE)
     private val worker = Executors.newSingleThreadScheduledExecutor()
     private val main = Handler(Looper.getMainLooper())
     @Volatile private var useCase: ConnectionUseCase? = null
@@ -104,11 +99,11 @@ internal class ConnectionModule(context: Context) {
     // Memory only. A return to the same chat cannot bypass review by reopening the pane.
     private val pendingSends = mutableMapOf<PiConversation, PendingSend>()
     private var seenSend: SeenSend? = null
-    private val transport = HttpSnapshotTransport(BridgeHttp())
 
     init {
+        // Constructing the use case loads the saved endpoint; keep that I/O on the worker.
         worker.execute {
-            useCase = ConnectionUseCase(SharedPreferencesEndpointStore(preferences), transport)
+            useCase = useCaseProvider.get()
         }
     }
 

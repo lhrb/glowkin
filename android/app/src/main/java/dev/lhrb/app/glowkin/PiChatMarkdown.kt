@@ -1,11 +1,16 @@
 package dev.lhrb.app.glowkin
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -21,10 +26,19 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import dev.lhrb.app.glowkin.ui.theme.GlowkinTheme
 import dev.lhrb.app.glowkin.ui.theme.PlexMono
 import dev.lhrb.app.glowkin.ui.theme.terminalMetadata
+import org.commonmark.ext.gfm.tables.TableBlock
+import org.commonmark.ext.gfm.tables.TableCell
+import org.commonmark.ext.gfm.tables.TablesExtension
+import org.commonmark.node.Node
+import org.commonmark.parser.IncludeSourceSpans
+import org.commonmark.parser.Parser
 
 // A text-only subset of Markdown. Unsupported syntax stays literal.
 @Composable
@@ -44,6 +58,7 @@ internal fun PiChatMarkdown(
                     modifier = Modifier.semantics { heading() },
                     style = MaterialTheme.typography.titleMedium,
                 )
+                is MarkdownBlock.Table -> PiChatMarkdownTable(block, proseStyle)
                 is MarkdownBlock.Code -> Surface(
                     modifier = Modifier.fillMaxWidth(),
                     shape = MaterialTheme.shapes.small,
@@ -71,10 +86,61 @@ internal fun PiChatMarkdown(
     }
 }
 
+@Composable
+private fun PiChatMarkdownTable(table: MarkdownBlock.Table, proseStyle: TextStyle) {
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val tableWidth = maxOf(maxWidth, 96.dp * table.alignments.size)
+        val overflows = tableWidth > maxWidth
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = MaterialTheme.shapes.small,
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+            ) {
+                Column(
+                    Modifier
+                        .horizontalScroll(rememberScrollState(), enabled = overflows)
+                        .width(tableWidth),
+                ) {
+                    table.rows.forEachIndexed { index, cells ->
+                        val header = index == 0
+                        if (!header) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        Row(
+                            Modifier.fillMaxWidth().then(
+                                if (header) Modifier.background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                                else Modifier,
+                            ),
+                        ) {
+                            cells.forEachIndexed { column, cell ->
+                                Text(
+                                    text = cell,
+                                    modifier = Modifier.weight(1f).padding(8.dp)
+                                        .then(if (header) Modifier.semantics { heading() } else Modifier),
+                                    style = proseStyle,
+                                    textAlign = table.alignments[column],
+                                    fontWeight = if (header) FontWeight.SemiBold else null,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            if (overflows) {
+                Text(
+                    "Swipe sideways for more columns",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
 private sealed interface MarkdownBlock {
     data class Prose(val text: AnnotatedString) : MarkdownBlock
     data class Heading(val text: AnnotatedString) : MarkdownBlock
     data class Code(val text: String, val language: String?) : MarkdownBlock
+    data class Table(val rows: List<List<AnnotatedString>>, val alignments: List<TextAlign>) : MarkdownBlock
 }
 
 private val fenceStart = Regex("""^ {0,3}(`{3,}(?!`)|~{3,}(?!~))\s*(.*)$""")
@@ -82,11 +148,28 @@ private val headingLine = Regex("""^ {0,3}#{1,6}\s+(.*)$""")
 private val bullet = Regex("""^(\s*)[-+*]\s+""")
 private val inline = Regex("""(?<!`)`([^`\n]+)`(?!`)|\*\*([^*\n]+)\*\*|__([^_\n]+)__|\*([^*\n]+)\*|(?<!\w)_([^_\n]+)_(?!\w)""")
 
+private val tableParser = Parser.builder()
+    .extensions(listOf(TablesExtension.builder().maxCells(2_000).build()))
+    .includeSourceSpans(IncludeSourceSpans.BLOCKS_AND_INLINES)
+    .build()
+
 private fun markdownBlocks(text: String): List<MarkdownBlock> = buildList {
     val lines = text.lineSequence().iterator()
     val prose = mutableListOf<String>()
+    fun addProse(lines: List<String>) {
+        if (lines.any { it.isNotBlank() }) add(MarkdownBlock.Prose(proseText(lines)))
+    }
     fun flushProse() {
-        if (prose.any { it.isNotBlank() }) add(MarkdownBlock.Prose(proseText(prose)))
+        var start = 0
+        for (table in prose.tables()) {
+            val spans = table.sourceSpans
+            val first = spans.first().lineIndex
+            val block = table.toChatTable(prose) ?: continue
+            addProse(prose.subList(start, first))
+            add(block)
+            start = spans.last().lineIndex + 1
+        }
+        addProse(prose.subList(start, prose.size))
         prose.clear()
     }
     while (lines.hasNext()) {
@@ -121,6 +204,48 @@ private fun markdownBlocks(text: String): List<MarkdownBlock> = buildList {
     flushProse()
 }
 
+private fun List<String>.tables(): Sequence<TableBlock> {
+    if (none { '|' in it }) return emptySequence()
+    val document = try {
+        tableParser.parse(joinToString("\n"))
+    } catch (_: IllegalArgumentException) {
+        // If a table exceeds the cell limit, keep the source readable as prose.
+        return emptySequence()
+    }
+    return document.children().filterIsInstance<TableBlock>()
+}
+
+private fun Node.children(): Sequence<Node> = generateSequence(firstChild) { it.next }
+
+private fun TableBlock.toChatTable(lines: List<String>): MarkdownBlock.Table? {
+    val rows = children().flatMap { it.children() }.map { row ->
+        row.children().filterIsInstance<TableCell>().toList()
+    }.toList()
+    val header = rows.first()
+    val separator = lines[sourceSpans[1].lineIndex].trim().removePrefix("|").removeSuffix("|")
+    // CommonMark accepts extra separator columns; GFM requires the same count as the header.
+    if (separator.count { it == '|' } + 1 != header.size) return null
+
+    val alignments = header.map { cell ->
+        when (cell.alignment) {
+            TableCell.Alignment.LEFT -> TextAlign.Left
+            TableCell.Alignment.CENTER -> TextAlign.Center
+            TableCell.Alignment.RIGHT -> TextAlign.Right
+            null -> TextAlign.Start
+        }
+    }
+    val cells = rows.map { row ->
+        row.map { cell ->
+            // Reuse the chat's inline subset rather than rendering links, images, or HTML.
+            val source = cell.sourceSpans.singleOrNull()?.let { span ->
+                lines[span.lineIndex].substring(span.columnIndex, span.columnIndex + span.length)
+            }.orEmpty()
+            buildAnnotatedString { appendInline(source.trim().replace("\\|", "|")) }
+        }
+    }
+    return MarkdownBlock.Table(cells, alignments)
+}
+
 private fun proseText(lines: List<String>): AnnotatedString = buildAnnotatedString {
     val first = lines.indexOfFirst { it.isNotBlank() }
     val last = lines.indexOfLast { it.isNotBlank() }
@@ -152,4 +277,45 @@ private fun AnnotatedString.Builder.appendInline(text: String) {
         end = match.range.last + 1
     }
     append(text.substring(end))
+}
+
+@Preview(name = "Markdown · narrow table", widthDp = 320)
+@Composable
+private fun PiChatNarrowTablePreview() {
+    PiChatMarkdownPreview(
+        """
+        ## Export summary
+
+        | Output | Files |
+        | :--- | ---: |
+        | **Daily report** | 12 |
+        | `archive\|old` | 3 |
+        """.trimIndent(),
+    )
+}
+
+@Preview(name = "Markdown · wide table", widthDp = 320)
+@Composable
+private fun PiChatWideTablePreview() {
+    PiChatMarkdownPreview(
+        """
+        ## Export jobs
+
+        | Job | Schedule | Status | Files | Notes |
+        | :--- | :--- | :---: | ---: | :--- |
+        | Daily report | Weekdays at 6:00 | **Ready** | 12 | Includes the current reporting period |
+        | Archive | Sunday at 23:00 | Pending | 3 | Checksums run after the export |
+
+        The next run starts tonight.
+        """.trimIndent(),
+    )
+}
+
+@Composable
+private fun PiChatMarkdownPreview(text: String) {
+    GlowkinTheme {
+        Surface {
+            PiChatMarkdown(text, Modifier.fillMaxWidth().padding(16.dp), MaterialTheme.typography.bodyLarge)
+        }
+    }
 }
