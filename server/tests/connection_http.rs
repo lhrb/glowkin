@@ -114,6 +114,26 @@ fn anonymous_snapshot_is_stable_until_restart() {
 }
 
 #[test]
+fn snapshot_advertises_start_agent_without_tmux() {
+    for (flag, enabled) in [
+        ("--enable-start-agent", true),
+        ("--enable-pane-input", false),
+    ] {
+        let (_bridge, address) =
+            start_bridge_with(Command::new(BRIDGE).env("PATH", "/dev/null").arg(flag));
+        let response = request(address, "GET", SNAPSHOT);
+        assert_eq!(status(&response), 200);
+        let (_, body) = response.split_once("\r\n\r\n").unwrap();
+        let snapshot: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(
+            snapshot["startAgentEnabled"].as_bool(),
+            Some(enabled),
+            "{flag}"
+        );
+    }
+}
+
+#[test]
 fn rejects_unknown_routes_and_unsupported_methods() {
     let (_bridge, address) = start_bridge();
     for (method, path, expected) in [

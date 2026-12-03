@@ -38,6 +38,17 @@ class HttpSnapshotTransportTest {
         }
     }
 
+    @Test fun snapshotReadsStartAgentCapabilityAndDefaultsToFalse() {
+        val responses = listOf("", ",\"startAgentEnabled\":false", ",\"startAgentEnabled\":true")
+            .map { 200 to """{"protocolVersion":1,"revision":"r"$it}""" }
+        serve(responses) { endpoint ->
+            val transport = transport(timeoutMillis = 1000)
+            for (enabled in listOf(false, false, true)) {
+                assertEquals(enabled, transport.fetch(endpoint).startAgentEnabled)
+            }
+        }
+    }
+
     @Test fun optionalFolderMetadataPreservesExactValuesAndDoesNotInvalidateInventory() {
         val valid = """{"key":"  opaque ","name":"shared π","future":{"value":1}}"""
         val root = """{"key":"root","name":"/"}"""

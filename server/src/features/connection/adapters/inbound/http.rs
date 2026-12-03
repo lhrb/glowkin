@@ -156,6 +156,7 @@ async fn snapshot_response(State(state): State<Arc<BridgeState>>) -> Response {
     let mut body = json!({
         "protocolVersion": 1,
         "revision": state.snapshot.revision,
+        "startAgentEnabled": state.enable_start_agent,
         "workspace": workspace_json(&workspace, true),
     });
     let mut encoded = body.to_string();

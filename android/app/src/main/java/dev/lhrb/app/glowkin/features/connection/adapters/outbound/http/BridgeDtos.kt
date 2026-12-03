@@ -32,11 +32,12 @@ internal data class SnapshotDto(
     val revision: String,
     val workspace: WorkspaceDto? = null,
     val paneInputEnabled: JsonElement? = null,
+    val startAgentEnabled: JsonElement = JsonPrimitive(false),
 ) {
     fun toDomain(): Snapshot {
         if (protocolVersion.isString || protocolVersion.content != "1") invalidProtocol()
         paneInputEnabled?.strictBoolean() // Legacy v1 capability, not a chat input policy.
-        return Snapshot(revision.requireId(), workspace?.toDomain())
+        return Snapshot(revision.requireId(), workspace?.toDomain(), startAgentEnabled.strictBoolean())
     }
 }
 

@@ -3,7 +3,11 @@ package dev.lhrb.app.glowkin.features.connection.domain
 import dev.lhrb.app.glowkin.features.connection.domain.ports.EndpointStorePort
 import dev.lhrb.app.glowkin.features.connection.domain.ports.SnapshotTransportPort
 
-data class Snapshot(val revision: String, val workspace: Workspace? = null)
+data class Snapshot(
+    val revision: String,
+    val workspace: Workspace? = null,
+    val startAgentEnabled: Boolean = false,
+)
 
 sealed interface Workspace {
     data class Ready(val target: SessionTarget, val name: String, val windows: List<WorkspaceWindow>) : Workspace
