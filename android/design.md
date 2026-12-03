@@ -8,7 +8,7 @@ Before picking components, write the screen’s job in one sentence and sketch i
 
 For a new or substantially changed screen, hand off **goal → sketch/reading order and focal point → primary interaction → secondary actions → state overrides → component picks**. Include only states that change what people see or do. Skip alternate layouts and research notes.
 
-There is no approved visual theme or screenshot reference. The current UI is not a visual standard; consult code only for behavior, state, and safety. Start implementation with stock Compose Material 3 and `GlowkinTheme`; neither decides the layout. Defer custom colors and mascot work. No palette decision is needed to proceed.
+Start with stock Compose Material 3 and `GlowkinTheme`; neither decides the layout. Glowkin Light uses warm paper, dark ink, and forest green, with phosphor green reserved for small accents. The dark companion keeps the ink background and green accent. Use IBM Plex Sans for headings, navigation, agent names, and chat prose. Use IBM Plex Mono for project paths, status indicators, timestamps, code, and terminal output.
 
 ## Worked example: Agent entry
 

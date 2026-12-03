@@ -28,6 +28,8 @@ import dev.lhrb.app.glowkin.features.connection.PanePreview
 import dev.lhrb.app.glowkin.features.connection.PiSendNotice
 import dev.lhrb.app.glowkin.features.connection.domain.*
 import dev.lhrb.app.glowkin.ui.theme.GlowkinTheme
+import dev.lhrb.app.glowkin.ui.theme.PlexMono
+import dev.lhrb.app.glowkin.ui.theme.terminalMetadata
 
 class MainActivity : ComponentActivity() {
     private lateinit var connection: ConnectionModule
@@ -262,8 +264,10 @@ private fun ConnectionScreen(
             ConnectionStatus.CONNECTING -> "Connecting…"
             ConnectionStatus.CONNECTED -> "Connected"
             ConnectionStatus.DISCONNECTED -> "Disconnected"
-        }, style = MaterialTheme.typography.titleMedium)
-        state.endpoint?.let { Text("Saved endpoint: ${it.host} · port ${it.port}") }
+        }, style = MaterialTheme.typography.titleMedium, fontFamily = PlexMono)
+        state.endpoint?.let {
+            Text("Saved endpoint: ${it.host} · port ${it.port}", style = MaterialTheme.typography.terminalMetadata)
+        }
         val error = inputError ?: storageError ?: when (state.error) {
             ConnectionError.UNREACHABLE -> "Cannot reach the bridge. Check its address and port, PC server, firewall, and WLAN or Tailscale connection; then retry."
             ConnectionError.PROTOCOL -> "This endpoint is not a compatible v1 bridge. Check the port and update or restart the PC bridge; then retry."
@@ -271,8 +275,22 @@ private fun ConnectionScreen(
         }
         error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         state.uncertainMessage?.let { Text(it) }
-        OutlinedTextField(host, { host = it; inputError = null }, label = { Text("Hostname or IP address") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-        OutlinedTextField(port, { port = it; inputError = null }, label = { Text("Port") }, singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.fillMaxWidth())
+        val addressStyle = MaterialTheme.typography.bodyLarge.copy(fontFamily = PlexMono)
+        OutlinedTextField(
+            host, { host = it; inputError = null },
+            label = { Text("Hostname or IP address") },
+            textStyle = addressStyle,
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        OutlinedTextField(
+            port, { port = it; inputError = null },
+            label = { Text("Port") },
+            textStyle = addressStyle,
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            modifier = Modifier.fillMaxWidth(),
+        )
         Button(onClick = {
             try {
                 onReplace(host, port.toIntOrNull() ?: throw InvalidEndpoint())
@@ -284,8 +302,9 @@ private fun ConnectionScreen(
             OutlinedButton(onClick = onDisconnect, enabled = state.endpoint != null) { Text("Disconnect") }
         }
         state.snapshot?.let {
-            Text(if (state.stale) "Stale snapshot — not current PC state" else "Current bridge snapshot")
-            Text("Bridge revision: ${it.revision}")
+            Text(if (state.stale) "Stale snapshot — not current PC state" else "Current bridge snapshot",
+                style = MaterialTheme.typography.terminalMetadata)
+            Text("Bridge revision: ${it.revision}", style = MaterialTheme.typography.terminalMetadata)
         }
         Text("Disconnection does not stop PC work or confirm whether a send succeeded.")
         Text("Use trusted networks only. The unauthenticated bridge lets any reachable peer read chat, drafts, and eligible panes. Enabling input also allows PC control. Restrict access with firewall or Tailscale policy; never expose publicly.")

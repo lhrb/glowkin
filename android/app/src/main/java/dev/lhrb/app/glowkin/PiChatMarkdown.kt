@@ -15,11 +15,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import dev.lhrb.app.glowkin.ui.theme.PlexMono
+import dev.lhrb.app.glowkin.ui.theme.terminalMetadata
 
 // A text-only subset of Markdown. Unsupported syntax stays literal; nothing is interactive.
 @Composable
@@ -35,12 +36,15 @@ internal fun PiChatMarkdown(text: String, modifier: Modifier) {
                     color = MaterialTheme.colorScheme.surfaceContainerHigh,
                 ) {
                     Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        block.language?.let { Text(it, style = MaterialTheme.typography.labelMedium) }
+                        block.language?.let {
+                            Text(it, style = MaterialTheme.typography.terminalMetadata,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
                         Text(
                             text = block.text,
                             modifier = Modifier.horizontalScroll(rememberScrollState()),
                             style = MaterialTheme.typography.bodyMedium,
-                            fontFamily = FontFamily.Monospace,
+                            fontFamily = PlexMono,
                             softWrap = false,
                         )
                     }
@@ -118,7 +122,7 @@ private fun AnnotatedString.Builder.appendInline(text: String) {
         append(text.substring(end, match.range.first))
         val groups = match.groupValues
         val style = when {
-            groups[1].isNotEmpty() -> SpanStyle(fontFamily = FontFamily.Monospace)
+            groups[1].isNotEmpty() -> SpanStyle(fontFamily = PlexMono)
             groups[2].isNotEmpty() || groups[3].isNotEmpty() -> SpanStyle(fontWeight = FontWeight.Bold)
             else -> SpanStyle(fontStyle = FontStyle.Italic)
         }

@@ -20,6 +20,7 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.res.ResourcesCompat
 import androidx.core.widget.doAfterTextChanged
 
 @Composable
@@ -44,7 +45,11 @@ internal fun PiDraftComposer(
 
     AndroidView(
         modifier = modifier,
-        factory = { context -> DraftEditor(context) },
+        factory = { context ->
+            DraftEditor(context).apply {
+                typeface = ResourcesCompat.getFont(context, R.font.ibm_plex_sans_regular)
+            }
+        },
         update = { editor ->
             editor.setOnFocusChangeListener { _, hasFocus -> onFocusChange(hasFocus) }
             editor.onDraftChange = null
@@ -53,7 +58,7 @@ internal fun PiDraftComposer(
             editor.setPadding(0, verticalPadding, 0, verticalPadding)
             editor.setTextColor(colors.onSurface.toArgb())
             editor.setHintTextColor(colors.onSurfaceVariant.toArgb())
-            editor.highlightColor = colors.primary.copy(alpha = 0.3f).toArgb()
+            editor.highlightColor = colors.primaryContainer.toArgb()
             editor.setTextSize(TypedValue.COMPLEX_UNIT_SP, typography.bodyLarge.fontSize.value)
             if (canEdit) editor.onDraftChange = { before, text ->
                 onDraftChange(before, text)

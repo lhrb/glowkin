@@ -52,6 +52,10 @@ import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.core.view.SoftwareKeyboardControllerCompat
 import dev.lhrb.app.glowkin.features.connection.PiSendNotice
 import dev.lhrb.app.glowkin.ui.theme.GlowkinTheme
+import dev.lhrb.app.glowkin.ui.theme.Ink
+import dev.lhrb.app.glowkin.ui.theme.Phosphor
+import dev.lhrb.app.glowkin.ui.theme.PlexMono
+import dev.lhrb.app.glowkin.ui.theme.terminalMetadata
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
@@ -196,16 +200,16 @@ internal fun PiChatDetail(
         ) {
             // Keep transient status above the composer so sync only resizes the conversation.
             when {
-                notice != null -> Text(notice, style = MaterialTheme.typography.titleSmall)
+                notice != null -> Text(notice, style = MaterialTheme.typography.terminalMetadata)
                 syncWaitTaps > 0 -> Text(
                     "Still syncing. Tap Send again when ready.",
                     modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                    style = MaterialTheme.typography.bodyMedium,
+                    style = MaterialTheme.typography.terminalMetadata,
                 )
-                showSyncHint -> Text("Syncing draft…", style = MaterialTheme.typography.bodySmall)
+                showSyncHint -> Text("Syncing draft…", style = MaterialTheme.typography.terminalMetadata)
             }
             if (queued) {
-                Text("Work queued on PC", style = MaterialTheme.typography.bodySmall)
+                Text("Work queued on PC", style = MaterialTheme.typography.terminalMetadata)
             }
             if (draftRecovery != null) PiDraftRecovery(draftRecovery, onDiscardDraftRecovery)
             PiSendControls(sending, sendNotice, sendFeedback, sendDraft, sendAndFollow, onStopTrackingSend)
@@ -280,7 +284,7 @@ private fun PiComposer(
                     Text(
                         "Example model",
                         modifier = Modifier.weight(1f),
-                        style = MaterialTheme.typography.labelSmall,
+                        style = MaterialTheme.typography.terminalMetadata,
                         color = colors.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -292,7 +296,7 @@ private fun PiComposer(
                     IconButton(onClick = { onSend?.invoke() }, enabled = onSend != null) {
                         Box(
                             Modifier.size(36.dp).background(
-                                if (onSend != null) colors.primary else colors.surfaceContainerHighest,
+                                if (onSend != null) Phosphor else colors.surfaceContainerHighest,
                                 CircleShape,
                             ),
                             contentAlignment = Alignment.Center,
@@ -300,7 +304,7 @@ private fun PiComposer(
                             Icon(
                                 painterResource(R.drawable.ic_send_up),
                                 contentDescription = "Send",
-                                tint = if (onSend != null) colors.onPrimary else colors.onSurfaceVariant,
+                                tint = if (onSend != null) Ink else colors.onSurfaceVariant,
                             )
                         }
                     }
@@ -343,8 +347,8 @@ internal fun PiSendControls(
         attempt != null -> "Send unconfirmed"
         else -> null
     }
-    status?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
-    feedback?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+    status?.let { Text(it, style = MaterialTheme.typography.terminalMetadata) }
+    feedback?.let { Text(it, style = MaterialTheme.typography.terminalMetadata) }
     if (!sending && attempt != null) {
         Button(onClick = { reviewing = true }) { Text("Review and resend") }
         if (reviewing) {
@@ -396,7 +400,7 @@ private fun PiUserBubble(text: String) {
         Surface(
             modifier = Modifier.widthIn(max = maxWidth * 0.8f),
             shape = MaterialTheme.shapes.large,
-            color = MaterialTheme.colorScheme.secondaryContainer,
+            color = MaterialTheme.colorScheme.primaryContainer,
         ) {
             Text(text, Modifier.padding(horizontal = 16.dp, vertical = 8.dp), style = MaterialTheme.typography.bodyLarge)
         }
@@ -438,6 +442,7 @@ private fun PiToolResult(
                     Text(
                         preview,
                         style = MaterialTheme.typography.bodyMedium,
+                        fontFamily = PlexMono,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 3,
                         overflow = TextOverflow.Ellipsis,

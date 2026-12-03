@@ -5,12 +5,14 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -24,6 +26,7 @@ import dev.lhrb.app.glowkin.features.connection.domain.ConnectionState
 import dev.lhrb.app.glowkin.features.connection.domain.PaneTarget
 import dev.lhrb.app.glowkin.features.connection.domain.Workspace
 import dev.lhrb.app.glowkin.features.connection.domain.WorkspaceWindow
+import dev.lhrb.app.glowkin.ui.theme.terminalMetadata
 
 @Composable
 internal fun AgentList(
@@ -49,8 +52,12 @@ internal fun AgentList(
     ) {
         item {
             Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (state.stale) Text("Stale snapshot — not current PC state")
-                actionError?.let { Text(it) }
+                if (state.stale) Text(
+                    "Stale snapshot — not current PC state",
+                    style = MaterialTheme.typography.terminalMetadata,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                actionError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 state.uncertainMessage?.let { Text(it) }
                 if (workspace != null) TextButton(onClick = onRefresh, enabled = !mutating) { Text("Refresh") }
                 when (workspace) {
@@ -73,12 +80,17 @@ internal fun AgentList(
         sections.forEach { section ->
             section.heading?.let { label ->
                 item {
-                    Text(
-                        label,
-                        Modifier.padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 4.dp)
-                            .semantics { heading() },
-                        style = MaterialTheme.typography.titleMedium,
-                    )
+                    Surface(
+                        modifier = Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = 16.dp),
+                        shape = MaterialTheme.shapes.medium,
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                    ) {
+                        Text(
+                            label,
+                            Modifier.padding(8.dp).semantics { heading() },
+                            style = MaterialTheme.typography.titleMedium,
+                        )
+                    }
                 }
             }
             items(section.windows, key = rowKey) { window ->
@@ -89,7 +101,7 @@ internal fun AgentList(
                     else -> null // The list-wide stale notice already explains why rows are inactive.
                 }
                 ListItem(
-                    headlineContent = { Text(window.name) },
+                    headlineContent = { Text(window.name, style = MaterialTheme.typography.titleMedium) },
                     supportingContent = description?.let { { Text(it) } },
                     modifier = if (target == null) Modifier else Modifier.clickable(role = Role.Button) {
                         onSelectPane(window, target)
