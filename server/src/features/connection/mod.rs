@@ -12,6 +12,7 @@ mod http;
 pub(crate) async fn serve(
     listener: TcpListener,
     enable_pane_input: bool,
+    enable_start_agent: bool,
     tmux_socket: Option<PathBuf>,
 ) -> io::Result<()> {
     let snapshot = domain::Snapshot {
@@ -21,6 +22,7 @@ pub(crate) async fn serve(
         listener,
         snapshot,
         enable_pane_input,
+        enable_start_agent,
         Tmux::new(tmux_socket),
     )
     .await

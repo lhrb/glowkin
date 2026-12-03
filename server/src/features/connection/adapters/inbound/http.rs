@@ -26,6 +26,7 @@ use crate::features::workspace::{
 };
 
 const SNAPSHOT_PATH: &str = "/v1/connection/snapshot";
+const START_AGENT_PATH: &str = "/v1/workspace/start-agent";
 const OPEN_PATH: &str = "/v1/workspace/open-shell";
 const READ_PATH: &str = "/v1/workspace/read-pane";
 const SEND_INPUT_PATH: &str = "/v1/workspace/send-input";
@@ -48,6 +49,7 @@ pub(super) async fn serve(
     listener: TcpListener,
     snapshot: Snapshot,
     enable_pane_input: bool,
+    enable_start_agent: bool,
     tmux: Tmux,
 ) -> io::Result<()> {
     let snapshot = Arc::new(snapshot);
@@ -89,9 +91,15 @@ pub(super) async fn serve(
                         .await,
                     );
                 }
-                Ok(respond(request, &snapshot, &tmux, enable_pane_input)
-                    .await
-                    .map(BodyExt::boxed_unsync))
+                Ok(respond(
+                    request,
+                    &snapshot,
+                    &tmux,
+                    enable_pane_input,
+                    enable_start_agent,
+                )
+                .await
+                .map(BodyExt::boxed_unsync))
             }
         });
         let connection = http.serve_connection(TokioIo::new(stream), service);
@@ -112,6 +120,7 @@ async fn respond(
     snapshot: &Snapshot,
     tmux: &Tmux,
     enable_pane_input: bool,
+    enable_start_agent: bool,
 ) -> Response<Full<Bytes>> {
     let is_chat = matches!(
         request.uri().path(),
@@ -121,7 +130,14 @@ async fn respond(
             | SEND_PI_DRAFT_PATH
             | STREAM_PI_DRAFT_PATH
     );
-    let mut response = dispatch(request, snapshot, tmux, enable_pane_input).await;
+    let mut response = dispatch(
+        request,
+        snapshot,
+        tmux,
+        enable_pane_input,
+        enable_start_agent,
+    )
+    .await;
     if is_chat {
         response.headers_mut().insert(
             header::CACHE_CONTROL,
@@ -136,6 +152,7 @@ async fn dispatch(
     snapshot: &Snapshot,
     tmux: &Tmux,
     enable_pane_input: bool,
+    enable_start_agent: bool,
 ) -> Response<Full<Bytes>> {
     let method = request.method();
     if !matches!(
@@ -150,8 +167,8 @@ async fn dispatch(
     let allowed = match path {
         Some(SNAPSHOT_PATH) => Method::GET,
         Some(
-            OPEN_PATH | READ_PATH | SEND_INPUT_PATH | READ_PI_CHAT_PATH | ACK_PI_UNREAD_PATH
-            | EDIT_PI_DRAFT_PATH | SEND_PI_DRAFT_PATH | STREAM_PI_DRAFT_PATH,
+            START_AGENT_PATH | OPEN_PATH | READ_PATH | SEND_INPUT_PATH | READ_PI_CHAT_PATH
+            | ACK_PI_UNREAD_PATH | EDIT_PI_DRAFT_PATH | SEND_PI_DRAFT_PATH | STREAM_PI_DRAFT_PATH,
         ) => Method::POST,
         _ => return empty(StatusCode::NOT_FOUND),
     };
@@ -165,6 +182,12 @@ async fn dispatch(
     }
 
     match path {
+        Some(START_AGENT_PATH) => {
+            if !enable_start_agent {
+                return empty(StatusCode::FORBIDDEN);
+            }
+            return empty(start_agent(request, tmux).await);
+        }
         Some(OPEN_PATH) => return empty(open_shell(request, tmux).await),
         Some(READ_PATH) => return pane_response(read_pane(request, tmux).await),
         Some(READ_PI_CHAT_PATH) => {
@@ -532,6 +555,26 @@ async fn open_shell(request: Request<Incoming>, tmux: &Tmux) -> StatusCode {
         Err(OpenError::Unavailable) => StatusCode::CONFLICT,
         Err(OpenError::Uncertain) => StatusCode::SERVICE_UNAVAILABLE,
     }
+}
+
+async fn start_agent(request: Request<Incoming>, tmux: &Tmux) -> StatusCode {
+    let result = async {
+        let body = read_json_body(request, TARGET_BODY_LIMIT).await?;
+        let request: PaneRequest = parse_object(&body).ok_or(StatusCode::BAD_REQUEST)?;
+        let target = pane_target(
+            &request.session_id,
+            &request.generation,
+            &request.window_id,
+            &request.pane_id,
+        )
+        .ok_or(StatusCode::BAD_REQUEST)?;
+        tmux.start_agent(target).await.map_err(|error| match error {
+            OpenError::Unavailable => StatusCode::CONFLICT,
+            OpenError::Uncertain => StatusCode::SERVICE_UNAVAILABLE,
+        })
+    }
+    .await;
+    result.map_or_else(|status| status, |()| StatusCode::NO_CONTENT)
 }
 
 async fn read_pane(request: Request<Incoming>, tmux: &Tmux) -> Result<String, StatusCode> {

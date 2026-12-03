@@ -22,6 +22,9 @@ struct Args {
     /// Allow reachable peers to type into eligible panes.
     #[arg(long)]
     enable_pane_input: bool,
+    /// Allow reachable peers to start Pi in eligible project folders.
+    #[arg(long)]
+    enable_start_agent: bool,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -38,10 +41,16 @@ async fn main() -> io::Result<()> {
             and potentially execute commands as the pane's user."
         );
     }
+    if args.enable_start_agent {
+        eprintln!(
+            "WARNING: agent launch is enabled. Any reachable peer can start Pi as the tmux user \
+            in eligible project folders."
+        );
+    }
     let listener = TcpListener::bind((args.bind.as_str(), args.port.get())).await?;
     println!("Bridge listening on {}", listener.local_addr()?);
     tokio::select! {
         result = tokio::signal::ctrl_c() => result,
-        result = features::connection::serve(listener, args.enable_pane_input, args.tmux_socket) => result,
+        result = features::connection::serve(listener, args.enable_pane_input, args.enable_start_agent, args.tmux_socket) => result,
     }
 }

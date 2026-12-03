@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
-    ffi::OsStr,
+    ffi::{CString, OsStr},
     fmt::Write,
     io,
     os::unix::ffi::OsStrExt,
@@ -157,6 +157,75 @@ impl Tmux {
             Err(OpenError::Unavailable)
         } else {
             Err(OpenError::Uncertain)
+        }
+    }
+
+    pub(crate) async fn start_agent(&self, target: PaneTarget) -> Result<(), OpenError> {
+        let launcher = pi_launcher().ok_or(OpenError::Unavailable)?;
+        let (window, _, guard) = pane_window_selection(&target);
+        let guard = format!("#{{&&:{guard},#{{==:#{{pane_dead}},0}}}}");
+        // Read the same PC-local cwd used for folder grouping, without firing a hook.
+        let format = format!("anchor\t#{{S:#{{W:#{{?{guard},#{{q:pane_current_path}}\t,}}}}}}");
+        let out = self
+            .run(&["list-commands", "-F", &format, "new-window"])
+            .await
+            .map_err(|_| OpenError::Uncertain)?;
+        if !out.status.success() && no_server(&String::from_utf8_lossy(&out.stderr)) {
+            return Err(OpenError::Unavailable);
+        }
+        if !out.status.success() || !out.stderr.is_empty() {
+            return Err(OpenError::Uncertain);
+        }
+        let bytes = out
+            .stdout
+            .strip_prefix(b"anchor\t")
+            .ok_or(OpenError::Uncertain)?;
+        if bytes == b"\n" {
+            return Err(OpenError::Unavailable);
+        }
+        let (path, tail) = read_quoted_field(bytes).ok_or(OpenError::Uncertain)?;
+        if tail != b"\n" {
+            return Err(OpenError::Uncertain);
+        }
+        folder_name(&path).ok_or(OpenError::Unavailable)?;
+
+        // The pane may have changed since the read. Check identity and cwd again in
+        // the same queue as new-window. Escape format syntax separately from tmux argv.
+        let mut check = format!("#{{&&:{guard},#{{==:#{{pane_current_path}},").into_bytes();
+        for &byte in &path {
+            if matches!(byte, b'#' | b',' | b'}') {
+                check.push(b'#');
+            }
+            check.push(byte);
+        }
+        check.extend_from_slice(b"}}");
+        let check = quote_tmux_argument(OsStr::from_bytes(&check));
+        let sid = target.session.session_id;
+        let cwd = quote_tmux_argument(OsStr::from_bytes(&path));
+        let launcher = quote_tmux_argument(launcher.as_os_str());
+        // -c expands tmux formats and tmux can fall back if its chdir fails. Instead
+        // pass cwd as literal argv and exec only after an exact physical chdir.
+        let script = format!(
+            "if-shell -F -t '{window}' {check} {{ \
+                new-window -d -P -F opened -t '${sid}:' -c / /bin/sh -c \
+                'CDPATH= cd -P -- \"$1\" && [ \"$PWD\" = \"$1\" ] || exit 1; exec \"$2\"' glowkin {cwd} {launcher} \
+            }} {{ list-commands -F stale new-window }}\n"
+        );
+        let out = self
+            .run_tmux(&["source-file", "-"], Some(script.as_bytes()))
+            .await
+            .map_err(|_| OpenError::Uncertain)?;
+        match (
+            out.status.success(),
+            out.stdout.as_slice(),
+            out.stderr.as_slice(),
+        ) {
+            (true, b"opened\n", b"") => Ok(()),
+            (true, b"stale\n", b"") => Err(OpenError::Unavailable),
+            (false, b"", error) if no_server(&String::from_utf8_lossy(error)) => {
+                Err(OpenError::Unavailable)
+            }
+            _ => Err(OpenError::Uncertain),
         }
     }
 
@@ -377,7 +446,30 @@ impl Tmux {
     }
 }
 
+fn pi_launcher() -> Option<PathBuf> {
+    // Resolve only in absolute entries on the bridge's PATH, never in the project.
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("pi"))
+        .find(|path| {
+            let Ok(name) = CString::new(path.as_os_str().as_bytes()) else {
+                return false;
+            };
+            // SAFETY: name is a live NUL-terminated pathname for this call.
+            path.is_file() && unsafe { libc::access(name.as_ptr(), libc::X_OK) } == 0
+        })
+}
+
 fn pane_read_selection(target: &PaneTarget) -> (String, String, String) {
+    let (window, pane, guard) = pane_window_selection(target);
+    (
+        window,
+        pane,
+        format!("#{{&&:{guard},#{{==:#{{after-capture-pane}},}}}}"),
+    )
+}
+
+fn pane_window_selection(target: &PaneTarget) -> (String, String, String) {
     let session = &target.session;
     let sid = format!("${}", session.session_id);
     let wid = format!("@{}", target.window_id);
@@ -392,7 +484,7 @@ fn pane_read_selection(target: &PaneTarget) -> (String, String, String) {
         ),
         format!("#{{==:#{{session_id}},{sid}}}"),
         format!("#{{==:#{{window_id}},{wid}}}"),
-        PANE_READ_ELIGIBLE.to_owned(),
+        "#{==:#{window_panes},1}".to_owned(),
         format!("#{{==:#{{pane_id}},{pane}}}"),
     ];
     let guard = checks

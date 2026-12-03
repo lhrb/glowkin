@@ -5,7 +5,7 @@ Glowkin is a collection of tools and extensions for working with Pi in tmux. The
 ## Repository layout
 
 - [`android/`](android/) — Android app for mobile input and session control.
-- [`server/`](server/) — Standalone Rust bridge for Android. See [deployment](docs/features/android-agent-control/connection-deployment.md).
+- [`server/`](server/) — Standalone Rust bridge for Android. See [bridge setup](#bridge-with-a-custom-tmux-socket).
 - [`pi-tmux-signals/`](pi-tmux-signals/) — Local Pi state inspection by tmux pane.
 - [`tmux-herd-names/`](tmux-herd-names/) — Short, stable names for new tmux windows.
 - [`sandbox-example/`](sandbox-example/) — Optional Linux example for running Pi and Glowkin's tmux helpers in a private tmux server.
@@ -21,3 +21,28 @@ Run the bridge from inside that sandbox:
 
 Replace the bind address with your PC's address on a trusted network. Omit
 `--tmux-socket` to use the default tmux socket.
+
+## Start Pi through the bridge
+
+Enable `--enable-start-agent` on the PC bridge to allow reachable peers to start Pi. It is off by default and independent of `--enable-pane-input`. Use only on a trusted network: the bridge has no authentication. To opt in without the pane-input flag that `run-server.sh` adds, run the bridge directly:
+
+```sh
+cargo run --release --locked --manifest-path server/Cargo.toml -- --enable-start-agent
+```
+
+Send `POST /v1/workspace/start-agent` with `Content-Type: application/json` and a `Content-Length` of at most 256 bytes. Use the exact IDs from `GET /v1/connection/snapshot` for a live single-pane window with a project folder in the sole tmux session:
+
+```json
+{"sessionId":"$0","generation":"1234-1712345678","windowId":"@2","paneId":"%3"}
+```
+
+The bridge uses the anchor pane's current folder on the PC and starts `pi` without arguments in a detached window in that session. It resolves `pi` from absolute directories on the bridge's `PATH` and never types into an existing pane. The request accepts no path, folder key, command, or options.
+
+| Status | Meaning |
+| --- | --- |
+| `204` | tmux accepted the new window. Pi startup and chat readiness are not confirmed. |
+| `400` | Malformed JSON, identity, or body framing. |
+| `403` | Launch is disabled, or browser-origin headers were present. |
+| `408` / `413` / `415` | Body timed out, exceeded the size limit, or had the wrong content type. |
+| `409` | No launch: the target is stale or ineligible, its folder is unavailable, or the bridge could not find an executable `pi`. |
+| `503` | The bridge could not confirm the outcome. Refresh the workspace before deciding whether to launch again. The bridge never retries. |

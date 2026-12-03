@@ -21,6 +21,8 @@ use std::{
 use serde_json::{Value, json};
 
 const SNAPSHOT: &str = "/v1/connection/snapshot";
+const START_AGENT: &str = "/v1/workspace/start-agent";
+const ENABLE_START_AGENT: &str = "--enable-start-agent";
 const OPEN_SHELL: &str = "/v1/workspace/open-shell";
 const READ_PANE: &str = "/v1/workspace/read-pane";
 const SEND_INPUT: &str = "/v1/workspace/send-input";
@@ -30,6 +32,158 @@ const EDIT_PI_DRAFT: &str = "/v1/workspace/edit-pi-draft";
 const SEND_PI_DRAFT: &str = "/v1/workspace/send-pi-draft";
 const ENABLE_PANE_INPUT: &str = "--enable-pane-input";
 const TIMEOUT: Duration = Duration::from_secs(5);
+
+#[test]
+fn start_agent_is_opt_in_and_launches_plain_pi_detached_in_the_exact_anchor_folder() {
+    let tmux = Tmux::new();
+    tmux.run(&[
+        "new-session",
+        "-d",
+        "-s",
+        "work",
+        "-n",
+        "focus",
+        "/bin/sleep 300",
+    ]);
+    let project = tmux.dir.join("qu,#}#{uid}#(pwd)\tline\n'\"\\$()/project π");
+    fs::create_dir_all(&project).unwrap();
+    tmux.new_window_at("anchor", &project);
+
+    let bin = tmux.dir.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let real_tmux = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("tmux"))
+        .find(|path| path.is_file())
+        .unwrap();
+    std::os::unix::fs::symlink(&real_tmux, bin.join("tmux")).unwrap();
+    let mut command = tmux.command(env!("CARGO_BIN_EXE_glowkin-bridge"));
+    command
+        .args([ENABLE_START_AGENT, "--tmux-socket"])
+        .arg(&tmux.socket)
+        .env("PATH", &bin);
+    let bridge = Bridge::start_command(command);
+    let workspace = bridge.workspace();
+    let target = pane_target(&workspace, "anchor");
+    assert_eq!(
+        window_named(&workspace, "anchor")["folder"]["name"],
+        "project π"
+    );
+    let before = tmux.panes();
+    assert_eq!(bridge.post_json(START_AGENT, &target).0, 409); // No Pi on PATH.
+    assert_eq!(tmux.panes(), before);
+    install_fake_pi(&bin);
+
+    let disabled = Bridge::start_with_input(&tmux);
+    assert_eq!(disabled.post_json(START_AGENT, &target).0, 403);
+    let mut malformed = target.clone();
+    malformed["path"] = json!("/tmp");
+    assert_eq!(bridge.post_json(START_AGENT, &malformed).0, 400);
+    malformed = target.clone();
+    malformed["paneId"] = json!("%01");
+    assert_eq!(bridge.post_json(START_AGENT, &malformed).0, 400);
+    assert_eq!(
+        bridge
+            .post_json(START_AGENT, &json!(["$0", "1-2", "@1", "%1"]))
+            .0,
+        400
+    );
+    let mut stale = target.clone();
+    stale["generation"] = json!("1-2");
+    assert_eq!(bridge.post_json(START_AGENT, &stale).0, 409);
+    stale = target.clone();
+    stale["paneId"] = pane_target(&workspace, "focus")["paneId"].clone();
+    assert_eq!(bridge.post_json(START_AGENT, &stale).0, 409);
+    assert_eq!(tmux.panes(), before);
+    assert!(!tmux.dir.join("launched").exists());
+
+    let pane = tmux.run(&[
+        "split-window",
+        "-dP",
+        "-F",
+        "#{pane_id}",
+        "-t",
+        "work:anchor",
+        "/bin/sleep 300",
+    ]);
+    let split = tmux.panes();
+    assert_eq!(bridge.post_json(START_AGENT, &target).0, 409);
+    assert_eq!(tmux.panes(), split);
+    tmux.run(&["kill-pane", "-t", &pane]);
+
+    let (status, _, body) = bridge.post_json(START_AGENT, &target);
+    assert_eq!((status, body.as_str()), (204, ""));
+    assert_eq!(tmux.windows().len(), 3);
+    assert_eq!(
+        tmux.run(&["display-message", "-p", "-t", "work:", "#{window_name}"]),
+        "focus"
+    );
+    let mut expected = project.as_os_str().as_bytes().to_vec();
+    expected.extend_from_slice(&[0, b'0', 0]);
+    tmux.assert_reader_bytes("launched", &expected);
+}
+
+#[test]
+fn start_agent_rechecks_cwd_at_submission_and_never_retries_an_unknown_outcome() {
+    let tmux = Tmux::new();
+    tmux.run(&[
+        "new-session",
+        "-d",
+        "-s",
+        "work",
+        "-n",
+        "focus",
+        "/bin/sleep 300",
+    ]);
+    let project = tmux.dir.join("before");
+    fs::create_dir(&project).unwrap();
+    tmux.new_window_at("anchor", &project);
+    install_fake_pi(&tmux.dir);
+    let bridge = Bridge::start_with_tmux_wrapper(
+        &tmux,
+        &[ENABLE_START_AGENT],
+        r#"#!/bin/sh
+PATH=${PATH#*:}; export PATH
+case "$*" in
+    *"source-file -")
+        if [ -d before ]; then
+            mv before after || exit 1
+        else
+            echo attempt >> submissions
+            tmux -S "$GLOWKIN_TEST_SOCKET" "$@" >/dev/null || exit $?
+            exec /bin/sleep 15
+        fi
+        ;;
+esac
+exec tmux -S "$GLOWKIN_TEST_SOCKET" "$@"
+"#,
+    );
+    let target = pane_target(&bridge.workspace(), "anchor");
+    let before = tmux.panes();
+    assert_eq!(bridge.post_json(START_AGENT, &target).0, 409);
+    assert!(tmux.dir.join("after").is_dir());
+    assert_eq!(tmux.panes(), before);
+    assert!(!tmux.dir.join("launched").exists());
+    assert_eq!(bridge.post_json(START_AGENT, &target).0, 503);
+    assert_eq!(tmux.windows().len(), 3);
+    let mut expected = tmux.dir.join("after").as_os_str().as_bytes().to_vec();
+    expected.extend_from_slice(&[0, b'0', 0]);
+    tmux.assert_reader_bytes("launched", &expected);
+    fs::remove_dir(tmux.dir.join("after")).unwrap();
+    let panes = tmux.panes();
+    assert_eq!(bridge.post_json(START_AGENT, &target).0, 409);
+    assert_eq!(tmux.panes(), panes);
+    assert_eq!(
+        fs::read_to_string(tmux.dir.join("submissions")).unwrap(),
+        "attempt\n"
+    );
+}
+
+fn install_fake_pi(bin: &std::path::Path) {
+    let pi = bin.join("pi");
+    fs::write(&pi, "#!/bin/sh\nprintf '%s\\0%s\\0' \"$PWD\" \"$#\" > \"$HOME/../launched\"\nexec /bin/sleep 300\n").unwrap();
+    fs::set_permissions(pi, fs::Permissions::from_mode(0o700)).unwrap();
+}
 
 #[test]
 fn snapshot_advertises_the_input_flag_as_a_boolean() {

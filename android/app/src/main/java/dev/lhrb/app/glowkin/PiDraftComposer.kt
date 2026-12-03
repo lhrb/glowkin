@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Build
 import android.text.InputFilter
 import android.text.InputType
+import android.text.method.ArrowKeyMovementMethod
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.ViewStructure
@@ -77,6 +78,7 @@ private class DraftEditor(context: Context) : EditText(context) {
     var onDraftChange: ((String, String) -> Unit)? = null
     private var previousText = ""
     private var syncing = false
+    private var reviewingDraft = false
 
     init {
         importantForAutofill = IMPORTANT_FOR_AUTOFILL_NO
@@ -95,6 +97,10 @@ private class DraftEditor(context: Context) : EditText(context) {
         doAfterTextChanged {
             val before = previousText
             previousText = it.toString()
+            if (before != previousText) {
+                reviewingDraft = false
+                if (onDraftChange != null && isFocused) revealEditedLine()
+            }
             onDraftChange?.invoke(before, previousText)
         }
     }
@@ -110,6 +116,8 @@ private class DraftEditor(context: Context) : EditText(context) {
             if (keepEditor) {
                 setTextIsSelectable(false)
                 keyListener = draftKeys
+                // Leaving selectable mode clears the movement method, even with a key listener.
+                movementMethod = ArrowKeyMovementMethod.getInstance()
                 isFocusableInTouchMode = true
             } else {
                 keyListener = null
@@ -122,6 +130,40 @@ private class DraftEditor(context: Context) : EditText(context) {
         isCursorVisible = keepEditor
         if (text.toString() != draft) setTextKeepState(draft)
         this.syncing = syncing
+    }
+
+    private fun revealEditedLine() {
+        val textLayout = layout ?: return
+        val caret = selectionEnd
+        if (caret < 0 || textLayout.lineCount <= maxLines) return
+        val viewport = height - extendedPaddingTop - extendedPaddingBottom
+        if (viewport <= 0) return
+
+        // The text layout already contains the edit. Don't wait for a Compose layout pass
+        // to reveal the new line when the editor has reached its height cap.
+        val line = textLayout.getLineForOffset(caret)
+        val top = textLayout.getLineTop(line)
+        val bottom = textLayout.getLineBottom(line)
+        val target = when {
+            top < scrollY -> top
+            bottom > scrollY + viewport -> bottom - viewport
+            else -> return
+        }
+        scrollTo(scrollX, target)
+    }
+
+    override fun moveCursorToVisibleOffset(): Boolean {
+        // A scroll gesture reviews the draft without moving the insertion point.
+        reviewingDraft = true
+        return false
+    }
+
+    override fun bringPointIntoView(offset: Int): Boolean =
+        !reviewingDraft && super.bringPointIntoView(offset)
+
+    override fun onSelectionChanged(selStart: Int, selEnd: Int) {
+        reviewingDraft = false
+        super.onSelectionChanged(selStart, selEnd)
     }
 
     override fun setText(text: CharSequence?, type: BufferType?) {
