@@ -102,7 +102,7 @@ class MainActivity : ComponentActivity() {
                         )
                         selectedName != null && chat != null && snapshot != null -> {
                             val sendable = pane.sendablePiDraft(state)
-                            val onSend: (() -> Unit)? = if (chosen != null && sendable != null && !mutating &&
+                            val onSend: (() -> Boolean)? = if (chosen != null && sendable != null && !mutating &&
                                 pane.sendNotice != PiSendNotice.HandedToPi && (reviewed == null || sendable.basis.text == reviewed.text)) {
                                 { connection.sendPiDraft(chosen, sendable, reviewed) }
                             } else null

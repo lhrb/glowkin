@@ -286,21 +286,22 @@ internal class ConnectionModule(context: Context) {
         }
     }
 
-    fun sendPiDraft(chosen: PaneSelection, shown: PiSendDraft, reviewed: PiSendAttempt? = null) {
-        val state = useCase?.state ?: return
-        val endpoint = state.endpoint ?: return
+    /** Returns whether the request started, not whether Pi received the draft. */
+    fun sendPiDraft(chosen: PaneSelection, shown: PiSendDraft, reviewed: PiSendAttempt? = null): Boolean {
+        val state = useCase?.state ?: return false
+        val endpoint = state.endpoint ?: return false
         val conversation = PiConversation(endpoint, chosen.target, shown.basis.instanceId)
-        val feed = draftFeed ?: return
-        if (!foreground || !wanted || mutating || selection !== chosen || preview.sendablePiDraft(state) != shown) return
+        val feed = draftFeed ?: return false
+        if (!foreground || !wanted || mutating || selection !== chosen || preview.sendablePiDraft(state) != shown) return false
         when (val notice = pendingSends[conversation]?.notice()) {
-            PiSendNotice.HandedToPi -> return
-            is PiSendNotice.Unconfirmed -> if (notice.attempt !== reviewed || reviewed.text != shown.basis.text) return
-            else -> if (reviewed != null) return
+            PiSendNotice.HandedToPi -> return false
+            is PiSendNotice.Unconfirmed -> if (notice.attempt !== reviewed || reviewed.text != shown.basis.text) return false
+            else -> if (reviewed != null) return false
         }
         if (!network.tryAcquire()) {
             preview = preview.copy(sendFeedback = "Bridge is busy. Try again.")
             display(state)
-            return
+            return false
         }
         val token = epoch
         mutating = true
@@ -367,6 +368,7 @@ internal class ConnectionModule(context: Context) {
                 if (token == epoch && selection === chosen) worker.execute { refresh(token) }
             }
         }
+        return true
     }
 
     fun stopTrackingSend(chosen: PaneSelection, attempt: PiSendAttempt) {

@@ -30,9 +30,14 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -46,6 +51,8 @@ import androidx.compose.ui.window.SecureFlagPolicy
 import dev.lhrb.app.glowkin.features.connection.PiSendNotice
 import dev.lhrb.app.glowkin.ui.theme.GlowkinTheme
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 
 internal data class PiChatMessage(val id: String, val role: PiChatRole, val text: String, val tool: String? = null)
 
@@ -66,7 +73,7 @@ internal fun PiChatDetail(
     sending: Boolean = false,
     sendNotice: PiSendNotice? = null,
     sendFeedback: String? = null,
-    onSend: (() -> Unit)? = null,
+    onSend: (() -> Boolean)? = null,
     onStopTrackingSend: (() -> Unit)? = null,
     pendingDraft: Boolean = false,
     waitForDraftOnSend: () -> Boolean = { false },
@@ -89,62 +96,93 @@ internal fun PiChatDetail(
             syncWaitTaps = 0
         }
     }
+    val runningSubagents = subagents.orEmpty()
+    // A zero-height end marker lets even a tall final entry scroll fully into view.
+    val endIndex = maxOf(messages.size, 1) + if (runningSubagents.isEmpty()) 0 else 1
+    val listState = rememberLazyListState(initialFirstVisibleItemIndex = endIndex)
+    var followingLatest by rememberSaveable { mutableStateOf(true) }
+    val historyScroll = remember(listState) {
+        object : NestedScrollConnection {
+            override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+                // Drag, fling and accessibility scroll dispatch deltas; remeasurement does not.
+                val atBottom = !listState.canScrollForward
+                if (consumed.y != 0f || (available.y < 0f && atBottom)) followingLatest = atBottom
+                return Offset.Zero
+            }
+        }
+    }
+    LaunchedEffect(messages, runningSubagents) {
+        // Re-anchor on conversation or viewport changes, not on local tool expansion/collapse.
+        snapshotFlow { listState.layoutInfo.viewportSize to followingLatest }.collectLatest { (_, following) ->
+            if (following) {
+                snapshotFlow { !listState.isScrollInProgress }.first { it }
+                if (followingLatest) listState.requestScrollToItem(endIndex)
+            }
+        }
+    }
+    fun jumpToLatest() {
+        followingLatest = true
+        listState.requestScrollToItem(endIndex)
+    }
+    val sendAndFollow: (() -> Unit)? = onSend?.let { send ->
+        { if (send()) jumpToLatest() }
+    }
     val waitingToSend = waitForDraftOnSend()
-    val composerSend: (() -> Unit)? = if (!sending && (waitingToSend || onSend != null)) {
+    val composerSend: (() -> Unit)? = if (!sending && (waitingToSend || sendAndFollow != null)) {
         {
             if (waitingToSend || waitForDraftOnSend()) {
                 syncWaitTaps++
             } else {
                 syncWaitTaps = 0
-                onSend?.invoke()
+                sendAndFollow?.invoke()
             }
         }
     } else null
-    val runningSubagents = subagents.orEmpty()
-    // A zero-height end marker lets even a tall final entry scroll fully into view.
-    val endIndex = maxOf(messages.size, 1) + if (runningSubagents.isEmpty()) 0 else 1
-    val listState = rememberLazyListState(initialFirstVisibleItemIndex = endIndex)
-    val followUpdate = remember(messages, runningSubagents) {
-        // Sample the previous layout before the updated conversation is measured.
-        Snapshot.withoutReadObservation { !listState.canScrollForward }
-    }
-    LaunchedEffect(messages, runningSubagents) {
-        if (followUpdate) listState.requestScrollToItem(endIndex)
-    }
     Column(modifier.fillMaxSize().padding(horizontal = 16.dp)) {
-        LazyColumn(
-            modifier = Modifier.fillMaxWidth().weight(1f),
-            state = listState,
-            contentPadding = PaddingValues(vertical = 16.dp),
-        ) {
-            if (messages.isEmpty()) {
-                item { Text("No messages to show.", style = MaterialTheme.typography.bodyMedium) }
-            }
-            itemsIndexed(messages, key = { _, message -> message.id }) { index, message ->
-                Box(Modifier.padding(top = if (index == 0) 0.dp else 24.dp)) {
-                    when (message.role) {
-                        PiChatRole.USER -> PiUserBubble(message.text)
-                        PiChatRole.ASSISTANT -> Text(message.text, style = MaterialTheme.typography.bodyLarge)
-                        PiChatRole.TOOL -> PiToolResult(message) {
-                            val item = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == message.id }
-                            if (item != null && item.offset < 0) {
-                                // The old offset points into the body that is about to disappear.
-                                // Replace it with the preview in the same layout pass.
-                                listState.requestScrollToItem(item.index)
+        Box(Modifier.fillMaxWidth().weight(1f)) {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize().nestedScroll(historyScroll),
+                state = listState,
+                contentPadding = PaddingValues(vertical = 16.dp),
+            ) {
+                if (messages.isEmpty()) {
+                    item { Text("No messages to show.", style = MaterialTheme.typography.bodyMedium) }
+                }
+                itemsIndexed(messages, key = { _, message -> message.id }) { index, message ->
+                    Box(Modifier.padding(top = if (index == 0) 0.dp else 24.dp)) {
+                        when (message.role) {
+                            PiChatRole.USER -> PiUserBubble(message.text)
+                            PiChatRole.ASSISTANT -> Text(message.text, style = MaterialTheme.typography.bodyLarge)
+                            PiChatRole.TOOL -> PiToolResult(message) {
+                                val item = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == message.id }
+                                if (item != null && item.offset < 0) {
+                                    // The old offset points into the body that is about to disappear.
+                                    // Replace it with the preview in the same layout pass.
+                                    listState.requestScrollToItem(item.index)
+                                }
                             }
                         }
                     }
                 }
-            }
-            if (runningSubagents.isNotEmpty()) {
-                item {
-                    Column(Modifier.padding(top = 24.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text("Running subagents", style = MaterialTheme.typography.titleSmall)
-                        runningSubagents.forEach { Text(it, style = MaterialTheme.typography.bodyMedium) }
+                if (runningSubagents.isNotEmpty()) {
+                    item {
+                        Column(Modifier.padding(top = 24.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text("Running subagents", style = MaterialTheme.typography.titleSmall)
+                            runningSubagents.forEach { Text(it, style = MaterialTheme.typography.bodyMedium) }
+                        }
                     }
                 }
+                item { Spacer(Modifier.height(0.dp)) }
             }
-            item { Spacer(Modifier.height(0.dp)) }
+            if (!followingLatest) {
+                Surface(
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp),
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                ) {
+                    TextButton(onClick = ::jumpToLatest) { Text("Jump to latest") }
+                }
+            }
         }
         Column(
             Modifier.fillMaxWidth().padding(bottom = 8.dp),
@@ -164,7 +202,7 @@ internal fun PiChatDetail(
                 Text("Work queued on PC", style = MaterialTheme.typography.bodySmall)
             }
             if (draftRecovery != null) PiDraftRecovery(draftRecovery, onDiscardDraftRecovery)
-            PiSendControls(sending, sendNotice, sendFeedback, sendDraft, onSend, onStopTrackingSend)
+            PiSendControls(sending, sendNotice, sendFeedback, sendDraft, sendAndFollow, onStopTrackingSend)
             if (draft == null) {
                 Text("Draft unavailable. Send on PC.", style = MaterialTheme.typography.bodyMedium)
             } else {
@@ -445,7 +483,7 @@ private fun PiChatDetailPreview() {
                 onDraftChange = { _, _ -> },
                 modifier = Modifier,
                 offersSend = true,
-                onSend = {},
+                onSend = { true },
             )
         }
     }
