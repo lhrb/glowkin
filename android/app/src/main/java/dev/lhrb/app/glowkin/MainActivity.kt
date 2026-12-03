@@ -14,6 +14,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
@@ -53,6 +54,7 @@ class MainActivity : ComponentActivity() {
             GlowkinTheme {
                 // Keep overview position while its composition is replaced by another page.
                 val listState = rememberLazyListState()
+                val overviewState = rememberSaveableStateHolder()
                 val showConnection = recovering || connectionRequested
                 val canCloseConnection = connectionRequested && !recovering && state.status == ConnectionStatus.CONNECTED
                 val selectedName = paneName
@@ -69,16 +71,20 @@ class MainActivity : ComponentActivity() {
                 Scaffold(
                     modifier = Modifier.fillMaxSize().imePadding(),
                     topBar = {
-                        AppHeader(
-                            title = if (showConnection) "PC bridge" else selectedName ?: "Agents",
-                            onBack = returnToOverview.takeIf { selectedName != null || canCloseConnection },
-                            onConnection = if (showConnection) null else {
-                                {
-                                    if (paneName != null) leaveDetail()
-                                    connectionRequested = true
-                                }
-                            },
-                        )
+                        if (!showConnection && selectedName == null) {
+                            AgentListHeader(onConnection = { connectionRequested = true })
+                        } else {
+                            AppHeader(
+                                title = if (showConnection) "PC bridge" else selectedName.orEmpty(),
+                                onBack = returnToOverview.takeIf { selectedName != null || canCloseConnection },
+                                onConnection = if (showConnection) null else {
+                                    {
+                                        if (paneName != null) leaveDetail()
+                                        connectionRequested = true
+                                    }
+                                },
+                            )
+                        }
                     },
                 ) { padding ->
                     val modifier = Modifier.padding(padding).consumeWindowInsets(padding)
@@ -172,14 +178,16 @@ class MainActivity : ComponentActivity() {
                                 onStopTracking = stopTracking,
                             )
                         }
-                        else -> AgentList(
-                            state, mutating, storageError, listState,
-                            onRefresh = connection::retry,
-                            onSelectPane = { window, target ->
-                                if (connection.selectPane(state, target)) paneName = window.name
-                            },
-                            modifier = modifier,
-                        )
+                        else -> overviewState.SaveableStateProvider("overview") {
+                            AgentList(
+                                state, mutating, storageError, listState,
+                                onRefresh = connection::retry,
+                                onSelectPane = { window, target ->
+                                    if (connection.selectPane(state, target)) paneName = window.name
+                                },
+                                modifier = modifier,
+                            )
+                        }
                     }
                 }
             }

@@ -1,32 +1,74 @@
 package dev.lhrb.app.glowkin
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.ListItem
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
+import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import dev.lhrb.app.glowkin.features.connection.domain.ConnectionState
 import dev.lhrb.app.glowkin.features.connection.domain.PaneTarget
 import dev.lhrb.app.glowkin.features.connection.domain.Workspace
 import dev.lhrb.app.glowkin.features.connection.domain.WorkspaceWindow
+import dev.lhrb.app.glowkin.ui.theme.Phosphor
+import dev.lhrb.app.glowkin.ui.theme.PlexMono
 import dev.lhrb.app.glowkin.ui.theme.terminalMetadata
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun AgentListHeader(onConnection: () -> Unit) {
+    TopAppBar(
+        title = {
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(painterResource(R.drawable.ic_glowkin_mark), null, Modifier.size(24.dp), tint = Phosphor)
+                Column {
+                    Text("Glowkin", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("Agents", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        },
+        actions = { TextButton(onClick = onConnection) { Text("Connection") } },
+    )
+}
 
 @Composable
 internal fun AgentList(
@@ -38,76 +80,168 @@ internal fun AgentList(
     onSelectPane: (WorkspaceWindow, PaneTarget) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val workspace = state.snapshot?.workspace
-    val windows = (workspace as? Workspace.Ready)?.windows.orEmpty()
+    val workspace = state.snapshot?.workspace as? Workspace.Ready
+    val windows = workspace?.windows.orEmpty()
     val sections = remember(windows) { windowSections(windows) }
-    // A malformed snapshot can repeat IDs. Keep every row with positional keys in that case.
+    // A malformed snapshot can repeat IDs. Keep every ungrouped row with positional keys in that case.
     val rowKey: ((WorkspaceWindow) -> String)? = remember(windows) {
         if (windows.distinctBy { it.id }.size == windows.size) ({ it.id }) else null
     }
     LazyColumn(
         state = listState,
         modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(bottom = 16.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 16.dp),
     ) {
-        item {
-            Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (state.stale) Text(
-                    "Stale snapshot — not current PC state",
-                    style = MaterialTheme.typography.terminalMetadata,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                actionError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-                state.uncertainMessage?.let { Text(it) }
-                if (workspace != null) TextButton(onClick = onRefresh, enabled = !mutating) { Text("Refresh") }
-                when (workspace) {
-                    is Workspace.Ready -> Text(if (windows.isEmpty()) {
-                        "No tmux windows reported. Start Pi in a window on the PC."
-                    } else {
-                        "Choose a tmux window to check for Pi chat."
-                    }, style = MaterialTheme.typography.bodyMedium)
-                    Workspace.NoSession -> Text("Start a tmux session on the PC and run Pi in a window.")
-                    Workspace.MultipleSessions -> Text("Glowkin supports one tmux session at a time. Manage sessions on the PC.")
-                    Workspace.Unavailable -> Text("Cannot read tmux. Check that tmux and a session are running on the PC.")
-                    null -> Text(if (state.snapshot == null) {
-                        "No window list. Check Connection to reconnect."
-                    } else {
-                        "This bridge does not report tmux windows. Update the PC bridge to open Pi chat."
-                    })
+        item { AgentListNotice(state, mutating, actionError, onRefresh) }
+        for (section in sections) {
+            val label = section.heading
+            if (label == null) {
+                items(section.windows, key = rowKey) { window ->
+                    AgentWindowRow(window, state, onSelectPane)
                 }
-            }
-        }
-        sections.forEach { section ->
-            section.heading?.let { label ->
-                item {
-                    Surface(
-                        modifier = Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = 16.dp),
-                        shape = MaterialTheme.shapes.medium,
-                        color = MaterialTheme.colorScheme.surfaceContainer,
-                    ) {
-                        Text(
-                            label,
-                            Modifier.padding(8.dp).semantics { heading() },
-                            style = MaterialTheme.typography.titleMedium,
-                        )
+            } else {
+                item(key = label) {
+                    // Folder keys are snapshot-local. Anchor disclosure to the session and group's first window.
+                    key(state.snapshot?.revision, workspace?.target, section.windows.first().id) {
+                        FolderCard(label, section.windows, state, onSelectPane)
                     }
                 }
             }
-            items(section.windows, key = rowKey) { window ->
-                val target = state.paneTarget(window)
-                val description = when {
-                    target != null -> null
-                    window.paneId == null -> "No eligible pane. Run Pi in a single-pane window."
-                    else -> null // The list-wide stale notice already explains why rows are inactive.
+        }
+    }
+}
+
+@Composable
+private fun AgentListNotice(state: ConnectionState, mutating: Boolean, actionError: String?, onRefresh: () -> Unit) {
+    val workspace = state.snapshot?.workspace
+    Row(
+        Modifier.fillMaxWidth().padding(bottom = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            if (state.stale) Text(
+                "Stale snapshot — not current PC state",
+                style = MaterialTheme.typography.terminalMetadata,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            actionError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            state.uncertainMessage?.let { Text(it) }
+            val guidance = when (workspace) {
+                is Workspace.Ready -> if (workspace.windows.isEmpty()) {
+                    "No tmux windows reported. Start Pi in a window on the PC."
+                } else {
+                    "Choose a tmux window to check for Pi chat."
                 }
-                ListItem(
-                    headlineContent = { Text(window.name, style = MaterialTheme.typography.titleMedium) },
-                    supportingContent = description?.let { { Text(it) } },
-                    modifier = if (target == null) Modifier else Modifier.clickable(role = Role.Button) {
-                        onSelectPane(window, target)
-                    },
+                Workspace.NoSession -> "Start a tmux session on the PC and run Pi in a window."
+                Workspace.MultipleSessions -> "Glowkin supports one tmux session at a time. Manage sessions on the PC."
+                Workspace.Unavailable -> "Cannot read tmux. Check that tmux and a session are running on the PC."
+                null -> if (state.snapshot == null) {
+                    "No window list. Check Connection to reconnect."
+                } else {
+                    "This bridge does not report tmux windows. Update the PC bridge to open Pi chat."
+                }
+            }
+            Text(guidance, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        if (workspace != null) TextButton(onClick = onRefresh, enabled = !mutating) { Text("Refresh") }
+    }
+}
+
+@Composable
+private fun FolderCard(
+    label: String,
+    windows: List<WorkspaceWindow>,
+    state: ConnectionState,
+    onSelectPane: (WorkspaceWindow, PaneTarget) -> Unit,
+) {
+    var expanded by rememberSaveable { mutableStateOf(true) }
+    OutlinedCard(
+        modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+        colors = CardDefaults.outlinedCardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+    ) {
+        Row(
+            Modifier.fillMaxWidth()
+                .clickable(role = Role.Button, onClickLabel = if (expanded) "Collapse" else "Expand") { expanded = !expanded }
+                .semantics {
+                    heading()
+                    stateDescription = if (expanded) "Expanded" else "Collapsed"
+                }
+                .heightIn(min = 56.dp)
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (windows.first().folder != null) {
+                Icon(painterResource(R.drawable.ic_agent_folder), null, tint = MaterialTheme.colorScheme.primary)
+            }
+            Column(Modifier.weight(1f)) {
+                Text(label, style = MaterialTheme.typography.titleLarge.copy(fontFamily = PlexMono))
+                Text(
+                    if (windows.size == 1) "1 window" else "${windows.size} windows",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
+            val rotation = when {
+                expanded -> 0f
+                LocalLayoutDirection.current == LayoutDirection.Ltr -> -90f
+                else -> 90f
+            }
+            Icon(painterResource(R.drawable.ic_agent_disclosure), null, Modifier.rotate(rotation))
+        }
+        if (expanded) {
+            for (window in windows) {
+                HorizontalDivider(Modifier.padding(horizontal = 12.dp), color = MaterialTheme.colorScheme.outlineVariant)
+                AgentWindowRow(window, state, onSelectPane)
+            }
+        }
+    }
+}
+
+@Composable
+private fun AgentWindowRow(
+    window: WorkspaceWindow,
+    state: ConnectionState,
+    onSelectPane: (WorkspaceWindow, PaneTarget) -> Unit,
+) {
+    val target = state.paneTarget(window)
+    val status = when {
+        state.stale -> "Stale"
+        target != null -> "Can check"
+        window.paneId == null -> "No target"
+        else -> "Unavailable"
+    }
+    val statusColor = if (target != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+    val action = if (target == null) Modifier else Modifier.clickable(role = Role.Button, onClickLabel = "Check for Pi chat") {
+        onSelectPane(window, target)
+    }
+    Column(
+        Modifier.fillMaxWidth().then(action).heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(painterResource(R.drawable.ic_agent_window), null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(window.name, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+            Row(
+                Modifier.width(104.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(Modifier.size(7.dp).background(statusColor, CircleShape))
+                Text(status, style = MaterialTheme.typography.terminalMetadata, color = statusColor)
+            }
+        }
+        if (window.paneId == null) {
+            Text(
+                "No eligible pane. Run Pi in a single-pane window.",
+                Modifier.padding(start = 26.dp, top = 4.dp),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
     }
 }

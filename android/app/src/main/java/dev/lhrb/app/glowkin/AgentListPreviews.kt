@@ -1,0 +1,73 @@
+package dev.lhrb.app.glowkin
+
+import android.content.res.Configuration
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.material3.Scaffold
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.tooling.preview.Preview
+import dev.lhrb.app.glowkin.features.connection.domain.ConnectionState
+import dev.lhrb.app.glowkin.features.connection.domain.ConnectionStatus
+import dev.lhrb.app.glowkin.features.connection.domain.SessionTarget
+import dev.lhrb.app.glowkin.features.connection.domain.Snapshot
+import dev.lhrb.app.glowkin.features.connection.domain.Workspace
+import dev.lhrb.app.glowkin.features.connection.domain.WorkspaceFolder
+import dev.lhrb.app.glowkin.features.connection.domain.WorkspaceWindow
+import dev.lhrb.app.glowkin.ui.theme.GlowkinTheme
+
+@Preview(name = "Folders · light", widthDp = 390, heightDp = 740, uiMode = Configuration.UI_MODE_NIGHT_NO)
+@Preview(name = "Folders · dark", widthDp = 390, heightDp = 740, uiMode = Configuration.UI_MODE_NIGHT_YES)
+@Composable
+private fun AgentListFoldersPreview() = AgentListPreview(previewInventory)
+
+@Preview(name = "Refreshing stale inventory · large text", widthDp = 320, heightDp = 740, fontScale = 1.4f)
+@Composable
+private fun AgentListStalePreview() = AgentListPreview(
+    previewInventory.copy(status = ConnectionStatus.CONNECTING, stale = true),
+    mutating = true,
+)
+
+@Preview(name = "No tmux session", widthDp = 390, heightDp = 500)
+@Composable
+private fun AgentListRecoveryPreview() = AgentListPreview(
+    ConnectionState(status = ConnectionStatus.CONNECTED, snapshot = Snapshot("preview", Workspace.NoSession)),
+)
+
+@Composable
+private fun AgentListPreview(state: ConnectionState, mutating: Boolean = false) {
+    GlowkinTheme {
+        Scaffold(topBar = { AgentListHeader(onConnection = {}) }) { padding ->
+            AgentList(
+                state = state,
+                mutating = mutating,
+                actionError = null,
+                listState = rememberLazyListState(),
+                onRefresh = {},
+                onSelectPane = { _, _ -> },
+                modifier = Modifier.padding(padding).consumeWindowInsets(padding),
+            )
+        }
+    }
+}
+
+private val previewInventory = ConnectionState(
+    status = ConnectionStatus.CONNECTED,
+    snapshot = Snapshot(
+        "preview",
+        Workspace.Ready(
+            SessionTarget("\$0", "preview-session"),
+            "workbench",
+            listOf(
+                WorkspaceWindow("@1", "Build Agent", "%1", WorkspaceFolder("0", "website-redesign")),
+                WorkspaceWindow("@2", "UI Agent", "%2", WorkspaceFolder("0", "website-redesign")),
+                WorkspaceWindow("@3", "QA Agent", "%3", WorkspaceFolder("0", "website-redesign")),
+                WorkspaceWindow("@4", "Build Agent", "%4", WorkspaceFolder("1", "cli-refactor")),
+                WorkspaceWindow("@5", "Docs Agent", "%5", WorkspaceFolder("1", "cli-refactor")),
+                WorkspaceWindow("@6", "Research Agent", "%6", WorkspaceFolder("2", "mobile-sync")),
+                WorkspaceWindow("@7", "Split panes"),
+            ),
+        ),
+    ),
+)
