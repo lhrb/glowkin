@@ -23,6 +23,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -240,6 +242,8 @@ internal fun PiChatDetail(
     }
 }
 
+private val composerMenuShape = RoundedCornerShape(24.dp)
+
 @Composable
 private fun PiComposer(
     draft: String,
@@ -249,8 +253,10 @@ private fun PiComposer(
     showSend: Boolean,
     onSend: (() -> Unit)?,
     initiallyFocused: Boolean = false,
+    modelLabel: String = "Example model",
 ) {
     var focused by remember { mutableStateOf(initiallyFocused) }
+    var menuOpen by remember { mutableStateOf(false) }
     val expanded = focused || draft.isNotEmpty()
     val colors = MaterialTheme.colorScheme
     Surface(
@@ -262,36 +268,65 @@ private fun PiComposer(
         Box {
             PiDraftComposer(
                 draft, canEdit, syncing, expanded, onDraftChange, { focused = it },
-                Modifier.fillMaxWidth().padding(
-                    start = 16.dp,
-                    end = if (!expanded && showSend) 52.dp else 16.dp,
-                    top = if (expanded) 8.dp else 0.dp,
-                    bottom = if (expanded && showSend) 48.dp else if (expanded) 8.dp else 0.dp,
-                ).heightIn(min = if (expanded) 0.dp else 48.dp),
+                Modifier.fillMaxWidth().then(
+                    if (expanded) Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 48.dp)
+                    else Modifier.padding(horizontal = 52.dp).heightIn(min = 48.dp),
+                ),
             )
-            if (showSend) {
-                IconButton(
-                    onClick = { onSend?.invoke() },
-                    enabled = onSend != null,
-                    modifier = Modifier.align(Alignment.BottomEnd).padding(end = 4.dp),
-                ) {
-                    Box(
-                        Modifier.size(36.dp).background(
-                            if (onSend != null) Phosphor else colors.surfaceContainerHighest,
-                            CircleShape,
-                        ),
-                        contentAlignment = Alignment.Center,
+            Row(
+                Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box {
+                    IconButton(onClick = { menuOpen = true }) {
+                        Icon(painterResource(R.drawable.ic_add), contentDescription = "More actions")
+                    }
+                    DropdownMenu(
+                        expanded = menuOpen,
+                        onDismissRequest = { menuOpen = false },
+                        shape = composerMenuShape,
+                        containerColor = colors.surfaceContainerHigh,
                     ) {
-                        Icon(
-                            painterResource(R.drawable.ic_send_up),
-                            contentDescription = "Send",
-                            tint = if (onSend != null) Ink else colors.onSurfaceVariant,
-                        )
+                        PiComposerExampleAction { menuOpen = false }
+                    }
+                }
+                if (expanded) {
+                    Text(
+                        modelLabel,
+                        modifier = Modifier.weight(1f),
+                        style = MaterialTheme.typography.terminalMetadata,
+                        color = colors.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                } else {
+                    Spacer(Modifier.weight(1f))
+                }
+                if (showSend) {
+                    IconButton(onClick = { onSend?.invoke() }, enabled = onSend != null) {
+                        Box(
+                            Modifier.size(36.dp).background(
+                                if (onSend != null) Phosphor else colors.surfaceContainerHighest,
+                                CircleShape,
+                            ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                painterResource(R.drawable.ic_send_up),
+                                contentDescription = "Send",
+                                tint = if (onSend != null) Ink else colors.onSurfaceVariant,
+                            )
+                        }
                     }
                 }
             }
         }
     }
+}
+
+@Composable
+private fun PiComposerExampleAction(onClick: () -> Unit) {
+    DropdownMenuItem(text = { Text("Example") }, onClick = onClick)
 }
 
 @Composable
@@ -552,7 +587,11 @@ private fun PiAssistantReplyPreview() {
 @Composable
 private fun PiIdleComposerPreview() = PiComposerPreview()
 
-@Preview(name = "Composer · focused", widthDp = 400)
+@Preview(name = "Composer · action menu", widthDp = 400)
+@Composable
+private fun PiComposerMenuPreview() = PiComposerPreview(menuOpen = true)
+
+@Preview(name = "Composer · focused with example model", widthDp = 400)
 @Composable
 private fun PiFocusedComposerPreview() = PiComposerPreview(focused = true)
 
@@ -586,11 +625,23 @@ private fun PiComposerPreview(
     canEdit: Boolean = true,
     sending: Boolean = false,
     workingModel: String? = null,
+    menuOpen: Boolean = false,
 ) {
     GlowkinTheme(dynamicColor = false) {
         Surface {
             Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 if (workingModel != null) PiWorkingIndicator()
+                if (menuOpen) {
+                    Surface(
+                        shape = composerMenuShape,
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        shadowElevation = 6.dp,
+                    ) {
+                        Box(Modifier.width(180.dp).padding(vertical = 8.dp)) {
+                            PiComposerExampleAction {}
+                        }
+                    }
+                }
                 if (!canEdit) {
                     Text("Read-only draft. Send on PC.", style = MaterialTheme.typography.bodySmall)
                 }
@@ -603,14 +654,8 @@ private fun PiComposerPreview(
                     showSend = canEdit && workingModel == null && draft.isNotBlank(),
                     onSend = if (sending) null else ({ /* Preview only */ }),
                     initiallyFocused = focused,
+                    modelLabel = workingModel ?: "Example model",
                 )
-                if (workingModel != null) {
-                    Text(
-                        workingModel,
-                        style = MaterialTheme.typography.terminalMetadata,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
             }
         }
     }
