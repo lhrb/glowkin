@@ -15,10 +15,12 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.view.SoftwareKeyboardControllerCompat
 import androidx.lifecycle.ViewModelProvider
 import dev.lhrb.app.glowkin.features.connection.ConnectionModule
 import dev.lhrb.app.glowkin.features.connection.ConnectionViewModel
@@ -52,8 +54,14 @@ class MainActivity : ComponentActivity() {
                 val showConnection = recovering || connectionRequested
                 val canCloseConnection = connectionRequested && !recovering && state.status == ConnectionStatus.CONNECTED
                 val selectedName = paneName
+                val view = LocalView.current
                 val returnToOverview = {
-                    if (paneName != null) leaveDetail() else closeConnectionPage()
+                    if (paneName != null) {
+                        SoftwareKeyboardControllerCompat(view).hide()
+                        leaveDetail()
+                    } else {
+                        closeConnectionPage()
+                    }
                 }
                 BackHandler(enabled = selectedName != null || canCloseConnection, onBack = returnToOverview)
                 Scaffold(
