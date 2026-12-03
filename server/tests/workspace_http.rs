@@ -303,6 +303,77 @@ fn send_pi_draft_requires_input_and_exact_target_and_distinguishes_socket_outcom
 }
 
 #[test]
+fn opening_pi_chat_can_clear_only_the_observed_unread_event() {
+    let tmux = Tmux::new();
+    start_activity_session(&tmux);
+    tmux.run(&["new-window", "-d", "-n", "background", "/bin/sleep 300"]);
+    let bridge = Bridge::start(&tmux);
+    let snapshot: Value = serde_json::from_str(&bridge.request("GET", SNAPSHOT, "", "").1).unwrap();
+    let target = pane_target(&snapshot["workspace"], "background");
+    let pane = target["paneId"].as_str().unwrap();
+    let instance = uuid::Uuid::new_v4().simple().to_string();
+    tmux.run(&[
+        "set-option",
+        "-p",
+        "-t",
+        pane,
+        "@glowkin-chat",
+        &format!("active:{instance}"),
+    ]);
+    let source = "a".repeat(32);
+    let token = format!("{source}{}", "b".repeat(32));
+    let newer = format!("{source}{}", "c".repeat(32));
+    let publish = |token: &str| {
+        let expiry = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 60;
+        let value = format!("{expiry}|{pane}:done|{pane}={token}|+{pane}_+%0_");
+        tmux.run(&["set-option", "-s", "@glowkin-pi-signals", &value]);
+        value
+    };
+    let first = publish(&token);
+    let body = target.to_string();
+    let request_headers = format!(
+        "Content-Type: application/json\r\nContent-Length: {}\r\nx-glowkin-pi-unread: 1\r\n",
+        body.len()
+    );
+    let socket = PiSocket::bind(&instance);
+    for (reply_source, expect_token) in [("d".repeat(32), false), (source, true)] {
+        let reply = json!({
+            "status":"ok", "instanceId":instance, "draftRevision":"d".repeat(32),
+            "draft":null, "activity":"idle", "queued":false, "subagents":null,
+            "messages":[], "signalSource":reply_source
+        });
+        thread::scope(|scope| {
+            let pi = scope.spawn(|| socket.reply_once(Some(reply)));
+            let (status, headers, _) =
+                bridge.raw_request("POST", READ_PI_CHAT, &request_headers, &body);
+            assert_eq!(status, 200);
+            assert_eq!(pi.join().unwrap()["includeSignalSource"], true);
+            assert_eq!(
+                headers.contains(&format!("x-glowkin-pi-unread: {token}\r\n")),
+                expect_token
+            );
+        });
+    }
+    let signals = || tmux.run(&["show-options", "-sv", "@glowkin-pi-signals"]);
+    assert_eq!(signals(), first); // Reading chat does not itself acknowledge the event.
+    let current = publish(&newer);
+    let mut ack = target.clone();
+    ack["bridgeRevision"] = snapshot["revision"].clone();
+    ack["instanceId"] = json!(instance);
+    ack["token"] = json!(token);
+    let path = "/v1/workspace/ack-pi-unread";
+    assert_eq!(bridge.post_json(path, &ack).0, 204);
+    assert_eq!(signals(), current); // A newer event must keep its dot.
+    ack["token"] = json!(newer);
+    assert_eq!(bridge.post_json(path, &ack).0, 204);
+    assert_eq!(signals(), current.replace(&format!("+{pane}_"), ""));
+}
+
+#[test]
 fn draft_stream_pins_the_trusted_socket_and_preserves_input_gating_and_legacy_edits() {
     let tmux = Tmux::new();
     tmux.run(&[
