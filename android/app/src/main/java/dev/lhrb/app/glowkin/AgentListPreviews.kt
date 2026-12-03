@@ -60,7 +60,7 @@ private val previewInventory = ConnectionState(
             SessionTarget("\$0", "preview-session"),
             "workbench",
             listOf(
-                WorkspaceWindow("@1", "Build Agent", "%1", WorkspaceFolder("0", "website-redesign")),
+                WorkspaceWindow("@1", "Build Agent", "%1", WorkspaceFolder("0", "website-redesign"), null, true),
                 WorkspaceWindow("@2", "UI Agent", "%2", WorkspaceFolder("0", "website-redesign")),
                 WorkspaceWindow("@3", "QA Agent", "%3", WorkspaceFolder("0", "website-redesign")),
                 WorkspaceWindow("@4", "Build Agent", "%4", WorkspaceFolder("1", "cli-refactor")),
