@@ -151,7 +151,6 @@ class MainActivity : ComponentActivity() {
                         selectedName != null -> AgentEntryStatus(pane.route, state.error, modifier) {
                             if (recovery != null) PiDraftRecovery(recovery, discardRecovery)
                             PiSendControls(
-                                offersSend = false,
                                 sending = pane.sending,
                                 notice = pane.sendNotice,
                                 feedback = null,

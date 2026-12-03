@@ -1,16 +1,24 @@
 package dev.lhrb.app.glowkin
 
 import android.content.res.Configuration
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -26,6 +34,7 @@ import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
@@ -110,23 +119,118 @@ internal fun PiChatDetail(
             Modifier.fillMaxWidth().padding(bottom = 8.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
+            // Keep transient status above the composer so sync only resizes the conversation.
             notice?.let { Text(it, style = MaterialTheme.typography.titleSmall) }
+            if (pendingDraft && notice == null) Text("Syncing draft…", style = MaterialTheme.typography.bodySmall)
             if (queued) {
                 Text("Work queued on PC", style = MaterialTheme.typography.bodySmall)
             }
+            if (draftRecovery != null) PiDraftRecovery(draftRecovery, onDiscardDraftRecovery)
+            PiSendControls(sending, sendNotice, sendFeedback, sendDraft, onSend, onStopTrackingSend)
             if (draft == null) {
                 Text("Draft unavailable. Send on PC.", style = MaterialTheme.typography.bodyMedium)
             } else {
-                PiDraftComposer(draft, canEdit, syncingDraft || sending, onDraftChange)
                 if (!offersSend && sendFeedback == null && sendNotice == null) {
                     Text(if (canEdit) "Send on PC" else "Read-only draft. Send on PC.", style = MaterialTheme.typography.bodySmall)
                 }
+                PiComposer(
+                    draft = draft,
+                    canEdit = canEdit,
+                    syncing = syncingDraft || sending,
+                    onDraftChange = onDraftChange,
+                    showSend = (draft.isNotBlank() || onSend != null) && offersSend && sendDraft != null &&
+                        (sending || sendNotice !is PiSendNotice.Unconfirmed),
+                    onSend = onSend.takeUnless { sending },
+                )
             }
-            if (pendingDraft) Text("Syncing draft…", style = MaterialTheme.typography.bodySmall)
-            if (draftRecovery != null) PiDraftRecovery(draftRecovery, onDiscardDraftRecovery)
-            PiSendControls(offersSend, sending, sendNotice, sendFeedback, sendDraft, onSend, onStopTrackingSend)
         }
     }
+}
+
+private val composerMenuShape = RoundedCornerShape(24.dp)
+
+@Composable
+private fun PiComposer(
+    draft: String,
+    canEdit: Boolean,
+    syncing: Boolean,
+    onDraftChange: (String, String) -> Unit,
+    showSend: Boolean,
+    onSend: (() -> Unit)?,
+    initiallyFocused: Boolean = false,
+) {
+    var focused by remember { mutableStateOf(initiallyFocused) }
+    var menuOpen by remember { mutableStateOf(false) }
+    val expanded = focused || draft.isNotEmpty()
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(if (expanded) 24.dp else 28.dp),
+        color = colors.surfaceContainerLow,
+        border = BorderStroke(1.dp, colors.outlineVariant),
+    ) {
+        Box {
+            PiDraftComposer(
+                draft, canEdit, syncing, expanded, onDraftChange, { focused = it },
+                Modifier.fillMaxWidth().then(
+                    if (expanded) Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 48.dp)
+                    else Modifier.padding(horizontal = 52.dp).heightIn(min = 48.dp),
+                ),
+            )
+            Row(
+                Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box {
+                    IconButton(onClick = { menuOpen = true }) {
+                        Icon(painterResource(R.drawable.ic_add), contentDescription = "More actions")
+                    }
+                    DropdownMenu(
+                        expanded = menuOpen,
+                        onDismissRequest = { menuOpen = false },
+                        shape = composerMenuShape,
+                        containerColor = colors.surfaceContainerHigh,
+                    ) {
+                        PiComposerExampleAction { menuOpen = false }
+                    }
+                }
+                if (expanded) {
+                    Text(
+                        "Example model",
+                        modifier = Modifier.weight(1f),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                } else {
+                    Spacer(Modifier.weight(1f))
+                }
+                if (showSend) {
+                    IconButton(onClick = { onSend?.invoke() }, enabled = onSend != null) {
+                        Box(
+                            Modifier.size(36.dp).background(
+                                if (onSend != null) colors.primary else colors.surfaceContainerHighest,
+                                CircleShape,
+                            ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                painterResource(R.drawable.ic_send_up),
+                                contentDescription = "Send",
+                                tint = if (onSend != null) colors.onPrimary else colors.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PiComposerExampleAction(onClick: () -> Unit) {
+    DropdownMenuItem(text = { Text("Example") }, onClick = onClick)
 }
 
 @Composable
@@ -141,7 +245,6 @@ internal fun PiDraftRecovery(text: String, onDiscard: () -> Unit) {
 
 @Composable
 internal fun PiSendControls(
-    offersSend: Boolean,
     sending: Boolean,
     notice: PiSendNotice?,
     feedback: String?,
@@ -202,8 +305,6 @@ internal fun PiSendControls(
                 },
             )
         }
-    } else if (offersSend && draft != null) {
-        Button(onClick = { onSend?.invoke() }, enabled = !sending && onSend != null) { Text("Send") }
     }
 }
 
@@ -308,6 +409,53 @@ private fun PiChatDetailPreview() {
                 offersSend = true,
                 onSend = {},
             )
+        }
+    }
+}
+
+@Preview(name = "Composer · idle", widthDp = 400)
+@Composable
+private fun PiIdleComposerPreview() = PiComposerPreview()
+
+@Preview(name = "Composer · action menu", widthDp = 400)
+@Composable
+private fun PiComposerMenuPreview() = PiComposerPreview(menuOpen = true)
+
+@Preview(name = "Composer · focused with model", widthDp = 400)
+@Composable
+private fun PiFocusedComposerPreview() = PiComposerPreview(focused = true)
+
+@Preview(name = "Composer · expanded with Send", widthDp = 400)
+@Composable
+private fun PiExpandedComposerPreview() = PiComposerPreview(draft = "Please summarize the report.\n\nInclude the open questions.")
+
+@Preview(name = "Composer · ten-line cap", widthDp = 400)
+@Composable
+private fun PiCappedComposerPreview() = PiComposerPreview(draft = (1..13).joinToString("\n") { "Draft line $it" })
+
+@Composable
+private fun PiComposerPreview(draft: String = "", focused: Boolean = false, menuOpen: Boolean = false) {
+    GlowkinTheme(dynamicColor = false) {
+        Surface {
+            Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (menuOpen) {
+                    Surface(shape = composerMenuShape, color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        shadowElevation = 6.dp) {
+                        Box(Modifier.width(180.dp).padding(vertical = 8.dp)) {
+                            PiComposerExampleAction {}
+                        }
+                    }
+                }
+                PiComposer(
+                    draft = draft,
+                    canEdit = true,
+                    syncing = false,
+                    onDraftChange = { _, _ -> },
+                    showSend = draft.isNotBlank(),
+                    onSend = {},
+                    initiallyFocused = focused,
+                )
+            }
         }
     }
 }
