@@ -39,6 +39,7 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -48,6 +49,7 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
+import androidx.core.view.SoftwareKeyboardControllerCompat
 import dev.lhrb.app.glowkin.features.connection.PiSendNotice
 import dev.lhrb.app.glowkin.ui.theme.GlowkinTheme
 import kotlinx.coroutines.delay
@@ -127,14 +129,18 @@ internal fun PiChatDetail(
     val sendAndFollow: (() -> Unit)? = onSend?.let { send ->
         { if (send()) jumpToLatest() }
     }
+    val view = LocalView.current
     val waitingToSend = waitForDraftOnSend()
-    val composerSend: (() -> Unit)? = if (!sending && (waitingToSend || sendAndFollow != null)) {
+    val composerSend: (() -> Unit)? = if (!sending && (waitingToSend || onSend != null)) {
         {
             if (waitingToSend || waitForDraftOnSend()) {
                 syncWaitTaps++
             } else {
                 syncWaitTaps = 0
-                sendAndFollow?.invoke()
+                if (onSend?.invoke() == true) {
+                    SoftwareKeyboardControllerCompat(view).hide()
+                    jumpToLatest()
+                }
             }
         }
     } else null
