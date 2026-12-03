@@ -120,6 +120,7 @@ function openPublisher(pane: string, path: SocketSource) {
 
   void connect();
   return {
+    instance,
     publish(next: Signal) {
       state = next;
       flush();
@@ -170,8 +171,12 @@ export default function (pi: ExtensionAPI) {
     publish();
   });
 
+  // Share the live publisher identity with structured chat in this Pi process.
+  const sourceKey = Symbol.for("glowkin:pi-signal-source");
+  const sources = globalThis as Record<symbol, string | undefined>;
   const attach = (path: SocketSource) => {
     publisher = openPublisher(pane, path);
+    sources[sourceKey] = publisher.instance;
     publish(); // Also picks up attention reported by an earlier session_start handler.
   };
   pi.on("session_start", (_event, ctx) => {
@@ -188,6 +193,7 @@ export default function (pi: ExtensionAPI) {
     shutDown = true;
     unsubscribe();
     attention.clear();
+    if (publisher && sources[sourceKey] === publisher.instance) delete sources[sourceKey];
     publisher?.close();
     publisher = undefined;
   });

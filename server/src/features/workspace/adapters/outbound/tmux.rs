@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::OsStr,
     fmt::Write,
     io,
@@ -18,11 +18,12 @@ use tokio::{
 
 use super::{
     Folder, InputError, OpenError, PaneActivity, PaneInput, PaneInputCommand, PaneKey, PaneTarget,
-    PiChatError, ReadError, Session, Target, Window, Workspace,
+    PiChatError, PiInstanceId, ReadError, Session, Target, UnreadToken, Window, Workspace,
 };
 
 const DEADLINE: Duration = Duration::from_secs(2);
 const OUTPUT_LIMIT: usize = 64 * 1024;
+const SIGNALS: &str = "@glowkin-pi-signals";
 // tmux executes after-capture-pane even with -p. Refuse hooks rather than
 // running arbitrary PC actions or temporarily changing tmux configuration.
 const PANE_READ_ELIGIBLE: &str = "#{&&:#{==:#{window_panes},1},#{==:#{after-capture-pane},}}";
@@ -80,9 +81,14 @@ impl Tmux {
         } else {
             String::new()
         };
+        let unread_panes_field = if with_signals {
+            "#{P:#{pane_id} }\t"
+        } else {
+            ""
+        };
         // list-commands expands inventory without after-list-windows or after-display-message hooks.
         let rows = format!(
-            "#{{S:#{{W:{folder_field}#{{pid}}\t#{{start_time}}\t#{{session_id}}\t#{{window_id}}\t{pane_field}#{{session_name}}\t#{{window_name}}\n}}}}"
+            "#{{S:#{{W:{unread_panes_field}{folder_field}#{{pid}}\t#{{start_time}}\t#{{session_id}}\t#{{window_id}}\t{pane_field}#{{session_name}}\t#{{window_name}}\n}}}}"
         );
         let ready = if with_signals {
             format!("{rows}signals")
@@ -192,6 +198,64 @@ impl Tmux {
             .await
             .map_err(|_| PiChatError::Uncertain)?;
         parse_pi_chat_marker(output)
+    }
+
+    pub(super) async fn unread_token(&self, target: &PaneTarget) -> Option<String> {
+        let out = self
+            .run(&[
+                "if-shell",
+                "-F",
+                "#{==:#{after-show-options},}",
+                "show-options -sqv @glowkin-pi-signals",
+            ])
+            .await
+            .ok()?;
+        if !out.status.success() || !out.stderr.is_empty() {
+            return None;
+        }
+        let pane = format!("%{}", target.pane_id);
+        let (records, unread) = leased_signals(&out.stdout)?;
+        if !unread_panes(unread).any(|id| id == pane.as_str()) {
+            return None;
+        }
+        let mut tokens = records.split('|').filter_map(|record| {
+            let (id, token) = record.split_once('=')?;
+            (id == pane.as_str()).then_some(token)
+        });
+        let token = UnreadToken::new(tokens.next()?)?;
+        tokens.next().is_none().then(|| token.as_str().to_owned())
+    }
+
+    pub(crate) async fn acknowledge_unread(
+        &self,
+        target: PaneTarget,
+        instance: PiInstanceId<'_>,
+        token: UnreadToken<'_>,
+    ) -> io::Result<()> {
+        let (window, pane, mut guard) = pane_read_selection(&target);
+        let token = token.as_str();
+        let instance = instance.as_str();
+        for check in [
+            "#{==:#{pane_dead},0}".to_owned(),
+            "#{==:#{after-set-option},}".to_owned(),
+            format!("#{{==:#{{@glowkin-chat}},active:{instance}}}"),
+            format!("#{{e|>:#{{s/[|].*//:{SIGNALS}}},#{{T:#{{l:%s}}}}}}"),
+            format!("#{{m:*|{pane}={token}|*,#{{{SIGNALS}}}}}"),
+            format!("#{{m:*+{pane}_*,#{{{SIGNALS}}}}}"),
+        ] {
+            guard = format!("#{{&&:{guard},{check}}}");
+        }
+        // Compare and remove just this pane's marker in the same tmux queue.
+        // Do not write back a copy that could resurrect another pane's dot.
+        let clear = format!("set-option -sF {SIGNALS} '#{{s/[+]{pane}_//:{SIGNALS}}}'");
+        let out = self
+            .run(&["if-shell", "-F", "-t", &window, &guard, &clear])
+            .await?;
+        if out.status.success() && out.stderr.is_empty() {
+            Ok(())
+        } else {
+            Err(io::Error::other("could not acknowledge Pi unread marker"))
+        }
     }
 
     pub(crate) async fn send_input(&self, command: PaneInputCommand) -> Result<(), InputError> {
@@ -434,6 +498,7 @@ fn parse_inventory(bytes: &[u8], has_panes: bool) -> Option<Workspace> {
             pane_id,
             folder: None,
             activity: None,
+            unread: false,
         });
         Some(session_name.to_owned())
     };
@@ -465,11 +530,17 @@ fn parse_inventory_with_metadata(mut bytes: &[u8], with_signals: bool) -> Option
     let mut signals = None;
     let mut inventory = Vec::new();
     let mut folders = Vec::new();
+    let mut pane_lists = Vec::new();
     let mut keys = HashMap::new();
     while !bytes.is_empty() {
         if with_signals && let Some(rest) = bytes.strip_prefix(b"signals\n") {
             signals = Some(rest);
             break;
+        }
+        if with_signals {
+            let end = bytes.iter().position(|&byte| byte == b'\t')?;
+            pane_lists.push(std::str::from_utf8(&bytes[..end]).ok()?);
+            bytes = &bytes[end + 1..];
         }
         let (path, row) = read_quoted_field(bytes)?;
         let end = row.iter().position(|&byte| byte == b'\n')? + 1;
@@ -491,50 +562,62 @@ fn parse_inventory_with_metadata(mut bytes: &[u8], with_signals: bool) -> Option
     let Workspace::Ready(mut session) = parse_inventory(&inventory, true)? else {
         return None;
     };
-    let activities = signals.and_then(leased_activities).unwrap_or_default();
     for (window, folder) in session.windows.iter_mut().zip(folders) {
         window.folder = folder;
-        window.activity = window
-            .pane_id
-            .as_ref()
-            .and_then(|pane| activities.get(pane.as_bytes()).copied().flatten());
+    }
+    if let Some((records, unread)) = signals.and_then(leased_signals) {
+        let activities = pane_activities(records);
+        let unread: HashSet<_> = unread_panes(unread).collect();
+        for (window, panes) in session.windows.iter_mut().zip(pane_lists) {
+            window.activity = window
+                .pane_id
+                .as_deref()
+                .and_then(|pane| activities.get(pane).copied().flatten());
+            window.unread = panes.split_ascii_whitespace().any(|pane| unread.contains(pane));
+        }
     }
     Some(Workspace::Ready(session))
 }
 
-fn leased_activities(bytes: &[u8]) -> Option<HashMap<&[u8], Option<PaneActivity>>> {
-    // Receiver format: <expiry>|%<pane>:<label>|... followed by the local unread tail.
-    let mut fields = bytes.split_inclusive(|&byte| byte == b'|');
-    let lease = fields.next()?.strip_suffix(b"|")?;
-    if !lease.iter().all(u8::is_ascii_digit) {
+fn leased_signals(bytes: &[u8]) -> Option<(&str, &str)> {
+    // Receiver format: expiry|pane:label|pane=source-and-event|...|+pane_+pane_...
+    let (lease, rest) = std::str::from_utf8(bytes).ok()?.trim_end().split_once('|')?;
+    if !lease.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
-    let expiry: u64 = std::str::from_utf8(lease).ok()?.parse().ok()?;
+    let expiry: u64 = lease.parse().ok()?;
     if expiry <= SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() {
         return None;
     }
+    if let Some((records, unread)) = rest.split_once("|+") {
+        return Some((records, unread));
+    }
+    Some((rest.strip_suffix('|')?, ""))
+}
 
+fn unread_panes(tail: &str) -> impl Iterator<Item = &str> {
+    tail.split('+')
+        .filter_map(|marker| marker.strip_suffix('_').filter(|pane| valid_pane_id(pane)))
+}
+
+fn valid_pane_id(pane: &str) -> bool {
+    pane.strip_prefix('%').is_some_and(|id| {
+        !id.is_empty() && id.len() <= 10 && id.bytes().all(|byte| byte.is_ascii_digit())
+    })
+}
+
+fn pane_activities(records: &str) -> HashMap<&str, Option<PaneActivity>> {
     let mut activities = HashMap::new();
-    for field in fields {
-        if field.starts_with(b"+") {
-            break;
-        }
-        let Some(colon) = field.iter().position(|&byte| byte == b':') else {
-            continue;
-        };
-        let (pane, label) = field.split_at(colon);
-        let Some(digits) = pane.strip_prefix(b"%") else {
-            continue;
-        };
-        if digits.is_empty() || digits.len() > 10 || !digits.iter().all(u8::is_ascii_digit) {
+    for (pane, label) in records.split('|').filter_map(|record| record.split_once(':')) {
+        if !valid_pane_id(pane) {
             continue;
         }
         let activity = match label {
-            b":busy|" => Some(PaneActivity::Busy),
-            b":idle|" => Some(PaneActivity::Idle),
-            b":done|" => Some(PaneActivity::Done),
-            b":needs_input|" => Some(PaneActivity::NeedsInput),
-            b":permission|" => Some(PaneActivity::Permission),
+            "busy" => Some(PaneActivity::Busy),
+            "idle" => Some(PaneActivity::Idle),
+            "done" => Some(PaneActivity::Done),
+            "needs_input" => Some(PaneActivity::NeedsInput),
+            "permission" => Some(PaneActivity::Permission),
             _ => None,
         };
         // A duplicate record has no unambiguous current activity.
@@ -543,7 +626,7 @@ fn leased_activities(bytes: &[u8]) -> Option<HashMap<&[u8], Option<PaneActivity>
             .and_modify(|value| *value = None)
             .or_insert(activity);
     }
-    Some(activities)
+    activities
 }
 
 fn read_quoted_field(mut bytes: &[u8]) -> Option<(Vec<u8>, &[u8])> {

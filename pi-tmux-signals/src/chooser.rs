@@ -12,10 +12,10 @@ const OPTION: &str = "@glowkin-pi-signals";
 const RENEW: Duration = Duration::from_secs(2);
 const LEASE_SECONDS: u64 = 6;
 
-#[derive(PartialEq)]
 struct PaneState {
     instance: String,
     label: &'static str,
+    attention_event: Option<u128>,
 }
 
 pub(crate) struct Chooser {
@@ -24,6 +24,7 @@ pub(crate) struct Chooser {
     next_server_check: Option<Instant>,
     states: HashMap<String, PaneState>,
     pending: HashMap<String, bool>,
+    last_event: u128,
     next_refresh: Instant,
     failed: bool,
 }
@@ -43,6 +44,7 @@ impl Chooser {
             next_server_check: expected.map(|_| Instant::now()),
             states: HashMap::new(),
             pending: HashMap::new(),
+            last_event: 0,
             next_refresh: Instant::now(),
             failed: false,
         })
@@ -50,28 +52,41 @@ impl Chooser {
 
     pub(crate) fn observe(&mut self, source: Source, state: &'static str) {
         let Source { pane, instance } = source;
+        let attention = matches!(state, "done" | "needs_input" | "needs_permission");
         if state == "gone" {
             if self.states.remove(&pane).is_none() {
                 return;
             }
         } else {
-            let next = PaneState {
-                instance,
-                label: if state == "needs_permission" {
-                    "permission"
-                } else {
-                    state
-                },
+            let label = if state == "needs_permission" {
+                "permission"
+            } else {
+                state
             };
-            if self.states.get(&pane) == Some(&next) {
+            if self
+                .states
+                .get(&pane)
+                .is_some_and(|old| old.instance == instance && old.label == label)
+            {
                 return;
             }
-            self.states.insert(pane.clone(), next);
+            let attention_event = attention.then(|| {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default();
+                self.last_event = now.as_nanos().max(self.last_event + 1);
+                self.last_event
+            });
+            self.states.insert(
+                pane.clone(),
+                PaneState {
+                    instance,
+                    label,
+                    attention_event,
+                },
+            );
         }
-        self.pending.insert(
-            pane,
-            matches!(state, "done" | "needs_input" | "needs_permission"),
-        );
+        self.pending.insert(pane, attention);
         self.refresh();
     }
 
@@ -146,6 +161,17 @@ impl Chooser {
                 // Pane IDs and state names come from the receiver's validated frames.
                 write!(snapshot, "{pane}:{}|", state.label)
                     .expect("writing to a String cannot fail");
+                if let Some(event) = state.attention_event {
+                    // Keep the chooser's unread tail unchanged. This record identifies
+                    // the source and transition even across lease renewals.
+                    write!(
+                        snapshot,
+                        "{pane}={}{:08x}{event:024x}|",
+                        state.instance,
+                        std::process::id(),
+                    )
+                    .expect("writing to a String cannot fail");
+                }
             }
             // tmux owns acknowledgements. Preserve its live marker tail on renewal,
             // but replace each changed pane's marker in the same format expansion.

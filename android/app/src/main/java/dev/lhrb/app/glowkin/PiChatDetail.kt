@@ -60,6 +60,9 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.core.view.SoftwareKeyboardControllerCompat
 import dev.lhrb.app.glowkin.features.connection.PiSendNotice
+import dev.lhrb.app.glowkin.features.connection.domain.PiActivity
+import dev.lhrb.app.glowkin.features.connection.domain.PiToolRun
+import dev.lhrb.app.glowkin.features.connection.domain.PiToolState
 import dev.lhrb.app.glowkin.ui.theme.GlowkinTheme
 import dev.lhrb.app.glowkin.ui.theme.Ink
 import dev.lhrb.app.glowkin.ui.theme.Phosphor
@@ -69,7 +72,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 
-internal data class PiChatMessage(val id: String, val role: PiChatRole, val text: String, val tool: String? = null)
+internal data class PiChatMessage(
+    val id: String,
+    val role: PiChatRole,
+    val text: String,
+    val tool: String? = null,
+    val toolState: PiToolState? = null,
+)
 
 internal enum class PiChatRole { USER, ASSISTANT, TOOL }
 
@@ -95,6 +104,9 @@ internal fun PiChatDetail(
     draftRecovery: String? = null,
     onDiscardDraftRecovery: () -> Unit = {},
     sendDraft: String? = draft,
+    activity: PiActivity? = null,
+    model: String? = null,
+    toolRuns: List<PiToolRun> = emptyList(),
 ) {
     val quietSync = pendingDraft && notice == null && draftRecovery == null
     var showSyncHint by remember(quietSync) { mutableStateOf(false) }
@@ -113,7 +125,7 @@ internal fun PiChatDetail(
     }
     val runningSubagents = subagents.orEmpty()
     // A zero-height end marker lets even a tall final entry scroll fully into view.
-    val endIndex = maxOf(messages.size, 1) + if (runningSubagents.isEmpty()) 0 else 1
+    val endIndex = maxOf(messages.size + toolRuns.size, 1) + if (runningSubagents.isEmpty()) 0 else 1
     val listState = rememberLazyListState(initialFirstVisibleItemIndex = endIndex)
     var followingLatest by rememberSaveable { mutableStateOf(true) }
     val historyScroll = remember(listState) {
@@ -126,7 +138,7 @@ internal fun PiChatDetail(
             }
         }
     }
-    LaunchedEffect(messages, runningSubagents) {
+    LaunchedEffect(messages, toolRuns, runningSubagents) {
         // Re-anchor on conversation or viewport changes, not on local tool expansion/collapse.
         snapshotFlow { listState.layoutInfo.viewportSize to followingLatest }.collectLatest { (_, following) ->
             if (following) {
@@ -164,7 +176,7 @@ internal fun PiChatDetail(
                 state = listState,
                 contentPadding = PaddingValues(vertical = 16.dp),
             ) {
-                if (messages.isEmpty()) {
+                if (messages.isEmpty() && toolRuns.isEmpty()) {
                     item { Text("No messages to show.", style = MaterialTheme.typography.bodyMedium) }
                 }
                 itemsIndexed(messages, key = { _, message -> message.id }) { index, message ->
@@ -181,6 +193,11 @@ internal fun PiChatDetail(
                                 }
                             }
                         }
+                    }
+                }
+                itemsIndexed(toolRuns, key = { _, run -> run.id }) { index, run ->
+                    Box(Modifier.padding(top = if (messages.isEmpty() && index == 0) 0.dp else 24.dp)) {
+                        PiToolRunCard(run)
                     }
                 }
                 if (runningSubagents.isNotEmpty()) {
@@ -217,6 +234,7 @@ internal fun PiChatDetail(
                 )
                 showSyncHint -> Text("Syncing draft…", style = MaterialTheme.typography.terminalMetadata)
             }
+            if (activity == PiActivity.WORKING) PiWorkingIndicator()
             if (queued) {
                 Text("Work queued on PC", style = MaterialTheme.typography.terminalMetadata)
             }
@@ -236,6 +254,7 @@ internal fun PiChatDetail(
                     showSend = (draft.isNotBlank() || onSend != null) && offersSend &&
                         (sendDraft != null || waitingToSend) && (sending || sendNotice !is PiSendNotice.Unconfirmed),
                     onSend = composerSend,
+                    modelLabel = model,
                 )
             }
         }
@@ -253,7 +272,7 @@ private fun PiComposer(
     showSend: Boolean,
     onSend: (() -> Unit)?,
     initiallyFocused: Boolean = false,
-    modelLabel: String = "Example model",
+    modelLabel: String? = null,
 ) {
     var focused by remember { mutableStateOf(initiallyFocused) }
     var menuOpen by remember { mutableStateOf(false) }
@@ -292,7 +311,7 @@ private fun PiComposer(
                 }
                 if (expanded) {
                     Text(
-                        modelLabel,
+                        modelLabel ?: "Example model",
                         modifier = Modifier.weight(1f),
                         style = MaterialTheme.typography.terminalMetadata,
                         color = colors.onSurfaceVariant,
@@ -448,14 +467,22 @@ private fun PiToolResult(
     initiallyExpanded: Boolean = false,
     beforeCollapse: () -> Unit = {},
 ) {
+    val tool = message.tool?.takeIf { it.isNotBlank() }
+    val state = message.toolState
     PiToolCard(
         id = message.id,
-        title = message.tool?.let { "Tool result: $it" } ?: "Tool result",
-        output = message.text,
+        title = if (tool == null) "Tool result" else if (state == null) "Tool result: $tool" else tool,
+        output = message.text.takeIf { state == null || it.isNotBlank() },
         initiallyExpanded = initiallyExpanded,
-        showOutputPreview = true,
+        showOutputPreview = state == null,
+        state = state,
         beforeCollapse = beforeCollapse,
     )
+}
+
+@Composable
+private fun PiToolRunCard(run: PiToolRun) {
+    PiToolCard(id = run.id, title = run.tool, output = null, state = run.state)
 }
 
 @Composable
@@ -465,7 +492,7 @@ private fun PiToolCard(
     output: String?,
     initiallyExpanded: Boolean = false,
     showOutputPreview: Boolean = false,
-    summary: (@Composable () -> Unit)? = null,
+    state: PiToolState? = null,
     beforeCollapse: () -> Unit = {},
 ) {
     var expanded by remember(id) { mutableStateOf(initiallyExpanded) }
@@ -489,7 +516,7 @@ private fun PiToolCard(
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Text(title, style = MaterialTheme.typography.titleSmall)
-            summary?.invoke()
+            if (state != null) PiToolStatus(state)
             if (output != null) {
                 if (expanded) {
                     PiChatMarkdown(output, Modifier.fillMaxWidth())
@@ -611,12 +638,29 @@ private fun PiReadOnlyComposerPreview() = PiComposerPreview(draft = "Shared PC d
 @Composable
 private fun PiSendingComposerPreview() = PiComposerPreview(draft = "Check yesterday’s report.", sending = true)
 
-@Preview(name = "Composer · Working and model (preview only)", widthDp = 400)
+@Preview(name = "Composer · Working and model", widthDp = 400, heightDp = 300)
 @Composable
-private fun PiWorkingComposerPreview() = PiComposerPreview(
-    draft = "Also check the archive.",
-    workingModel = "Claude Sonnet 4.6",
-)
+private fun PiWorkingComposerPreview() {
+    GlowkinTheme(dynamicColor = false) {
+        Surface {
+            PiChatDetail(
+                messages = listOf(PiChatMessage("user", PiChatRole.USER, "Where is the daily export?")),
+                subagents = null,
+                draft = "Also check the archive.",
+                canEdit = true,
+                notice = null,
+                queued = false,
+                onDraftChange = { _, _ -> },
+                modifier = Modifier,
+                offersSend = true,
+                sendFeedback = "Send available when Pi is idle.",
+                activity = PiActivity.WORKING,
+                model = "Claude Sonnet 4.6",
+                toolRuns = listOf(PiToolRun("running", "grep", PiToolState.RUNNING)),
+            )
+        }
+    }
+}
 
 @Composable
 private fun PiComposerPreview(
@@ -624,13 +668,11 @@ private fun PiComposerPreview(
     focused: Boolean = false,
     canEdit: Boolean = true,
     sending: Boolean = false,
-    workingModel: String? = null,
     menuOpen: Boolean = false,
 ) {
     GlowkinTheme(dynamicColor = false) {
         Surface {
             Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (workingModel != null) PiWorkingIndicator()
                 if (menuOpen) {
                     Surface(
                         shape = composerMenuShape,
@@ -651,10 +693,9 @@ private fun PiComposerPreview(
                     canEdit = canEdit,
                     syncing = sending,
                     onDraftChange = { _, _ -> },
-                    showSend = canEdit && workingModel == null && draft.isNotBlank(),
+                    showSend = canEdit && draft.isNotBlank(),
                     onSend = if (sending) null else ({ /* Preview only */ }),
                     initiallyFocused = focused,
-                    modelLabel = workingModel ?: "Example model",
                 )
             }
         }
@@ -672,31 +713,30 @@ private fun PiWorkingIndicator() {
     }
 }
 
-@Preview(name = "Tool cards · running, finished, failed (preview only)", widthDp = 400)
+@Preview(name = "Tool cards · running, finished, failed", widthDp = 400)
 @Composable
 private fun PiToolStatesPreview() {
     GlowkinTheme(dynamicColor = false) {
         Surface {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                PiToolCard("running", "Search files", output = null, summary = {
-                    PiToolStatus("reports/archive", "Running")
-                })
-                PiToolCard("finished", "Read file", output = demoToolResult.text, summary = {
-                    PiToolStatus("reports/config.toml", "Finished")
-                })
-                PiToolCard("failed", "Read file", output = "File not found.", summary = {
-                    PiToolStatus("reports/daily/missing.txt", "Failed", failed = true)
-                })
+                PiToolRunCard(PiToolRun("running", "grep", PiToolState.RUNNING))
+                PiToolResult(demoToolResult.copy(tool = "read", toolState = PiToolState.FINISHED))
+                PiToolResult(PiChatMessage("failed", PiChatRole.TOOL, "File not found.", "read", PiToolState.FAILED))
             }
         }
     }
 }
 
 @Composable
-private fun PiToolStatus(target: String, status: String, failed: Boolean = false) {
+private fun PiToolStatus(state: PiToolState) {
+    val label = when (state) {
+        PiToolState.RUNNING -> "Running"
+        PiToolState.FINISHED -> "Finished"
+        PiToolState.FAILED -> "Failed"
+    }
     val colors = MaterialTheme.colorScheme
-    Text(target, style = MaterialTheme.typography.terminalMetadata, color = colors.onSurfaceVariant)
-    Text(status, style = MaterialTheme.typography.bodySmall, color = if (failed) colors.error else colors.onSurfaceVariant)
+    Text(label, style = MaterialTheme.typography.bodySmall,
+        color = if (state == PiToolState.FAILED) colors.error else colors.onSurfaceVariant)
 }
 
 @Preview(name = "Expanded tool result", widthDp = 320)

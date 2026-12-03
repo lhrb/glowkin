@@ -39,6 +39,10 @@ struct Request<'a> {
 enum Operation<'a> {
     Read {
         include_send: bool,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        include_details: bool,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        include_signal_source: bool,
     },
     Subscribe,
     Edit {
@@ -73,6 +77,12 @@ pub(crate) struct ChatSnapshot {
     subagents: Option<Vec<String>>,
     activity: Activity,
     queued: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_runs: Option<Vec<ToolRun>>,
+    #[serde(skip_serializing)]
+    pub(super) signal_source: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -85,6 +95,24 @@ struct ChatMessage {
     tool: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     text_complete: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_state: Option<ToolState>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ToolRun {
+    id: String,
+    tool: String,
+    state: ToolState,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ToolState {
+    Running,
+    Finished,
+    Failed,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -209,9 +237,26 @@ enum DraftReply {
 pub(super) async fn read(
     target: &PaneTarget,
     instance: PiInstanceId<'_>,
+    include_details: bool,
+    include_signal_source: bool,
 ) -> Result<ChatSnapshot, PiChatError> {
-    let ReadReply::Ok(snapshot) =
-        exchange(target, instance, Operation::Read { include_send: true }).await?;
+    let ReadReply::Ok(mut snapshot) = exchange(
+        target,
+        instance,
+        Operation::Read {
+            include_send: true,
+            include_details,
+            include_signal_source,
+        },
+    )
+    .await?;
+    if !include_details {
+        snapshot.model = None;
+        snapshot.tool_runs = None;
+        for message in &mut snapshot.messages {
+            message.tool_state = None;
+        }
+    }
     if snapshot.instance_id != instance.as_str()
         || snapshot
             .send_epoch
@@ -508,7 +553,11 @@ mod tests {
             "subagents":null,"activity":"respond_on_pc","queued":false,
         });
         let wire = format!("{response}\n");
-        let request = request(Operation::Read { include_send: true });
+        let request = request(Operation::Read {
+            include_send: true,
+            include_details: false,
+            include_signal_source: false,
+        });
         let (result, seen) = timeout(DEADLINE, async {
             tokio::join!(
                 exchange_at::<ReadReply>(&fixture.root, fixture.uid, &request),

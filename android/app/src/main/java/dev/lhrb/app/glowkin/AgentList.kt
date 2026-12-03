@@ -210,6 +210,7 @@ private fun AgentWindowRow(
     onSelectPane: (WorkspaceWindow, PaneTarget) -> Unit,
 ) {
     val target = state.paneTarget(window)
+    val unread = window.unread && !state.stale
     val activity = window.activity.takeIf { target != null }
     val status = when (activity) {
         PaneActivity.BUSY -> "Working"
@@ -229,8 +230,10 @@ private fun AgentWindowRow(
     val action = if (target == null) Modifier else Modifier.clickable(role = Role.Button, onClickLabel = "Check for Pi chat") {
         onSelectPane(window, target)
     }
+    val unreadStatus = if (unread) Modifier.semantics(mergeDescendants = true) { stateDescription = "Unread" } else Modifier
     Column(
-        Modifier.fillMaxWidth().then(action).heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 8.dp),
+        Modifier.fillMaxWidth().then(action).then(unreadStatus)
+            .heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.Center,
     ) {
         Row(
@@ -238,6 +241,7 @@ private fun AgentWindowRow(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(painterResource(R.drawable.ic_agent_window), null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (unread) Box(Modifier.size(8.dp).background(MaterialTheme.colorScheme.primary, CircleShape))
             Text(window.name, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
             if (!stackStatus) AgentWindowStatus(status, activity, statusColor, Modifier.width(104.dp))
         }

@@ -1,4 +1,5 @@
 # The receiver publishes expiry|pane:state|...|+pane_+pane_... (unread pane IDs).
+# Optional pane=token records before the tail let Android acknowledge an exact event.
 set-option -s @glowkin-pi-lease-live '#{e|>:#{s/[|].*//:@glowkin-pi-signals},#{T:#{l:%s}}}'
 set-option -s @glowkin-pi-window-unread '#{P:#{?#{m:*+#{pane_id}_*,#{@glowkin-pi-signals}},1,}}'
 

@@ -15,7 +15,7 @@ export interface Target {
 }
 
 export type Request = Target & { instanceId: string } & (
-  | { op: "read"; includeSend?: true }
+  | { op: "read"; includeSend?: true; includeDetails?: true; includeSignalSource?: true }
   | { op: "subscribe" }
   | ({ op: "edit"; includeRevision?: true } & DraftMutation)
   | ({ op: "send" } & DraftMutation)
@@ -29,6 +29,14 @@ export interface Message {
   text: string;
   tool?: string;
   textComplete?: false;
+  toolState?: Exclude<ToolState, "running">;
+}
+
+export type ToolState = "running" | "finished" | "failed";
+export interface ToolRun {
+  id: string;
+  tool: string;
+  state: ToolState;
 }
 
 export type Activity = "idle" | "working" | "compacting" | "respond_on_pc";
@@ -51,6 +59,9 @@ export type Reply = { status: "ok"; draftRevision: string } | { status: "ok" | "
   subagents: string[] | null;
   activity: Activity;
   queued: boolean;
+  model?: string;
+  toolRuns?: ToolRun[];
+  signalSource?: string;
 };
 
 export const INSTANCE_ID = /^[a-f0-9]{32}$/;
@@ -79,7 +90,12 @@ export function parseRequest(line: Uint8Array): Request | undefined {
     const target = { sessionId, generation, windowId, paneId, instanceId };
     if (value.op === "read") {
       // Older bridges reject unknown reply fields, so only opt-in reads get them.
-      return value.includeSend === true ? { ...target, op: "read", includeSend: true } : { ...target, op: "read" };
+      return {
+        ...target, op: "read",
+        ...(value.includeSend === true ? { includeSend: true } : {}),
+        ...(value.includeDetails === true ? { includeDetails: true } : {}),
+        ...(value.includeSignalSource === true ? { includeSignalSource: true } : {}),
+      };
     }
     if (value.op === "subscribe") return { ...target, op: "subscribe" };
     if ((value.op === "edit" || value.op === "send") &&
@@ -108,8 +124,10 @@ export interface ChatPort {
   send(text: string): void;
   activity(): Activity;
   queued(): boolean;
-  history(includeSend: boolean): Iterable<Message>; // Newest first.
+  history(includeSend: boolean, includeDetails: boolean): Iterable<Message>; // Newest first.
   subagents(): string[] | null;
+  details?(): { model?: string; toolRuns?: ToolRun[] };
+  signalSource?(): string | undefined;
 }
 
 export function createChat(instanceId: string, target: Target, pi: ChatPort) {
@@ -180,20 +198,43 @@ export function createChat(instanceId: string, target: Target, pi: ChatPort) {
     }
 
     const includeSend = request.includeSend === true;
-    const reply = {
-      status: "ok" as const, instanceId, draftRevision, draft, activity,
+    const includeDetails = request.includeDetails === true;
+    const reply: Extract<Reply, { messages: Message[] }> = {
+      status: "ok", instanceId, draftRevision, draft, activity,
       ...(includeSend ? { sendEpoch } : {}),
-      queued: pi.queued(), subagents: pi.subagents(), messages: [] as Message[],
+      queued: pi.queued(), subagents: pi.subagents(), messages: [],
     };
     // Leave room for the bridge's HTTP-only capability on opted-in reads.
     const httpOverhead = includeSend ? Buffer.byteLength(',"inputEnabled":false') : 0;
     let remaining = RESPONSE_LIMIT - Buffer.byteLength(JSON.stringify(reply)) - httpOverhead - 1;
-    for (const message of pi.history(includeSend)) {
-      remaining -= Buffer.byteLength(JSON.stringify(message)) + 1;
-      if (remaining < 0) break;
-      reply.messages.push(message);
+    const outcomes: [Message, NonNullable<Message["toolState"]>][] = [];
+    for (const message of pi.history(includeSend, includeDetails)) {
+      const { toolState, ...plain } = message;
+      const bytes = Buffer.byteLength(JSON.stringify(plain)) + 1;
+      if (bytes > remaining) break;
+      remaining -= bytes;
+      reply.messages.push(plain);
+      if (includeDetails && toolState) outcomes.push([plain, toolState]);
       if (reply.messages.length === HISTORY_LIMIT) break;
     }
+    // Optional chrome must not displace messages that can confirm a send.
+    const details = includeDetails ? pi.details?.() : undefined;
+    if (details) {
+      const bytes = Buffer.byteLength(JSON.stringify(details)) - 1;
+      if (bytes <= remaining) {
+        remaining -= bytes;
+        Object.assign(reply, details);
+      }
+    }
+    for (const [message, toolState] of outcomes) {
+      const bytes = Buffer.byteLength(JSON.stringify({ toolState })) - 1;
+      if (bytes > remaining) break;
+      remaining -= bytes;
+      message.toolState = toolState;
+    }
+    const signalSource = request.includeSignalSource ? pi.signalSource?.() : undefined;
+    if (signalSource && INSTANCE_ID.test(signalSource) &&
+      Buffer.byteLength(JSON.stringify({ signalSource })) - 1 <= remaining) reply.signalSource = signalSource;
     reply.messages.reverse();
     return reply;
   }
@@ -204,7 +245,12 @@ export function boundedText(text: string, limit = TEXT_LIMIT): string {
   return text.slice(0, limit).replace(/\p{Cs}/gu, "\ufffd") + (text.length > limit ? "\n[Truncated]" : "");
 }
 
-export function toMessage(id: string, message: { role: string; content?: unknown; toolName?: string }, includeSend = false): Message | undefined {
+export function toMessage(
+  id: string,
+  message: { role: string; content?: unknown; toolName?: string; isError?: boolean },
+  includeSend = false,
+  includeDetails = false,
+): Message | undefined {
   const role = message.role === "toolResult" ? "tool" : message.role;
   if (role !== "user" && role !== "assistant" && role !== "tool") return;
   const confirmable = includeSend && role === "user";
@@ -231,6 +277,14 @@ export function toMessage(id: string, message: { role: string; content?: unknown
     }
   }
   if (!text && role !== "tool") return;
-  if (role === "tool") return { id, role, text, tool: boundedText(message.toolName ?? "", 128) };
+  if (role === "tool") {
+    const toolState = includeDetails && message.role === "toolResult" && typeof message.isError === "boolean"
+      ? toolOutcome(message.isError) : undefined;
+    return { id, role, text, tool: boundedText(message.toolName ?? "", 128), ...(toolState ? { toolState } : {}) };
+  }
   return incomplete ? { id, role, text, textComplete: false } : { id, role, text };
+}
+
+export function toolOutcome(isError: boolean): Exclude<ToolState, "running"> {
+  return isError ? "failed" : "finished";
 }

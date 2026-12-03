@@ -1,5 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { boundedText, createChat, nonce, sameTarget, toMessage, type Activity, type Message } from "./chat.ts";
+import { boundedText, createChat, nonce, sameTarget, toMessage, toolOutcome, type Activity, type Message, type ToolRun } from "./chat.ts";
 import { tmuxPane } from "./pane.ts";
 import { activeEndpointGone, openEndpoint, prepareSocketDirectory } from "./socket.ts";
 
@@ -34,14 +34,16 @@ export default function (pi: ExtensionAPI) {
   let live: Message | undefined;
   let liveId: string | undefined;
   const ids = new WeakMap<AgentMessage, string>();
+  // Use Pi's call ID only in memory. Transient summaries never become chat/send evidence.
+  const toolRuns = new Map<string, ToolRun>();
   const markSignal = () => { fromSignal = true; };
 
-  function* history(session: Session, includeSend: boolean): Iterable<Message> {
+  function* history(session: Session, includeSend: boolean, includeDetails: boolean): Iterable<Message> {
     if (live) yield live;
     let entry = session.getLeafEntry();
     for (let scanned = 0; entry && scanned < 1024; scanned++) {
       if (entry.type === "message") {
-        const message = toMessage(ids.get(entry.message) ?? entry.id, entry.message, includeSend);
+        const message = toMessage(ids.get(entry.message) ?? entry.id, entry.message, includeSend, includeDetails);
         if (message) yield message;
       }
       entry = entry.parentId === null ? undefined : session.getEntry(entry.parentId);
@@ -79,7 +81,13 @@ export default function (pi: ExtensionAPI) {
         send: (text) => pi.sendUserMessage(text, { expandPromptTemplates: false }),
         activity,
         queued: () => ctx.hasPendingMessages(),
-        history: (includeSend) => history(ctx.sessionManager, includeSend),
+        history: (includeSend, includeDetails) => history(ctx.sessionManager, includeSend, includeDetails),
+        signalSource: () => (globalThis as Record<symbol, string | undefined>)[Symbol.for("glowkin:pi-signal-source")],
+        details: () => {
+          const name = ctx.model?.name?.trim();
+          const model = name && name.length <= 128 && !/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(name) ? name : undefined;
+          return { model, toolRuns: toolRuns.size ? [...toolRuns.values()] : undefined };
+        },
         subagents: () => {
           try {
             return subagents?.listAgents().filter((agent) => agent.status === "running")
@@ -100,7 +108,10 @@ export default function (pi: ExtensionAPI) {
           for (let scanned = 0; entry && entry.id !== previousLeaf && scanned < 1024; scanned++) {
             entry = entry.parentId === null ? undefined : session.getEntry(entry.parentId);
           }
-          if (entry?.id !== previousLeaf) chat.resetHistory();
+          if (entry?.id !== previousLeaf) {
+            toolRuns.clear();
+            chat.resetHistory();
+          }
         }
         previousLeaf = leaf;
       }
@@ -167,7 +178,26 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_compact_failed", () => { compacting = false; invalidateDraft?.(); });
   pi.on("ui_prompt_start", () => { prompting = true; invalidateDraft?.(); });
   pi.on("ui_prompt_end", () => { prompting = false; invalidateDraft?.(); });
-  pi.on("session_tree", () => { live = undefined; liveId = undefined; resetHistory?.(); });
+  pi.on("session_tree", () => {
+    live = undefined;
+    liveId = undefined;
+    toolRuns.clear();
+    resetHistory?.();
+  });
+  pi.on("tool_execution_start", (event) => {
+    if (!invalidateDraft || event.parentToolCallId !== undefined || toolRuns.size >= 20) return;
+    // Only project names Pi declared to the model, not unknown model-supplied names or arguments.
+    if (!/^[a-zA-Z0-9_.-]{1,128}$/.test(event.toolName) || !pi.getActiveTools().includes(event.toolName)) return;
+    toolRuns.set(event.toolCallId, { id: `tool-${nonce()}`, tool: event.toolName, state: "running" });
+  });
+  pi.on("tool_execution_end", (event) => {
+    if (event.parentToolCallId !== undefined) return;
+    const run = toolRuns.get(event.toolCallId);
+    if (!run) return;
+    if (typeof event.isError === "boolean") run.state = toolOutcome(event.isError);
+    else toolRuns.delete(event.toolCallId);
+  });
+  pi.on("agent_end", () => { toolRuns.clear(); });
   pi.on("message_start", (event) => {
     if (event.message.role !== "assistant" || !invalidateDraft) return;
     live = undefined;
@@ -177,6 +207,7 @@ export default function (pi: ExtensionAPI) {
     if (event.message.role === "assistant" && liveId) live = toMessage(liveId, event.message);
   });
   pi.on("message_end", (event) => {
+    if (event.message.role === "toolResult") toolRuns.delete(event.message.toolCallId);
     if (event.message.role !== "assistant" || !liveId) return;
     ids.set(event.message, liveId);
     live = undefined;

@@ -123,6 +123,8 @@ class MainActivity : ComponentActivity() {
                                 { connection.sendPiDraft(chosen, sendable, reviewed) }
                             } else null
                             val offersSend = pane.offersComposerSend
+                            // An unavailable read can retain the transcript, but not live indicators.
+                            val liveSnapshot = snapshot.takeIf { chat.pause == null }
                             val messages = remember(snapshot.messages) {
                                 snapshot.messages.map {
                                     val role = when (it.role) {
@@ -130,7 +132,7 @@ class MainActivity : ComponentActivity() {
                                         ChatRole.ASSISTANT -> PiChatRole.ASSISTANT
                                         ChatRole.TOOL -> PiChatRole.TOOL
                                     }
-                                    PiChatMessage(it.id, role, it.text, it.tool)
+                                    PiChatMessage(it.id, role, it.text, it.tool, it.toolState)
                                 }
                             }
                             key(chosen) {
@@ -142,7 +144,10 @@ class MainActivity : ComponentActivity() {
                                     notice = when (pane.draft?.link) {
                                         DraftLink.UNSUPPORTED -> chat.notice ?: "Live draft unavailable. Update the PC bridge and Pi extension."
                                         DraftLink.DISCONNECTED -> chat.notice ?: "Draft sync disconnected. Checking the same Pi draft…"
-                                        DraftLink.CONNECTING -> "Connecting draft sync…"
+                                        DraftLink.CONNECTING -> when (snapshot.activity) {
+                                            PiActivity.RESPOND_ON_PC, PiActivity.COMPACTING -> chat.notice
+                                            else -> "Connecting draft sync…"
+                                        }
                                         DraftLink.LIVE -> chat.notice
                                         null -> chat.notice
                                     },
@@ -152,6 +157,9 @@ class MainActivity : ComponentActivity() {
                                     draftRecovery = recovery,
                                     onDiscardDraftRecovery = discardRecovery,
                                     queued = snapshot.queued,
+                                    activity = liveSnapshot?.activity,
+                                    model = liveSnapshot?.model,
+                                    toolRuns = liveSnapshot?.toolRuns.orEmpty(),
                                     onDraftChange = { before, text ->
                                         if (chosen != null) connection.editPiDraft(chosen, before, text)
                                     },

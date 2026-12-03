@@ -22,7 +22,7 @@ use super::domain::Snapshot;
 use crate::features::workspace::{
     CHAT_REQUEST_LIMIT, ChatSnapshot, DraftText, InputError, LiteralText, OpenError, PaneActivity,
     PaneInput, PaneInputCommand, PaneKey, PaneTarget, PiChatError, PiInstanceId, ReadError, Target,
-    Tmux, Workspace, edit_pi_draft, read_pi_chat, send_pi_draft, stream_pi_draft,
+    Tmux, UnreadToken, Workspace, edit_pi_draft, read_pi_chat, send_pi_draft, stream_pi_draft,
 };
 
 const SNAPSHOT_PATH: &str = "/v1/connection/snapshot";
@@ -30,10 +30,13 @@ const OPEN_PATH: &str = "/v1/workspace/open-shell";
 const READ_PATH: &str = "/v1/workspace/read-pane";
 const SEND_INPUT_PATH: &str = "/v1/workspace/send-input";
 const READ_PI_CHAT_PATH: &str = "/v1/workspace/read-pi-chat";
+const ACK_PI_UNREAD_PATH: &str = "/v1/workspace/ack-pi-unread";
 const EDIT_PI_DRAFT_PATH: &str = "/v1/workspace/edit-pi-draft";
 const SEND_PI_DRAFT_PATH: &str = "/v1/workspace/send-pi-draft";
 const STREAM_PI_DRAFT_PATH: &str = "/v1/workspace/stream-pi-draft";
 const DRAFT_ACK: &str = "x-glowkin-draft-revision";
+const CHAT_DETAILS: &str = "x-glowkin-chat-details";
+const CHAT_UNREAD: &str = "x-glowkin-pi-unread";
 const NDJSON: &str = "application/x-ndjson";
 type ResponseBody = UnsyncBoxBody<Bytes, Infallible>;
 
@@ -112,7 +115,11 @@ async fn respond(
 ) -> Response<Full<Bytes>> {
     let is_chat = matches!(
         request.uri().path(),
-        READ_PI_CHAT_PATH | EDIT_PI_DRAFT_PATH | SEND_PI_DRAFT_PATH | STREAM_PI_DRAFT_PATH
+        READ_PI_CHAT_PATH
+            | ACK_PI_UNREAD_PATH
+            | EDIT_PI_DRAFT_PATH
+            | SEND_PI_DRAFT_PATH
+            | STREAM_PI_DRAFT_PATH
     );
     let mut response = dispatch(request, snapshot, tmux, enable_pane_input).await;
     if is_chat {
@@ -143,8 +150,8 @@ async fn dispatch(
     let allowed = match path {
         Some(SNAPSHOT_PATH) => Method::GET,
         Some(
-            OPEN_PATH | READ_PATH | SEND_INPUT_PATH | READ_PI_CHAT_PATH | EDIT_PI_DRAFT_PATH
-            | SEND_PI_DRAFT_PATH | STREAM_PI_DRAFT_PATH,
+            OPEN_PATH | READ_PATH | SEND_INPUT_PATH | READ_PI_CHAT_PATH | ACK_PI_UNREAD_PATH
+            | EDIT_PI_DRAFT_PATH | SEND_PI_DRAFT_PATH | STREAM_PI_DRAFT_PATH,
         ) => Method::POST,
         _ => return empty(StatusCode::NOT_FOUND),
     };
@@ -161,7 +168,20 @@ async fn dispatch(
         Some(OPEN_PATH) => return empty(open_shell(request, tmux).await),
         Some(READ_PATH) => return pane_response(read_pane(request, tmux).await),
         Some(READ_PI_CHAT_PATH) => {
-            return chat_response(read_chat(request, tmux).await, enable_pane_input);
+            let (snapshot, unread) = match read_chat(request, tmux).await {
+                Ok(result) => result,
+                Err(status) => return empty(status),
+            };
+            let mut response = chat_response(Ok(snapshot), enable_pane_input);
+            if let Some(token) = unread {
+                response
+                    .headers_mut()
+                    .insert(CHAT_UNREAD, header::HeaderValue::from_str(&token).unwrap());
+            }
+            return response;
+        }
+        Some(ACK_PI_UNREAD_PATH) => {
+            return empty(ack_unread(request, tmux, &snapshot.revision).await);
         }
         Some(EDIT_PI_DRAFT_PATH | SEND_PI_DRAFT_PATH) => {
             if !enable_pane_input {
@@ -269,7 +289,28 @@ async fn dispatch(
             let with_activity = body.to_string();
             if with_activity.len() <= SNAPSHOT_BODY_LIMIT {
                 encoded = with_activity;
+            } else {
+                for entry in body["workspace"]["session"]["windows"].as_array_mut().unwrap() {
+                    entry.as_object_mut().unwrap().remove("activity");
+                }
             }
+        }
+    }
+    // Unread is window-level and never takes space from existing fields.
+    if let Workspace::Ready(session) = &workspace
+        && session.windows.iter().any(|window| window.unread)
+        && let Some(entries) = body
+            .pointer_mut("/workspace/session/windows")
+            .and_then(Value::as_array_mut)
+    {
+        for (entry, window) in entries.iter_mut().zip(&session.windows) {
+            if window.unread {
+                entry["unread"] = json!(true);
+            }
+        }
+        let with_unread = body.to_string();
+        if with_unread.len() <= SNAPSHOT_BODY_LIMIT {
+            encoded = with_unread;
         }
     }
     let mut response = Response::new(Full::new(Bytes::from(encoded)));
@@ -349,6 +390,18 @@ struct ReadChatRequest {
     pane_id: String,
     #[serde(default, deserialize_with = "present_string")]
     instance_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AckUnreadRequest {
+    session_id: String,
+    generation: String,
+    window_id: String,
+    pane_id: String,
+    instance_id: String,
+    bridge_revision: String,
+    token: String,
 }
 
 fn present_string<'de, D: serde::Deserializer<'de>>(
@@ -511,7 +564,19 @@ async fn send_input(request: Request<Incoming>, tmux: &Tmux) -> StatusCode {
     }
 }
 
-async fn read_chat(request: Request<Incoming>, tmux: &Tmux) -> Result<ChatSnapshot, StatusCode> {
+async fn read_chat(
+    request: Request<Incoming>,
+    tmux: &Tmux,
+) -> Result<(ChatSnapshot, Option<String>), StatusCode> {
+    // Use a header so older bridges still accept the original strict JSON body.
+    let include_details = request
+        .headers()
+        .get(CHAT_DETAILS)
+        .is_some_and(|value| value == "1");
+    let opening = request
+        .headers()
+        .get(CHAT_UNREAD)
+        .is_some_and(|value| value == "1");
     let body = read_json_body(request, TARGET_BODY_LIMIT).await?;
     let request: ReadChatRequest = parse_object(&body).ok_or(StatusCode::BAD_REQUEST)?;
     let target = pane_target(
@@ -525,9 +590,33 @@ async fn read_chat(request: Request<Incoming>, tmux: &Tmux) -> Result<ChatSnapsh
         Some(id) => Some(PiInstanceId::new(id).ok_or(StatusCode::BAD_REQUEST)?),
         None => None,
     };
-    read_pi_chat(tmux, target, expected)
+    read_pi_chat(tmux, target, expected, include_details, opening)
         .await
         .map_err(chat_error_status)
+}
+
+async fn ack_unread(request: Request<Incoming>, tmux: &Tmux, bridge_revision: &str) -> StatusCode {
+    let result = async {
+        let body = read_json_body(request, 512).await?;
+        let request: AckUnreadRequest = parse_object(&body).ok_or(StatusCode::BAD_REQUEST)?;
+        let target = pane_target(
+            &request.session_id,
+            &request.generation,
+            &request.window_id,
+            &request.pane_id,
+        )
+        .ok_or(StatusCode::BAD_REQUEST)?;
+        let instance = PiInstanceId::new(&request.instance_id).ok_or(StatusCode::BAD_REQUEST)?;
+        let token = UnreadToken::new(&request.token).ok_or(StatusCode::BAD_REQUEST)?;
+        if request.bridge_revision != bridge_revision {
+            return Err(StatusCode::CONFLICT);
+        }
+        tmux.acknowledge_unread(target, instance, token)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+    }
+    .await;
+    result.map_or_else(|status| status, |()| StatusCode::NO_CONTENT)
 }
 
 async fn draft_stream(

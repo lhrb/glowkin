@@ -14,6 +14,9 @@ import java.net.Proxy
 import java.net.URI
 
 private const val DraftAck = "X-Glowkin-Draft-Revision"
+private const val ChatDetails = "X-Glowkin-Chat-Details"
+private const val ChatUnread = "X-Glowkin-Pi-Unread"
+private val UnreadToken = Regex("[0-9a-f]{64}")
 private val DraftId = Regex("[0-9a-f]{32}")
 private val PiSendEpoch = Regex("[0-9a-fA-F]{32}")
 
@@ -65,18 +68,22 @@ class HttpSnapshotTransport(private val timeoutMillis: Int = 3000) : SnapshotTra
         JSONObject().put("sessionId", target.session.id).put("generation", target.session.generation)
             .put("windowId", target.windowId).put("paneId", target.paneId)
 
-    internal fun readPiChat(endpoint: Endpoint, target: PaneTarget, instanceId: String?): PiChatRead {
+    internal fun readPiChat(endpoint: Endpoint, target: PaneTarget, instanceId: String?, opening: Boolean = false): PiChatRead {
         val body = paneBody(target).put("instanceId", instanceId).toString().toByteArray(Charsets.UTF_8)
         val connection = connection(endpoint, "/v1/workspace/read-pi-chat")
         try {
             connection.setRequestProperty("Accept", "application/json")
             connection.setRequestProperty("Cache-Control", "no-cache, no-store")
+            connection.setRequestProperty(ChatDetails, "1")
+            if (opening) connection.setRequestProperty(ChatUnread, "1")
             connection.postJson(body)
             return when (connection.responseCode) {
                 200 -> {
                     if (connection.contentType?.substringBefore(';')?.trim() != "application/json") return PiChatRead.Unavailable
                     val bytes = connection.inputStream.use { it.readBytesBounded(256 * 1024) }
-                    PiChatRead.Available(parsePiChat(bytes.decodeToString(throwOnInvalidSequence = true)))
+                    val snapshot = parsePiChat(bytes.decodeToString(throwOnInvalidSequence = true))
+                    val token = if (opening) connection.getHeaderField(ChatUnread)?.takeIf(UnreadToken::matches) else null
+                    PiChatRead.Available(snapshot, token)
                 }
                 404 -> PiChatRead.Unsupported
                 409 -> PiChatRead.Conflict
@@ -92,6 +99,11 @@ class HttpSnapshotTransport(private val timeoutMillis: Int = 3000) : SnapshotTra
         } finally {
             connection.disconnect()
         }
+    }
+
+    internal fun acknowledgePiUnread(endpoint: Endpoint, target: PaneTarget, revision: String, instanceId: String, token: String) {
+        postMutation(endpoint, "/v1/workspace/ack-pi-unread", paneBody(target)
+            .put("bridgeRevision", revision).put("instanceId", instanceId).put("token", token))
     }
 
     internal fun openDraftFeed(endpoint: Endpoint, target: PaneTarget, bridgeRevision: String, instanceId: String): DraftFeed {
@@ -217,6 +229,8 @@ class HttpSnapshotTransport(private val timeoutMillis: Int = 3000) : SnapshotTra
         var queued: Boolean? = null
         var inputEnabled: Boolean? = null
         var sendEpoch: String? = null
+        var model: String? = null
+        var toolRuns = emptyList<PiToolRun>()
         reader.readFields { field ->
             when (field) {
                 "instanceId" -> instanceId = reader.readString()
@@ -241,14 +255,17 @@ class HttpSnapshotTransport(private val timeoutMillis: Int = 3000) : SnapshotTra
                 "queued" -> queued = reader.nextBoolean()
                 "inputEnabled" -> inputEnabled = reader.nextBoolean()
                 "sendEpoch" -> sendEpoch = reader.readString().takeIf { it.matches(PiSendEpoch) } ?: invalidProtocol()
+                "model" -> model = reader.readString().takeIf { it.isNotBlank() && it.length <= 128 } ?: invalidProtocol()
+                "toolRuns" -> toolRuns = reader.readList { readToolRun() }
                 else -> reader.skipValue()
             }
         }
         if (!draftSeen || !subagentsSeen || reader.peek() != JsonToken.END_DOCUMENT) invalidProtocol()
         val conversation = messages ?: invalidProtocol()
-        if (conversation.distinctBy { it.id }.size != conversation.size) invalidProtocol()
+        val ids = HashSet<String>()
+        if (conversation.any { !ids.add(it.id) } || toolRuns.size > 20 || toolRuns.any { !ids.add(it.id) }) invalidProtocol()
         PiChatSnapshot(requireId(instanceId), requireId(revision), draft, conversation, subagents,
-            activity ?: invalidProtocol(), queued ?: invalidProtocol(), inputEnabled ?: invalidProtocol(), sendEpoch)
+            activity ?: invalidProtocol(), queued ?: invalidProtocol(), inputEnabled ?: invalidProtocol(), sendEpoch, model, toolRuns)
     }
 
     private fun JsonReader.readChatMessage(): ChatMessage {
@@ -257,6 +274,7 @@ class HttpSnapshotTransport(private val timeoutMillis: Int = 3000) : SnapshotTra
         var text: String? = null
         var tool: String? = null
         var textComplete = true
+        var toolState: PiToolState? = null
         readFields { field ->
             when (field) {
                 "id" -> id = readString()
@@ -269,10 +287,34 @@ class HttpSnapshotTransport(private val timeoutMillis: Int = 3000) : SnapshotTra
                 "text" -> text = readString()
                 "tool" -> tool = readNullable { readString() }
                 "textComplete" -> textComplete = nextBoolean()
+                "toolState" -> toolState = readToolState()
                 else -> skipValue()
             }
         }
-        return ChatMessage(requireId(id), role ?: invalidProtocol(), requireString(text), tool, textComplete)
+        if (toolState != null && (role != ChatRole.TOOL || toolState == PiToolState.RUNNING)) invalidProtocol()
+        return ChatMessage(requireId(id), role ?: invalidProtocol(), requireString(text), tool, textComplete, toolState)
+    }
+
+    private fun JsonReader.readToolRun(): PiToolRun {
+        var id: String? = null
+        var tool: String? = null
+        var state: PiToolState? = null
+        readFields { field ->
+            when (field) {
+                "id" -> id = readString()
+                "tool" -> tool = readString().takeIf { it.isNotBlank() && it.length <= 128 } ?: invalidProtocol()
+                "state" -> state = readToolState()
+                else -> skipValue()
+            }
+        }
+        return PiToolRun(requireId(id), requireString(tool), state ?: invalidProtocol())
+    }
+
+    private fun JsonReader.readToolState(): PiToolState = when (readString()) {
+        "running" -> PiToolState.RUNNING
+        "finished" -> PiToolState.FINISHED
+        "failed" -> PiToolState.FAILED
+        else -> invalidProtocol()
     }
 
     private inline fun <T> JsonReader.readNullable(read: JsonReader.() -> T): T? =
@@ -414,6 +456,7 @@ class HttpSnapshotTransport(private val timeoutMillis: Int = 3000) : SnapshotTra
         var paneId: String? = null
         var folder: WorkspaceFolder? = null
         var activity: PaneActivity? = null
+        var unread = false
         readFields { field ->
             when (field) {
                 "id" -> id = readString()
@@ -421,10 +464,11 @@ class HttpSnapshotTransport(private val timeoutMillis: Int = 3000) : SnapshotTra
                 "paneId" -> paneId = requireId(readString())
                 "folder" -> folder = readFolder()
                 "activity" -> activity = readPaneActivity()
+                "unread" -> if (peek() == JsonToken.BOOLEAN) unread = nextBoolean() else skipValue()
                 else -> skipValue()
             }
         }
-        return WorkspaceWindow(requireId(id), requireString(name), paneId, folder, activity.takeIf { paneId != null })
+        return WorkspaceWindow(requireId(id), requireString(name), paneId, folder, activity.takeIf { paneId != null }, unread)
     }
 
     private fun JsonReader.readPaneActivity(): PaneActivity? {

@@ -2,12 +2,16 @@ package dev.lhrb.app.glowkin.features.connection.domain
 
 internal enum class ChatRole { USER, ASSISTANT, TOOL }
 internal enum class PiActivity { IDLE, WORKING, COMPACTING, RESPOND_ON_PC }
+internal enum class PiToolState { RUNNING, FINISHED, FAILED }
+internal data class PiToolRun(val id: String, val tool: String, val state: PiToolState)
+
 internal data class ChatMessage(
     val id: String,
     val role: ChatRole,
     val text: String,
     val tool: String?,
     val textComplete: Boolean = true,
+    val toolState: PiToolState? = null,
 )
 internal data class PiChatSnapshot(
     val instanceId: String,
@@ -19,6 +23,8 @@ internal data class PiChatSnapshot(
     val queued: Boolean,
     val inputEnabled: Boolean,
     val sendEpoch: String? = null,
+    val model: String? = null,
+    val toolRuns: List<PiToolRun> = emptyList(),
 ) {
     val editableDraft: PiDraftBasis?
         get() = draft?.takeIf { inputEnabled && (activity == PiActivity.IDLE || activity == PiActivity.WORKING) }
@@ -75,7 +81,7 @@ internal sealed interface PiPaneRoute {
 }
 
 internal sealed interface PiChatRead {
-    data class Available(val snapshot: PiChatSnapshot) : PiChatRead
+    data class Available(val snapshot: PiChatSnapshot, val unreadToken: String? = null) : PiChatRead
     data object Unsupported : PiChatRead
     data object Exited : PiChatRead
     data object Conflict : PiChatRead

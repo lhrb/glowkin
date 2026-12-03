@@ -22,6 +22,7 @@ internal class PaneSelection(
     val revision: String,
     route: PiPaneRoute = PiPaneRoute.Chat(),
     val sync: PiDraftSync = PiDraftSync(),
+    val opening: Boolean = false, // Only an explicit row tap can acknowledge unread.
 ) {
     var readStarted = false // Worker only; a poll already in progress may read first.
     @Volatile var route = route // Written by the network lease holder.
@@ -165,7 +166,7 @@ internal class ConnectionModule(context: Context) {
     fun selectPane(shown: ConnectionState, target: PaneTarget): Boolean {
         val endpoint = shown.endpoint ?: return false
         val revision = shown.snapshot?.revision ?: return false
-        val chosen = PaneSelection(endpoint, target, revision)
+        val chosen = PaneSelection(endpoint, target, revision, opening = true)
         val current = useCase?.state ?: return false
         if (!foreground || !wanted || !chosen.matches(shown) || !chosen.matches(current)) return false
         val token = epoch
@@ -441,7 +442,8 @@ internal class ConnectionModule(context: Context) {
             return
         }
         chosen.readStarted = true
-        val result = transport.readPiChat(chosen.endpoint, chosen.target, route.instanceId)
+        val result = transport.readPiChat(chosen.endpoint, chosen.target, route.instanceId,
+            opening = chosen.opening && route.instanceId == null)
         applyChatRead(token, state, chosen, route, result)
     }
 
@@ -474,7 +476,25 @@ internal class ConnectionModule(context: Context) {
             } else next
             preview = preview.copy(route = shown)
             display(state)
+            val unread = (result as? PiChatRead.Available)?.unreadToken
+            val latest = useCase!!.state
+            if (chosen.opening && route.instanceId == null && available != null && unread != null &&
+                chosen.matches(latest) && !latest.needsReconciliation) {
+                acknowledgeOpen(token, chosen, available.instanceId, unread)
+            }
+        }
+    }
 
+    private fun acknowledgeOpen(token: Long, chosen: PaneSelection, instance: String, unread: String) {
+        worker.execute {
+            readWhenIdle {
+                val state = useCase!!.state
+                val chat = chosen.route as? PiPaneRoute.Chat
+                if (token == epoch && selection === chosen && chosen.matches(state) && !state.needsReconciliation &&
+                    chat != null && chat.snapshot?.instanceId == instance && chat.pause == null) {
+                    transport.acknowledgePiUnread(chosen.endpoint, chosen.target, chosen.revision, instance, unread)
+                }
+            }
         }
     }
 

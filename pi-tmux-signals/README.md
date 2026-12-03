@@ -1,6 +1,6 @@
 # Pi state in the tmux window chooser
 
-See which tmux windows have a running Pi or need your attention. Chooser status is read-only; answer prompts in the original pane. The [Android bridge](../docs/features/android-agent-control/connection-deployment.md#v1-http-contract) can also show live Pi activity when it inventories this tmux server. Unread dots stay local to the chooser.
+See which tmux windows have a running Pi or need your attention. Chooser status is read-only; answer prompts in the original pane. The Android Agent List can show live Pi activity and the same unread dots when its bridge inventories this tmux server.
 
 ## Install and use
 
@@ -19,6 +19,8 @@ Opt in only one tmux server: every config that sources this file uses the same d
 Run plain `pi` in a pane and press `Ctrl+b w`. Each window shows its highest-priority state: `[permission]`, `[needs input]`, `[busy]`, `[done]` (finished normally, not necessarily successful), or `[idle]`. Windows without an observed Pi have no label.
 
 A `●` beside the label means an agent finished or started waiting when that window was not current on an attached terminal client. Opening the chooser or previewing a row keeps the dot. Selecting the window clears it without changing the label or answering a prompt. Starting new work, resolving a prompt, or disconnecting clears that agent’s old dot, not another agent’s. If the receiver stops, dots and labels expire within six seconds of its last update. Reopen an already open chooser to see the expiry.
+
+Opening the matching structured Pi chat from Android also clears that pane’s dot without switching the desktop window or answering a prompt. Listing windows, polling an open chat, and failed opens do not clear dots. A split window may show a dot without offering a chat. Clearing from Android requires an updated app, bridge, receiver, and both Pi extensions; restart Pi after updating its extensions. If the binding or unread event changes before acknowledgement, the newer dot stays.
 
 The permission adapter observes `@gotgenes/pi-permission-system` only if you already use it; the installer does not install that package. Remove any old manually loaded copies of the extensions to avoid duplicates.
 

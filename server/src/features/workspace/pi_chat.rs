@@ -20,6 +20,25 @@ impl<'a> PiInstanceId<'a> {
     }
 }
 
+pub(crate) struct UnreadToken<'a>(&'a str);
+
+impl<'a> UnreadToken<'a> {
+    pub(crate) fn new(value: &'a str) -> Option<Self> {
+        let (source, event) = value.split_at_checked(32)?;
+        PiInstanceId::new(source)?;
+        PiInstanceId::new(event)?;
+        Some(Self(value))
+    }
+
+    pub(super) fn as_str(&self) -> &'a str {
+        self.0
+    }
+
+    fn source(&self) -> &'a str {
+        &self.0[..32]
+    }
+}
+
 pub(crate) struct DraftText<'a>(&'a str);
 
 impl<'a> DraftText<'a> {
@@ -55,10 +74,24 @@ pub(crate) async fn read_pi_chat(
     tmux: &Tmux,
     target: PaneTarget,
     expected: Option<PiInstanceId<'_>>,
-) -> Result<ChatSnapshot, PiChatError> {
-    let marker = tmux.pi_chat_marker(&target).await?;
+    include_details: bool,
+    opening: bool,
+) -> Result<(ChatSnapshot, Option<String>), PiChatError> {
+    // Capture before the snapshot. An event published during or after the read
+    // is not evidence that the new attention was seen.
+    let (marker, unread) = if opening && expected.is_none() {
+        tokio::join!(biased; tmux.pi_chat_marker(&target), tmux.unread_token(&target))
+    } else {
+        (tmux.pi_chat_marker(&target).await, None)
+    };
+    let marker = marker?;
     let instance = active_instance(marker.as_deref(), expected)?;
-    pi_chat_socket::read(&target, instance).await
+    let snapshot = pi_chat_socket::read(&target, instance, include_details, unread.is_some()).await?;
+    let unread = unread.filter(|token| {
+        UnreadToken::new(token)
+            .is_some_and(|token| snapshot.signal_source.as_deref() == Some(token.source()))
+    });
+    Ok((snapshot, unread))
 }
 
 pub(crate) async fn stream_pi_draft(
