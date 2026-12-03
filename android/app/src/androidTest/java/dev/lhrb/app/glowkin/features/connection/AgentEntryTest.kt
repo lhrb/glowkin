@@ -170,6 +170,42 @@ class AgentEntryTest {
         assertNull("Leaving Connection must not reopen detail", server.reads.poll(2300, TimeUnit.MILLISECONDS))
     }
 
+    @Test fun recreatedDetailKeepsTheOriginalPiBinding() = withApp { server, activity ->
+        server.piChat = chatMessage("Original conversation")
+        click("Pane A")
+        awaitText("Original conversation")
+        val reads = server.chatReadCount
+
+        activity.recreate()
+        compose.waitUntil(8_000) { server.chatReadCount > reads }
+        assertChatTarget(server.lastChatRead!!, "%1", "pi")
+        awaitText("Original conversation")
+        back(activity)
+        awaitText("Agents")
+    }
+
+    @Test fun restoredDetailWithoutItsControllerDoesNotOpenAConversation() = withApp { server, activity ->
+        server.piChat = chatMessage("Original conversation")
+        click("Pane A")
+        awaitText("Original conversation")
+
+        // Keep saved Activity state, but remove the in-memory binding as process death would.
+        activity.moveToState(Lifecycle.State.CREATED)
+        activity.onActivity { it.viewModelStore.clear() }
+        val reads = server.chatReadCount
+        val snapshots = server.snapshotRequests
+        server.piChat = chatMessage("Replacement conversation").put("instanceId", "replacement")
+        activity.recreate()
+        activity.moveToState(Lifecycle.State.RESUMED)
+
+        awaitText("Go back and select the window again.")
+        compose.waitUntil(8_000) { server.snapshotRequests >= snapshots + 2 }
+        assertEquals(reads, server.chatReadCount)
+        compose.onNodeWithText("Replacement conversation").assertDoesNotExist()
+        back(activity)
+        awaitText("Agents")
+    }
+
     @Test fun recoveryReadsOnlyTheOriginalBridgeRevisionAndPane() = withApp { server, _ ->
         server.piChat = chatMessage("Before loss")
         click("Pane A")

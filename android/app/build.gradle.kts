@@ -1,3 +1,7 @@
+import java.io.IOException
+import java.time.Instant
+import java.time.temporal.ChronoUnit
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.hilt)
@@ -34,7 +38,41 @@ android {
         targetCompatibility = JavaVersion.VERSION_11
     }
     buildFeatures {
+        buildConfig = true
         compose = true
+    }
+}
+
+androidComponents {
+    onVariants(selector().withBuildType("debug")) { variant ->
+        // If AGP reads this during configuration, Gradle tracks the stamp as a cache input.
+        val suffix = providers.of(DebugVersionSuffix::class.java) {
+            parameters.workingDirectory.set(layout.projectDirectory)
+        }
+        variant.outputs.forEach { output ->
+            val baseVersion = output.versionName.get()
+            output.versionName.set(suffix.map { baseVersion + it })
+        }
+    }
+}
+
+abstract class DebugVersionSuffix : ValueSource<String, DebugVersionSuffix.Parameters> {
+    interface Parameters : ValueSourceParameters {
+        val workingDirectory: DirectoryProperty
+    }
+
+    override fun obtain(): String {
+        val sha = try {
+            val git = ProcessBuilder("git", "rev-parse", "--short=8", "HEAD")
+                .directory(parameters.workingDirectory.get().asFile)
+                .redirectError(ProcessBuilder.Redirect.DISCARD)
+                .start()
+            val output = git.inputStream.bufferedReader().use { it.readText().trim() }
+            if (git.waitFor() == 0 && output.isNotEmpty()) output else "unknown"
+        } catch (_: IOException) {
+            "unknown"
+        }
+        return "-debug $sha ${Instant.now().truncatedTo(ChronoUnit.SECONDS)}"
     }
 }
 
@@ -43,6 +81,8 @@ dependencies {
     ksp(libs.hilt.compiler)
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.activity.compose)
+    implementation(libs.androidx.navigation3.runtime)
+    implementation(libs.androidx.navigation3.ui)
     implementation(libs.androidx.compose.material3)
     implementation(libs.androidx.compose.ui)
     implementation(libs.androidx.compose.ui.graphics)

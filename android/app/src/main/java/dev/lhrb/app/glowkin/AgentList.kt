@@ -87,6 +87,12 @@ internal fun AgentListHeader(onConnection: () -> Unit) {
                             onConnection()
                         },
                     )
+                    Text(
+                        text = "Version ${BuildConfig.VERSION_NAME}",
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        style = MaterialTheme.typography.terminalMetadata,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
         },

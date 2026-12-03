@@ -3,7 +3,6 @@ package dev.lhrb.app.glowkin
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
@@ -15,7 +14,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
@@ -23,6 +21,11 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.view.SoftwareKeyboardControllerCompat
+import androidx.navigation3.runtime.entryProvider
+import androidx.navigation3.runtime.rememberDecoratedNavEntries
+import androidx.navigation3.runtime.rememberNavBackStack
+import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
+import androidx.navigation3.ui.NavDisplay
 import dagger.hilt.android.AndroidEntryPoint
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ConnectionController
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ConnectionViewModel
@@ -42,74 +45,95 @@ class MainActivity : ComponentActivity() {
     private var mutating by mutableStateOf(false)
     private var preview by mutableStateOf(PanePreview())
     private var previewProtected = false
-    private var paneName by mutableStateOf<String?>(null)
     private var recovering by mutableStateOf(true)
-    private var connectionRequested by mutableStateOf(false)
-    private var reconnectRequested = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        connectionRequested = savedInstanceState?.getBoolean("connectionRequested") == true
         connection.attachActivity()
         setContent {
             GlowkinTheme {
-                // Keep overview position while its composition is replaced by another page.
-                val listState = rememberLazyListState()
-                val overviewState = rememberSaveableStateHolder()
-                val showConnection = recovering || connectionRequested
-                val canCloseConnection = connectionRequested && !recovering && state.status == ConnectionStatus.CONNECTED
-                val selectedName = paneName
-                val view = LocalView.current
-                val returnToOverview = {
-                    if (paneName != null) {
-                        SoftwareKeyboardControllerCompat(view).hide()
-                        leaveDetail()
-                    } else {
-                        closeConnectionPage()
+                AppNavigation()
+            }
+        }
+    }
+
+    @Composable
+    private fun AppNavigation() {
+        val backStack = rememberNavBackStack(Agents)
+        var reconnectRequested by remember { mutableStateOf(false) }
+        val active = backStack.last()
+        val view = LocalView.current
+        val goBack: () -> Unit = {
+            when (backStack.last()) {
+                is PaneDetail -> {
+                    SoftwareKeyboardControllerCompat(view).hide()
+                    leaveDetail()
+                    backStack.removeLastOrNull()
+                }
+                BridgeSettings -> if (state.status == ConnectionStatus.CONNECTED) {
+                    reconnectRequested = false
+                    backStack.removeLastOrNull()
+                }
+            }
+        }
+        val openConnection: () -> Unit = {
+            when (backStack.last()) {
+                is PaneDetail -> {
+                    leaveDetail()
+                    backStack[backStack.lastIndex] = BridgeSettings
+                }
+                Agents -> backStack.add(BridgeSettings)
+            }
+        }
+
+        LaunchedEffect(state.status, reconnectRequested) {
+            if (reconnectRequested && state.status == ConnectionStatus.CONNECTED) {
+                reconnectRequested = false
+                if (backStack.last() == BridgeSettings) goBack()
+            }
+        }
+
+        // Recovery is a connection gate, not a second history. Keep Agents' entry state behind it.
+        val entries = rememberDecoratedNavEntries(
+            backStack = if (active == Agents && recovering) backStack + BridgeSettings else backStack,
+            entryDecorators = listOf(rememberSaveableStateHolderNavEntryDecorator()),
+            entryProvider = entryProvider {
+                entry<Agents> {
+                    DestinationScaffold(topBar = { AgentListHeader(onConnection = openConnection) }) { modifier ->
+                        AgentList(
+                            state, mutating, storageError, rememberLazyListState(),
+                            onRefresh = connection::retry,
+                            onSelectPane = { _, target ->
+                                if (backStack.last() == Agents && !recovering && connection.selectPane(state, target)) {
+                                    backStack.add(PaneDetail(target.windowId, target.paneId))
+                                }
+                            },
+                            modifier = modifier,
+                        )
                     }
                 }
-                BackHandler(enabled = selectedName != null || canCloseConnection, onBack = returnToOverview)
-                Scaffold(
-                    modifier = Modifier.fillMaxSize().imePadding(),
-                    topBar = {
-                        if (!showConnection && selectedName == null) {
-                            AgentListHeader(onConnection = { connectionRequested = true })
-                        } else {
+                entry<BridgeSettings> {
+                    DestinationScaffold(
+                        topBar = {
                             AppHeader(
-                                title = if (showConnection) "PC bridge" else selectedName.orEmpty(),
-                                onBack = returnToOverview.takeIf { selectedName != null || canCloseConnection },
-                                onConnection = if (showConnection) null else {
-                                    {
-                                        if (paneName != null) leaveDetail()
-                                        connectionRequested = true
-                                    }
+                                title = "PC bridge",
+                                onBack = goBack.takeIf {
+                                    backStack.last() == BridgeSettings && state.status == ConnectionStatus.CONNECTED
                                 },
+                                onConnection = null,
                             )
-                        }
-                    },
-                ) { padding ->
-                    val modifier = Modifier.padding(padding).consumeWindowInsets(padding)
-                    val pane = preview
-                    val chat = pane.chat
-                    val snapshot = chat?.snapshot
-                    val chosen = pane.selection
-                    val recovery = pane.draft?.recovery
-                    val discardRecovery = { if (chosen != null) connection.discardDraftRecovery(chosen) }
-                    val reviewed = (pane.sendNotice as? PiSendNotice.Unconfirmed)?.attempt
-                    val stopTracking: (() -> Unit)? = if (chosen != null && reviewed != null && !mutating) {
-                        { connection.stopTrackingSend(chosen, reviewed) }
-                    } else null
-                    when {
-                        showConnection -> ConnectionScreen(
+                        },
+                    ) { modifier ->
+                        ConnectionScreen(
                             state, storageError, mutating,
                             onReplace = { host, port ->
                                 connection.replace(host, port)
                                 reconnectRequested = true
                             },
                             onRetry = {
-                                reconnectRequested = true
                                 connection.retry()
+                                reconnectRequested = true
                             },
                             onDisconnect = {
                                 reconnectRequested = false
@@ -118,89 +142,127 @@ class MainActivity : ComponentActivity() {
                             },
                             modifier = modifier,
                         )
-                        selectedName != null && chat != null && snapshot != null -> {
-                            val sendable = pane.sendablePiDraft(state)
-                            val onSend: (() -> Boolean)? = if (chosen != null && sendable != null && !mutating &&
-                                pane.sendNotice != PiSendNotice.HandedToPi && (reviewed == null || sendable.basis.text == reviewed.text)) {
-                                { connection.sendPiDraft(chosen, sendable, reviewed) }
-                            } else null
-                            val offersSend = pane.offersComposerSend
-                            // An unavailable read can retain the transcript, but not live indicators.
-                            val liveSnapshot = snapshot.takeIf { chat.pause == null }
-                            val messages = remember(snapshot.messages) {
-                                snapshot.messages.map {
-                                    val role = when (it.role) {
-                                        ChatRole.USER -> PiChatRole.USER
-                                        ChatRole.ASSISTANT -> PiChatRole.ASSISTANT
-                                        ChatRole.TOOL -> PiChatRole.TOOL
-                                    }
-                                    PiChatMessage(it.id, role, it.text, it.tool, it.toolState)
-                                }
-                            }
-                            key(chosen) {
-                                PiChatDetail(
-                                    messages = messages,
-                                    subagents = snapshot.subagents,
-                                    draft = if (pane.draft?.link == DraftLink.LIVE) pane.draft.text else snapshot.draft,
-                                    canEdit = pane.draft?.editable == true && !mutating,
-                                    notice = when (pane.draft?.link) {
-                                        DraftLink.UNSUPPORTED -> chat.notice ?: "Live draft unavailable. Update the PC bridge and Pi extension."
-                                        DraftLink.DISCONNECTED -> chat.notice ?: "Draft sync disconnected. Checking the same Pi draft…"
-                                        DraftLink.CONNECTING -> when (snapshot.activity) {
-                                            PiActivity.RESPOND_ON_PC, PiActivity.COMPACTING -> chat.notice
-                                            else -> "Connecting draft sync…"
-                                        }
-                                        DraftLink.LIVE -> chat.notice
-                                        null -> chat.notice
-                                    },
-                                    pendingDraft = pane.syncingDraft,
-                                    // A native edit can publish a pending draft before the next Compose frame.
-                                    waitForDraftOnSend = { preview.selection === chosen && preview.waitingToSendDraft(state, mutating) },
-                                    draftRecovery = recovery,
-                                    onDiscardDraftRecovery = discardRecovery,
-                                    queued = snapshot.queued,
-                                    activity = liveSnapshot?.activity,
-                                    model = liveSnapshot?.model,
-                                    toolRuns = liveSnapshot?.toolRuns.orEmpty(),
-                                    onDraftChange = { before, text ->
-                                        if (chosen != null) connection.editPiDraft(chosen, before, text)
-                                    },
-                                    modifier = modifier,
-                                    offersSend = offersSend,
-                                    sendDraft = pane.draft?.frame?.text?.takeIf { pane.draft.link == DraftLink.LIVE && chat.pause == null },
-                                    sending = pane.sending,
-                                    sendNotice = pane.sendNotice,
-                                    sendFeedback = pane.sendFeedback ?: if (offersSend &&
-                                        (snapshot.activity == PiActivity.WORKING || snapshot.queued)) "Send available when Pi is idle." else null,
-                                    onSend = onSend,
-                                    onStopTrackingSend = stopTracking,
-                                )
-                            }
-                        }
-                        selectedName != null -> AgentEntryStatus(pane.route, state.error, modifier) {
-                            if (recovery != null) PiDraftRecovery(recovery, discardRecovery)
-                            PiSendControls(
-                                sending = pane.sending,
-                                notice = pane.sendNotice,
-                                feedback = null,
-                                draft = null,
-                                onSend = null,
-                                onStopTracking = stopTracking,
-                            )
-                        }
-                        else -> overviewState.SaveableStateProvider("overview") {
-                            AgentList(
-                                state, mutating, storageError, listState,
-                                onRefresh = connection::retry,
-                                onSelectPane = { window, target ->
-                                    if (connection.selectPane(state, target)) paneName = window.name
-                                },
-                                modifier = modifier,
-                            )
-                        }
                     }
                 }
+                entry<PaneDetail> { destination ->
+                    PaneDestination(destination, onBack = goBack, onConnection = openConnection)
+                }
+            },
+        )
+        val connectionGate = when (active) {
+            Agents -> recovering
+            BridgeSettings -> state.status != ConnectionStatus.CONNECTED
+            else -> false
+        }
+        NavDisplay(
+            // At the gate there is no in-app Back destination; system Back leaves the app.
+            entries = if (connectionGate) entries.takeLast(1) else entries,
+            onBack = goBack,
+        )
+    }
+
+    @Composable
+    private fun PaneDestination(destination: PaneDetail, onBack: () -> Unit, onConnection: () -> Unit) {
+        val pane = preview.takeIf {
+            val target = it.selection?.target
+            target?.windowId == destination.windowId && target.paneId == destination.paneId
+        }
+        val chosen = pane?.selection
+        val workspace = state.snapshot?.workspace as? Workspace.Ready
+        val title = workspace?.takeIf {
+            chosen != null && it.target == chosen.target.session && state.snapshot?.revision == chosen.revision
+        }?.windows?.firstOrNull { it.id == destination.windowId && it.paneId == destination.paneId }?.name
+        DestinationScaffold(
+            topBar = { AppHeader(title ?: "Pi conversation", onBack, onConnection) },
+        ) { modifier ->
+            if (pane == null) {
+                // A restored key cannot authorize attaching to whatever is now running in this pane.
+                AgentEntryStatus(null, state.error, modifier, selectionLost = true) {}
+            } else {
+                PaneContent(pane, modifier)
             }
+        }
+    }
+
+    @Composable
+    private fun PaneContent(pane: PanePreview, modifier: Modifier) {
+        val chat = pane.chat
+        val snapshot = chat?.snapshot
+        val chosen = pane.selection
+        val recovery = pane.draft?.recovery
+        val discardRecovery = { if (chosen != null) connection.discardDraftRecovery(chosen) }
+        val reviewed = (pane.sendNotice as? PiSendNotice.Unconfirmed)?.attempt
+        val stopTracking: (() -> Unit)? = if (chosen != null && reviewed != null && !mutating) {
+            { connection.stopTrackingSend(chosen, reviewed) }
+        } else null
+        if (chat != null && snapshot != null) {
+            val sendable = pane.sendablePiDraft(state)
+            val onSend: (() -> Boolean)? = if (chosen != null && sendable != null && !mutating &&
+                pane.sendNotice != PiSendNotice.HandedToPi && (reviewed == null || sendable.basis.text == reviewed.text)) {
+                { connection.sendPiDraft(chosen, sendable, reviewed) }
+            } else null
+            val offersSend = pane.offersComposerSend
+            // An unavailable read can retain the transcript, but not live indicators.
+            val liveSnapshot = snapshot.takeIf { chat.pause == null }
+            val messages = remember(snapshot.messages) {
+                snapshot.messages.map {
+                    val role = when (it.role) {
+                        ChatRole.USER -> PiChatRole.USER
+                        ChatRole.ASSISTANT -> PiChatRole.ASSISTANT
+                        ChatRole.TOOL -> PiChatRole.TOOL
+                    }
+                    PiChatMessage(it.id, role, it.text, it.tool, it.toolState)
+                }
+            }
+            key(chosen) {
+                PiChatDetail(
+                    messages = messages,
+                    subagents = snapshot.subagents,
+                    draft = if (pane.draft?.link == DraftLink.LIVE) pane.draft.text else snapshot.draft,
+                    canEdit = pane.draft?.editable == true && !mutating,
+                    notice = when (pane.draft?.link) {
+                        DraftLink.UNSUPPORTED -> chat.notice ?: "Live draft unavailable. Update the PC bridge and Pi extension."
+                        DraftLink.DISCONNECTED -> chat.notice ?: "Draft sync disconnected. Checking the same Pi draft…"
+                        DraftLink.CONNECTING -> when (snapshot.activity) {
+                            PiActivity.RESPOND_ON_PC, PiActivity.COMPACTING -> chat.notice
+                            else -> "Connecting draft sync…"
+                        }
+                        DraftLink.LIVE -> chat.notice
+                        null -> chat.notice
+                    },
+                    pendingDraft = pane.syncingDraft,
+                    // A native edit can publish a pending draft before the next Compose frame.
+                    waitForDraftOnSend = { preview.selection === chosen && preview.waitingToSendDraft(state, mutating) },
+                    draftRecovery = recovery,
+                    onDiscardDraftRecovery = discardRecovery,
+                    queued = snapshot.queued,
+                    activity = liveSnapshot?.activity,
+                    model = liveSnapshot?.model,
+                    toolRuns = liveSnapshot?.toolRuns.orEmpty(),
+                    onDraftChange = { before, text ->
+                        if (chosen != null) connection.editPiDraft(chosen, before, text)
+                    },
+                    modifier = modifier,
+                    offersSend = offersSend,
+                    sendDraft = pane.draft?.frame?.text?.takeIf { pane.draft.link == DraftLink.LIVE && chat.pause == null },
+                    sending = pane.sending,
+                    sendNotice = pane.sendNotice,
+                    sendFeedback = pane.sendFeedback ?: if (offersSend &&
+                        (snapshot.activity == PiActivity.WORKING || snapshot.queued)) "Send available when Pi is idle." else null,
+                    onSend = onSend,
+                    onStopTrackingSend = stopTracking,
+                )
+            }
+        } else AgentEntryStatus(pane.route, state.error, modifier) {
+            if (recovery != null) PiDraftRecovery(recovery, discardRecovery)
+            PiSendControls(
+                sending = pane.sending,
+                notice = pane.sendNotice,
+                feedback = null,
+                draft = null,
+                onSend = null,
+                onStopTracking = stopTracking,
+            )
         }
     }
 
@@ -215,32 +277,25 @@ class MainActivity : ComponentActivity() {
         mutating = busy
         preview = pane
         when {
-            current.status == ConnectionStatus.CONNECTED -> {
-                recovering = false
-                if (reconnectRequested) closeConnectionPage()
-            }
-            current.error != null && paneName == null -> recovering = true
+            current.status == ConnectionStatus.CONNECTED -> recovering = false
+            current.error != null && pane.selection == null -> recovering = true
         }
-    }
-
-    private fun closeConnectionPage() {
-        connectionRequested = false
-        reconnectRequested = false
     }
 
     private fun leaveDetail() {
         connection.clearPane()
         preview = PanePreview()
-        paneName = null
-    }
-
-    override fun onSaveInstanceState(outState: Bundle) {
-        super.onSaveInstanceState(outState)
-        outState.putBoolean("connectionRequested", connectionRequested)
     }
 
     override fun onStart() { super.onStart(); connection.start(::renderConnection) }
     override fun onStop() { connection.stop(); super.onStop() }
+}
+
+@Composable
+private fun DestinationScaffold(topBar: @Composable () -> Unit, content: @Composable (Modifier) -> Unit) {
+    Scaffold(modifier = Modifier.fillMaxSize().imePadding(), topBar = topBar) { padding ->
+        content(Modifier.padding(padding).consumeWindowInsets(padding))
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -337,9 +392,12 @@ private fun AgentEntryStatus(
     route: PiPaneRoute?,
     error: ConnectionError?,
     modifier: Modifier,
+    selectionLost: Boolean = false,
     recovery: @Composable () -> Unit,
 ) {
-    val (title, detail) = when (route) {
+    val (title, detail) = if (selectionLost) {
+        "Pi conversation unavailable" to "Go back and select the window again."
+    } else when (route) {
         PiPaneRoute.NoStructuredChat -> "No structured chat" to
             "Start Pi with the pi-chat extension in this tmux window. If it is already loaded, update the PC bridge. Go back and select the window again."
         PiPaneRoute.Exited -> "Pi exited" to

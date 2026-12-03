@@ -54,6 +54,18 @@ class ConnectionScreenTest {
         compose.onNodeWithText("Bridge revision: after-recreation").assertExists()
     }
 
+    @Test fun setupRestoresAnUnsavedFormWithoutAnInAppBackDestination() = withApp { _, scenario ->
+        val host = compose.onNode(hasSetTextAction() and hasText("Hostname or IP address"))
+        val port = compose.onNode(hasSetTextAction() and hasText("Port"))
+        host.performTextReplacement("bridge.example")
+        port.performTextReplacement("9876")
+
+        scenario.recreate()
+        host.assertTextContains("bridge.example")
+        port.assertTextContains("9876")
+        compose.onNodeWithContentDescription("Back to agents").assertDoesNotExist()
+    }
+
     @Test fun connectionShowsFailuresAndStaysOpenThroughAutomaticRecovery() = withApp { server, scenario ->
         server.failing = true
         connect(server)
@@ -66,6 +78,7 @@ class ConnectionScreenTest {
 
         server.failing = true
         awaitFailure()
+        compose.onNodeWithContentDescription("Back to agents").assertDoesNotExist()
         server.failing = false
         awaitText("Connected")
         compose.onNodeWithText("Agents").assertDoesNotExist()

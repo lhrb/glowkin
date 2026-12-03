@@ -108,8 +108,8 @@ internal class ConnectionController @Inject constructor(
     }
 
     fun attachActivity() {
+        // A recreated Activity can restore the destination backed by this retained selection.
         wanted = true
-        clearPane()
     }
 
     fun start(render: (ConnectionState, String?, Boolean, PanePreview) -> Unit) {
