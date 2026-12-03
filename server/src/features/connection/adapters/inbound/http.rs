@@ -1,14 +1,16 @@
 use std::{convert::Infallible, io, sync::Arc, time::Duration};
 
-use futures_util::stream;
-use http_body_util::{BodyExt, Full, Limited, StreamBody, combinators::UnsyncBoxBody};
-use hyper::{
-    Method, Request, Response, StatusCode,
-    body::{Bytes, Frame, Incoming},
-    header,
-    server::conn::http1,
-    service::service_fn,
+use axum::{
+    Extension, Json, Router,
+    body::{Body, Bytes, to_bytes},
+    extract::{Request, State},
+    http::{Method, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
 };
+use futures_util::stream;
+use hyper::{body::Incoming, server::conn::http1, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -17,6 +19,7 @@ use tokio::{
     sync::{Notify, Semaphore},
     time::timeout,
 };
+use tower::{Service, ServiceBuilder};
 
 use super::domain::Snapshot;
 use crate::features::workspace::{
@@ -39,11 +42,37 @@ const DRAFT_ACK: &str = "x-glowkin-draft-revision";
 const CHAT_DETAILS: &str = "x-glowkin-chat-details";
 const CHAT_UNREAD: &str = "x-glowkin-pi-unread";
 const NDJSON: &str = "application/x-ndjson";
-type ResponseBody = UnsyncBoxBody<Bytes, Infallible>;
 
 const SNAPSHOT_BODY_LIMIT: usize = 65536;
 const TARGET_BODY_LIMIT: usize = 256;
 const INPUT_BODY_LIMIT: usize = 2048;
+
+struct BridgeState {
+    snapshot: Snapshot,
+    tmux: Tmux,
+    enable_pane_input: bool,
+    enable_start_agent: bool,
+    draft_slots: Arc<Semaphore>,
+}
+
+fn router(state: BridgeState) -> Router {
+    Router::new()
+        .route(
+            SNAPSHOT_PATH,
+            get(snapshot_response)
+                .fallback(|| async { (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET")]) }),
+        )
+        .route(START_AGENT_PATH, post(start_agent))
+        .route(OPEN_PATH, post(open_shell))
+        .route(READ_PATH, post(read_pane_response))
+        .route(SEND_INPUT_PATH, post(send_input))
+        .route(READ_PI_CHAT_PATH, post(read_chat_response))
+        .route(ACK_PI_UNREAD_PATH, post(ack_unread))
+        .route(EDIT_PI_DRAFT_PATH, post(edit_draft))
+        .route(SEND_PI_DRAFT_PATH, post(send_draft))
+        .route(STREAM_PI_DRAFT_PATH, post(draft_stream))
+        .with_state(Arc::new(state))
+}
 
 pub(super) async fn serve(
     listener: TcpListener,
@@ -52,55 +81,30 @@ pub(super) async fn serve(
     enable_start_agent: bool,
     tmux: Tmux,
 ) -> io::Result<()> {
-    let snapshot = Arc::new(snapshot);
-    let tmux = Arc::new(tmux);
+    let app = ServiceBuilder::new()
+        .layer(middleware::from_fn(wire_contract))
+        .service(router(BridgeState {
+            snapshot,
+            tmux,
+            enable_pane_input,
+            enable_start_agent,
+            draft_slots: Arc::new(Semaphore::new(8)),
+        }));
+    // Keep connection-level deadlines and disable keep-alive as before.
+    // A successful draft stream alone can outlive the connection deadline.
     let mut http = http1::Builder::new();
     http.keep_alive(false)
         .timer(TokioTimer::new())
         .header_read_timeout(Duration::from_secs(5));
 
-    let draft_slots = Arc::new(Semaphore::new(8));
     loop {
         let (stream, _) = listener.accept().await?;
-        let snapshot = Arc::clone(&snapshot);
-        let tmux = Arc::clone(&tmux);
-        let slots = Arc::clone(&draft_slots);
+        let app = app.clone();
         let streaming = Arc::new(Notify::new());
         let started = Arc::clone(&streaming);
-        let service = service_fn(move |request: Request<Incoming>| {
-            let slots = Arc::clone(&slots);
-            let started = Arc::clone(&started);
-            let snapshot = Arc::clone(&snapshot);
-            let tmux = Arc::clone(&tmux);
-            async move {
-                if request.method() == Method::POST
-                    && request
-                        .uri()
-                        .path_and_query()
-                        .is_some_and(|p| p.as_str() == STREAM_PI_DRAFT_PATH)
-                {
-                    return Ok::<_, Infallible>(
-                        draft_stream(
-                            request,
-                            &tmux,
-                            &snapshot.revision,
-                            enable_pane_input,
-                            slots,
-                            started,
-                        )
-                        .await,
-                    );
-                }
-                Ok(respond(
-                    request,
-                    &snapshot,
-                    &tmux,
-                    enable_pane_input,
-                    enable_start_agent,
-                )
-                .await
-                .map(BodyExt::boxed_unsync))
-            }
+        let service = service_fn(move |mut request: Request<Incoming>| {
+            request.extensions_mut().insert(Arc::clone(&started));
+            app.clone().call(request.map(Body::new))
         });
         let connection = http.serve_connection(TokioIo::new(stream), service);
         tokio::spawn(async move {
@@ -115,13 +119,7 @@ pub(super) async fn serve(
     }
 }
 
-async fn respond(
-    request: Request<Incoming>,
-    snapshot: &Snapshot,
-    tmux: &Tmux,
-    enable_pane_input: bool,
-    enable_start_agent: bool,
-) -> Response<Full<Bytes>> {
+async fn wire_contract(request: Request, next: Next) -> Response {
     let is_chat = matches!(
         request.uri().path(),
         READ_PI_CHAT_PATH
@@ -130,14 +128,20 @@ async fn respond(
             | SEND_PI_DRAFT_PATH
             | STREAM_PI_DRAFT_PATH
     );
-    let mut response = dispatch(
-        request,
-        snapshot,
-        tmux,
-        enable_pane_input,
-        enable_start_agent,
-    )
-    .await;
+    // Axum normally ignores queries for routing and accepts HEAD on GET routes.
+    let mut response = if !matches!(
+        *request.method(),
+        Method::GET | Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    ) {
+        StatusCode::NOT_IMPLEMENTED.into_response()
+    } else if request.uri().query().is_some() {
+        StatusCode::NOT_FOUND.into_response()
+    } else {
+        next.run(request).await
+    };
+    if response.status() == StatusCode::NO_CONTENT {
+        response.headers_mut().remove(header::CONTENT_LENGTH);
+    }
     if is_chat {
         response.headers_mut().insert(
             header::CACHE_CONTROL,
@@ -147,101 +151,11 @@ async fn respond(
     response
 }
 
-async fn dispatch(
-    request: Request<Incoming>,
-    snapshot: &Snapshot,
-    tmux: &Tmux,
-    enable_pane_input: bool,
-    enable_start_agent: bool,
-) -> Response<Full<Bytes>> {
-    let method = request.method();
-    if !matches!(
-        *method,
-        Method::GET | Method::POST | Method::PUT | Method::PATCH | Method::DELETE
-    ) {
-        return empty(StatusCode::NOT_IMPLEMENTED);
-    }
-
-    // Match the path and query together so query strings are rejected too.
-    let path = request.uri().path_and_query().map(|target| target.as_str());
-    let allowed = match path {
-        Some(SNAPSHOT_PATH) => Method::GET,
-        Some(
-            START_AGENT_PATH | OPEN_PATH | READ_PATH | SEND_INPUT_PATH | READ_PI_CHAT_PATH
-            | ACK_PI_UNREAD_PATH | EDIT_PI_DRAFT_PATH | SEND_PI_DRAFT_PATH | STREAM_PI_DRAFT_PATH,
-        ) => Method::POST,
-        _ => return empty(StatusCode::NOT_FOUND),
-    };
-    if *method != allowed {
-        let mut response = empty(StatusCode::METHOD_NOT_ALLOWED);
-        response.headers_mut().insert(
-            header::ALLOW,
-            header::HeaderValue::from_str(allowed.as_str()).unwrap(),
-        );
-        return response;
-    }
-
-    match path {
-        Some(START_AGENT_PATH) => {
-            if !enable_start_agent {
-                return empty(StatusCode::FORBIDDEN);
-            }
-            return empty(start_agent(request, tmux).await);
-        }
-        Some(OPEN_PATH) => return empty(open_shell(request, tmux).await),
-        Some(READ_PATH) => return pane_response(read_pane(request, tmux).await),
-        Some(READ_PI_CHAT_PATH) => {
-            let (snapshot, unread) = match read_chat(request, tmux).await {
-                Ok(result) => result,
-                Err(status) => return empty(status),
-            };
-            let mut response = chat_response(Ok(snapshot), enable_pane_input);
-            if let Some(token) = unread {
-                response
-                    .headers_mut()
-                    .insert(CHAT_UNREAD, header::HeaderValue::from_str(&token).unwrap());
-            }
-            return response;
-        }
-        Some(ACK_PI_UNREAD_PATH) => {
-            return empty(ack_unread(request, tmux, &snapshot.revision).await);
-        }
-        Some(EDIT_PI_DRAFT_PATH | SEND_PI_DRAFT_PATH) => {
-            if !enable_pane_input {
-                return empty(StatusCode::FORBIDDEN);
-            }
-            let send = path == Some(SEND_PI_DRAFT_PATH);
-            let ack = !send
-                && request
-                    .headers()
-                    .get(DRAFT_ACK)
-                    .is_some_and(|value| value == "1");
-            return match mutate_draft(request, tmux, &snapshot.revision, send, ack).await {
-                Ok(revision) => {
-                    let mut response = empty(StatusCode::NO_CONTENT);
-                    if let Some(revision) = revision.filter(|_| ack) {
-                        response
-                            .headers_mut()
-                            .insert(DRAFT_ACK, header::HeaderValue::from_str(&revision).unwrap());
-                    }
-                    response
-                }
-                Err(status) => empty(status),
-            };
-        }
-        Some(SEND_INPUT_PATH) => {
-            if !enable_pane_input {
-                return empty(StatusCode::FORBIDDEN);
-            }
-            return empty(send_input(request, tmux).await);
-        }
-        _ => (),
-    }
-
-    let workspace = tmux.inventory().await;
+async fn snapshot_response(State(state): State<Arc<BridgeState>>) -> Response {
+    let workspace = state.tmux.inventory().await;
     let mut body = json!({
         "protocolVersion": 1,
-        "revision": snapshot.revision,
+        "revision": state.snapshot.revision,
         "workspace": workspace_json(&workspace, true),
     });
     let mut encoded = body.to_string();
@@ -254,7 +168,7 @@ async fn dispatch(
         }
     }
     // Fit the advertisement only after choosing the same inventory older clients received.
-    body["paneInputEnabled"] = json!(enable_pane_input);
+    body["paneInputEnabled"] = json!(state.enable_pane_input);
     let advertised = body.to_string();
     if advertised.len() <= SNAPSHOT_BODY_LIMIT {
         encoded = advertised;
@@ -313,7 +227,10 @@ async fn dispatch(
             if with_activity.len() <= SNAPSHOT_BODY_LIMIT {
                 encoded = with_activity;
             } else {
-                for entry in body["workspace"]["session"]["windows"].as_array_mut().unwrap() {
+                for entry in body["workspace"]["session"]["windows"]
+                    .as_array_mut()
+                    .unwrap()
+                {
                     entry.as_object_mut().unwrap().remove("activity");
                 }
             }
@@ -336,7 +253,7 @@ async fn dispatch(
             encoded = with_unread;
         }
     }
-    let mut response = Response::new(Full::new(Bytes::from(encoded)));
+    let mut response = Response::new(Body::from(encoded));
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         header::HeaderValue::from_static("application/json"),
@@ -484,17 +401,14 @@ fn pane_target(
     })
 }
 
-async fn read_target<T: serde::de::DeserializeOwned>(
-    request: Request<Incoming>,
-) -> Result<T, StatusCode> {
+async fn read_target<T: serde::de::DeserializeOwned>(request: Request) -> Result<T, StatusCode> {
     let body = read_json_body(request, TARGET_BODY_LIMIT).await?;
     serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)
 }
 
-async fn read_json_body(
-    request: Request<Incoming>,
-    body_limit: usize,
-) -> Result<Bytes, StatusCode> {
+// Keep the bridge's stricter framing, browser-header checks and status codes
+// rather than using Axum's default request JSON extractor.
+async fn read_json_body(request: Request, body_limit: usize) -> Result<Bytes, StatusCode> {
     let headers = request.headers();
     if headers.contains_key(header::ORIGIN)
         || headers.contains_key(header::REFERER)
@@ -528,11 +442,11 @@ async fn read_json_body(
     }
     let body = match timeout(
         Duration::from_secs(2),
-        Limited::new(request.into_body(), body_limit).collect(),
+        to_bytes(request.into_body(), body_limit),
     )
     .await
     {
-        Ok(Ok(body)) => body.to_bytes(),
+        Ok(Ok(body)) => body,
         Ok(Err(_)) => return Err(StatusCode::BAD_REQUEST),
         Err(_) => return Err(StatusCode::REQUEST_TIMEOUT),
     };
@@ -542,7 +456,7 @@ async fn read_json_body(
     Ok(body)
 }
 
-async fn open_shell(request: Request<Incoming>, tmux: &Tmux) -> StatusCode {
+async fn open_shell(State(state): State<Arc<BridgeState>>, request: Request) -> StatusCode {
     let request: OpenRequest = match read_target(request).await {
         Ok(request) => request,
         Err(status) => return status,
@@ -550,14 +464,17 @@ async fn open_shell(request: Request<Incoming>, tmux: &Tmux) -> StatusCode {
     let Some(target) = session_target(&request.session_id, &request.generation) else {
         return StatusCode::BAD_REQUEST;
     };
-    match tmux.open_shell(target).await {
+    match state.tmux.open_shell(target).await {
         Ok(()) => StatusCode::NO_CONTENT,
         Err(OpenError::Unavailable) => StatusCode::CONFLICT,
         Err(OpenError::Uncertain) => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
 
-async fn start_agent(request: Request<Incoming>, tmux: &Tmux) -> StatusCode {
+async fn start_agent(State(state): State<Arc<BridgeState>>, request: Request) -> StatusCode {
+    if !state.enable_start_agent {
+        return StatusCode::FORBIDDEN;
+    }
     let result = async {
         let body = read_json_body(request, TARGET_BODY_LIMIT).await?;
         let request: PaneRequest = parse_object(&body).ok_or(StatusCode::BAD_REQUEST)?;
@@ -568,16 +485,24 @@ async fn start_agent(request: Request<Incoming>, tmux: &Tmux) -> StatusCode {
             &request.pane_id,
         )
         .ok_or(StatusCode::BAD_REQUEST)?;
-        tmux.start_agent(target).await.map_err(|error| match error {
-            OpenError::Unavailable => StatusCode::CONFLICT,
-            OpenError::Uncertain => StatusCode::SERVICE_UNAVAILABLE,
-        })
+        state
+            .tmux
+            .start_agent(target)
+            .await
+            .map_err(|error| match error {
+                OpenError::Unavailable => StatusCode::CONFLICT,
+                OpenError::Uncertain => StatusCode::SERVICE_UNAVAILABLE,
+            })
     }
     .await;
     result.map_or_else(|status| status, |()| StatusCode::NO_CONTENT)
 }
 
-async fn read_pane(request: Request<Incoming>, tmux: &Tmux) -> Result<String, StatusCode> {
+async fn read_pane_response(State(state): State<Arc<BridgeState>>, request: Request) -> Response {
+    pane_response(read_pane(request, &state.tmux).await)
+}
+
+async fn read_pane(request: Request, tmux: &Tmux) -> Result<String, StatusCode> {
     let request: PaneRequest = read_target(request).await?;
     let target = pane_target(
         &request.session_id,
@@ -592,7 +517,10 @@ async fn read_pane(request: Request<Incoming>, tmux: &Tmux) -> Result<String, St
     })
 }
 
-async fn send_input(request: Request<Incoming>, tmux: &Tmux) -> StatusCode {
+async fn send_input(State(state): State<Arc<BridgeState>>, request: Request) -> StatusCode {
+    if !state.enable_pane_input {
+        return StatusCode::FORBIDDEN;
+    }
     let body = match read_json_body(request, INPUT_BODY_LIMIT).await {
         Ok(body) => body,
         Err(status) => return status,
@@ -600,15 +528,29 @@ async fn send_input(request: Request<Incoming>, tmux: &Tmux) -> StatusCode {
     let Some(command) = input_command(&body) else {
         return StatusCode::BAD_REQUEST;
     };
-    match tmux.send_input(command).await {
+    match state.tmux.send_input(command).await {
         Ok(()) => StatusCode::NO_CONTENT,
         Err(InputError::Rejected) => StatusCode::CONFLICT,
         Err(InputError::Uncertain) => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
 
+async fn read_chat_response(State(state): State<Arc<BridgeState>>, request: Request) -> Response {
+    let (snapshot, unread) = match read_chat(request, &state.tmux).await {
+        Ok(result) => result,
+        Err(status) => return status.into_response(),
+    };
+    let mut response = chat_response(snapshot, state.enable_pane_input);
+    if let Some(token) = unread {
+        response
+            .headers_mut()
+            .insert(CHAT_UNREAD, header::HeaderValue::from_str(&token).unwrap());
+    }
+    response
+}
+
 async fn read_chat(
-    request: Request<Incoming>,
+    request: Request,
     tmux: &Tmux,
 ) -> Result<(ChatSnapshot, Option<String>), StatusCode> {
     // Use a header so older bridges still accept the original strict JSON body.
@@ -638,7 +580,7 @@ async fn read_chat(
         .map_err(chat_error_status)
 }
 
-async fn ack_unread(request: Request<Incoming>, tmux: &Tmux, bridge_revision: &str) -> StatusCode {
+async fn ack_unread(State(state): State<Arc<BridgeState>>, request: Request) -> StatusCode {
     let result = async {
         let body = read_json_body(request, 512).await?;
         let request: AckUnreadRequest = parse_object(&body).ok_or(StatusCode::BAD_REQUEST)?;
@@ -651,10 +593,12 @@ async fn ack_unread(request: Request<Incoming>, tmux: &Tmux, bridge_revision: &s
         .ok_or(StatusCode::BAD_REQUEST)?;
         let instance = PiInstanceId::new(&request.instance_id).ok_or(StatusCode::BAD_REQUEST)?;
         let token = UnreadToken::new(&request.token).ok_or(StatusCode::BAD_REQUEST)?;
-        if request.bridge_revision != bridge_revision {
+        if request.bridge_revision != state.snapshot.revision {
             return Err(StatusCode::CONFLICT);
         }
-        tmux.acknowledge_unread(target, instance, token)
+        state
+            .tmux
+            .acknowledge_unread(target, instance, token)
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
     }
@@ -663,13 +607,10 @@ async fn ack_unread(request: Request<Incoming>, tmux: &Tmux, bridge_revision: &s
 }
 
 async fn draft_stream(
-    request: Request<Incoming>,
-    tmux: &Tmux,
-    bridge_revision: &str,
-    input_enabled: bool,
-    slots: Arc<Semaphore>,
-    started: Arc<Notify>,
-) -> Response<ResponseBody> {
+    State(state): State<Arc<BridgeState>>,
+    Extension(started): Extension<Arc<Notify>>,
+    request: Request,
+) -> Response {
     let opened = async {
         let request: StreamDraftRequest = read_target(request).await?;
         let target = pane_target(
@@ -680,51 +621,44 @@ async fn draft_stream(
         )
         .ok_or(StatusCode::BAD_REQUEST)?;
         let instance = PiInstanceId::new(&request.instance_id).ok_or(StatusCode::BAD_REQUEST)?;
-        if request.bridge_revision != bridge_revision {
+        if request.bridge_revision != state.snapshot.revision {
             return Err(StatusCode::CONFLICT);
         }
-        let slot = slots
+        let slot = Arc::clone(&state.draft_slots)
             .try_acquire_owned()
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        let mut stream = stream_pi_draft(tmux, target, instance)
+        let mut stream = stream_pi_draft(&state.tmux, target, instance)
             .await
             .map_err(chat_error_status)?;
         let first = stream.next(true).await.map_err(chat_error_status)?;
         Ok((stream, Some(first), slot))
     }
     .await;
-    let mut response = match opened {
-        Err(status) => empty(status).map(BodyExt::boxed_unsync),
-        Ok(state) => {
-            started.notify_one();
-            let body = stream::unfold(state, move |(mut stream, first, slot)| async move {
-                let mut frame = match first {
-                    Some(first) => first,
-                    None => stream.next(false).await.ok()?,
-                };
-                frame.editable &= input_enabled;
-                frame.sendable &= input_enabled;
-                let mut line = serde_json::to_vec(&frame).ok()?;
-                line.push(b'\n');
-                Some((Ok(Frame::data(Bytes::from(line))), (stream, None, slot)))
-            });
-            let mut response = Response::new(StreamBody::new(body).boxed_unsync());
-            response.headers_mut().insert(
-                header::CONTENT_TYPE,
-                header::HeaderValue::from_static(NDJSON),
-            );
-            response.headers_mut().insert(
-                header::X_CONTENT_TYPE_OPTIONS,
-                header::HeaderValue::from_static("nosniff"),
-            );
-            response
-        }
+    let opened = match opened {
+        Ok(opened) => opened,
+        Err(status) => return status.into_response(),
     };
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        header::HeaderValue::from_static("no-store"),
-    );
-    response
+    started.notify_one();
+    let input_enabled = state.enable_pane_input;
+    let body = stream::unfold(opened, move |(mut stream, first, slot)| async move {
+        let mut frame = match first {
+            Some(first) => first,
+            None => stream.next(false).await.ok()?,
+        };
+        frame.editable &= input_enabled;
+        frame.sendable &= input_enabled;
+        let mut line = serde_json::to_vec(&frame).ok()?;
+        line.push(b'\n');
+        Some((Ok::<_, Infallible>(Bytes::from(line)), (stream, None, slot)))
+    });
+    (
+        [
+            (header::CONTENT_TYPE, NDJSON),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        Body::from_stream(body),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -738,8 +672,39 @@ struct StreamDraftRequest {
     bridge_revision: String,
 }
 
+async fn edit_draft(State(state): State<Arc<BridgeState>>, request: Request) -> Response {
+    draft_response(request, &state, false).await
+}
+
+async fn send_draft(State(state): State<Arc<BridgeState>>, request: Request) -> Response {
+    draft_response(request, &state, true).await
+}
+
+async fn draft_response(request: Request, state: &BridgeState, send: bool) -> Response {
+    if !state.enable_pane_input {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let ack = !send
+        && request
+            .headers()
+            .get(DRAFT_ACK)
+            .is_some_and(|value| value == "1");
+    match mutate_draft(request, &state.tmux, &state.snapshot.revision, send, ack).await {
+        Ok(revision) => {
+            let mut response = StatusCode::NO_CONTENT.into_response();
+            if let Some(revision) = revision.filter(|_| ack) {
+                response
+                    .headers_mut()
+                    .insert(DRAFT_ACK, header::HeaderValue::from_str(&revision).unwrap());
+            }
+            response
+        }
+        Err(status) => status.into_response(),
+    }
+}
+
 async fn mutate_draft(
-    request: Request<Incoming>,
+    request: Request,
     tmux: &Tmux,
     bridge_revision: &str,
     send: bool,
@@ -781,14 +746,7 @@ fn chat_error_status(error: PiChatError) -> StatusCode {
     }
 }
 
-fn chat_response(
-    result: Result<ChatSnapshot, StatusCode>,
-    input_enabled: bool,
-) -> Response<Full<Bytes>> {
-    let snapshot = match result {
-        Ok(snapshot) => snapshot,
-        Err(status) => return empty(status),
-    };
+fn chat_response(snapshot: ChatSnapshot, input_enabled: bool) -> Response {
     #[derive(serde::Serialize)]
     #[serde(rename_all = "camelCase")]
     struct ChatResponse {
@@ -796,21 +754,14 @@ fn chat_response(
         snapshot: ChatSnapshot,
         input_enabled: bool,
     }
-    let body = serde_json::to_vec(&ChatResponse {
-        snapshot,
-        input_enabled,
-    })
-    .unwrap();
-    let mut response = Response::new(Full::new(Bytes::from(body)));
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        header::HeaderValue::from_static("application/json"),
-    );
-    response.headers_mut().insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        header::HeaderValue::from_static("nosniff"),
-    );
-    response
+    (
+        [(header::X_CONTENT_TYPE_OPTIONS, "nosniff")],
+        Json(ChatResponse {
+            snapshot,
+            input_enabled,
+        }),
+    )
+        .into_response()
 }
 
 fn parse_object<T: serde::de::DeserializeOwned>(body: &[u8]) -> Option<T> {
@@ -845,32 +796,15 @@ fn input_command(body: &[u8]) -> Option<PaneInputCommand> {
     Some(PaneInputCommand { target, input })
 }
 
-fn pane_response(result: Result<String, StatusCode>) -> Response<Full<Bytes>> {
+fn pane_response(result: Result<String, StatusCode>) -> Response {
     let mut response = match result {
-        Ok(text) => {
-            let mut response = Response::new(Full::new(Bytes::from(text)));
-            response.headers_mut().insert(
-                header::CONTENT_TYPE,
-                header::HeaderValue::from_static("text/plain; charset=utf-8"),
-            );
-            response.headers_mut().insert(
-                header::X_CONTENT_TYPE_OPTIONS,
-                header::HeaderValue::from_static("nosniff"),
-            );
-            response
-        }
-        Err(status) => empty(status),
+        Ok(text) => ([(header::X_CONTENT_TYPE_OPTIONS, "nosniff")], text).into_response(),
+        Err(status) => status.into_response(),
     };
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("no-store"),
     );
-    response
-}
-
-fn empty(status: StatusCode) -> Response<Full<Bytes>> {
-    let mut response = Response::new(Full::default());
-    *response.status_mut() = status;
     response
 }
 
@@ -891,9 +825,9 @@ mod tests {
             "messages": [], "subagents": null, "activity": "idle", "queued": false,
         });
         let snapshot = serde_json::from_value(body.clone()).unwrap();
-        let response = chat_response(Ok(snapshot), false);
+        let response = chat_response(snapshot, false);
         assert_eq!(response.status(), StatusCode::OK);
-        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
         let actual: Value = serde_json::from_slice(&bytes).unwrap();
         let mut expected = body;
         expected["inputEnabled"] = json!(false);

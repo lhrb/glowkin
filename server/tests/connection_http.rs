@@ -121,25 +121,26 @@ fn rejects_unknown_routes_and_unsupported_methods() {
         ("GET", "/v1/connection/snapshots", 404),
         ("GET", "/v2/connection/snapshot", 404),
         ("GET", "/v1/connection/snapshot?extra=1", 404),
+        ("POST", "/v1/connection/snapshot?", 404),
         ("POST", "/v1/connection/disconnect", 404),
         ("POST", SNAPSHOT, 405),
         ("PUT", SNAPSHOT, 405),
         ("PATCH", SNAPSHOT, 405),
         ("DELETE", SNAPSHOT, 405),
+        ("HEAD", SNAPSHOT, 501),
         ("OPTIONS", SNAPSHOT, 501),
         ("OPTIONS", "/", 501),
     ] {
         let response = request(address, method, path);
         assert_eq!(status(&response), expected, "{method} {path}");
-        if expected == 405 {
-            let (headers, _) = response.split_once("\r\n\r\n").unwrap();
-            assert!(
-                headers
-                    .lines()
-                    .any(|line| line.eq_ignore_ascii_case("allow: GET")),
-                "{method} {path}: expected Allow: GET, got {headers:?}"
-            );
-        }
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        let allow = headers.lines().find(|line| line.starts_with("allow:"));
+        assert_eq!(
+            allow,
+            (expected == 405).then_some("allow: GET"),
+            "{method} {path}"
+        );
+        assert!(body.is_empty(), "{method} {path}: unexpected error body");
     }
 }
 
