@@ -521,7 +521,8 @@ private fun PiChatDetailPreview() {
                     PiChatMessage("assistant", PiChatRole.ASSISTANT,
                         "I’ll check the reporting configuration and see where it writes the daily summary."),
                     demoToolResult,
-                    PiChatMessage("summary", PiChatRole.ASSISTANT, demoAssistantReply),
+                    PiChatMessage("summary", PiChatRole.ASSISTANT,
+                        "## Daily export\nThe report is written to `reports/daily`."),
                 ),
                 subagents = listOf("Report configuration check"),
                 draft = "Also check yesterday’s report.\nUse the local archive.",
@@ -600,7 +601,7 @@ private fun PiComposerPreview(
                     syncing = sending,
                     onDraftChange = { _, _ -> },
                     showSend = canEdit && workingModel == null && draft.isNotBlank(),
-                    onSend = if (sending) null else ({}),
+                    onSend = if (sending) null else ({ /* Preview only */ }),
                     initiallyFocused = focused,
                 )
                 if (workingModel != null) {
