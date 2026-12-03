@@ -27,6 +27,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.InputChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -34,6 +35,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -51,7 +53,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
@@ -264,7 +268,7 @@ internal fun PiChatDetail(
 private val composerMenuShape = RoundedCornerShape(24.dp)
 
 @Composable
-private fun PiComposer(
+internal fun PiComposer(
     draft: String,
     canEdit: Boolean,
     syncing: Boolean,
@@ -273,73 +277,141 @@ private fun PiComposer(
     onSend: (() -> Unit)?,
     initiallyFocused: Boolean = false,
     modelLabel: String? = null,
+    commands: PiComposerCommands? = null,
 ) {
     var focused by remember { mutableStateOf(initiallyFocused) }
     var menuOpen by remember { mutableStateOf(false) }
-    val expanded = focused || draft.isNotEmpty()
+    var focusRequest by remember { mutableIntStateOf(0) }
+    val offerCommands = commands != null && canEdit && !syncing
+    val input = commands?.text ?: draft
+    val prompt = commands?.prompt
+    val expanded = focused || input.isNotEmpty() || prompt != null
     val colors = MaterialTheme.colorScheme
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(if (expanded) 24.dp else 28.dp),
-        color = colors.surfaceContainerLow,
-        border = BorderStroke(1.dp, colors.outlineVariant),
-    ) {
-        Box {
-            PiDraftComposer(
-                draft, canEdit, syncing, expanded, onDraftChange, { focused = it },
-                Modifier.fillMaxWidth().then(
-                    if (expanded) Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 48.dp)
-                    else Modifier.padding(horizontal = 52.dp).heightIn(min = 48.dp),
-                ),
+    val send = when {
+        commands == null -> onSend
+        offerCommands && prompt != null && !commands.pickerOpen && !commands.confirmingNewChat -> commands::sendPrompt
+        !commands.blocksChatSend -> onSend?.let { sendChat ->
+            { if (!commands.blocksChatSend) sendChat() }
+        }
+        else -> null
+    }
+    Column {
+        if (offerCommands && commands.pickerOpen) {
+            PiCommandPicker(
+                matches = commands.matches,
+                onSelect = {
+                    commands.select(it)
+                    if (!commands.confirmingNewChat) focusRequest++
+                },
+                onClose = commands::closePicker,
+                modifier = Modifier.weight(1f, fill = false),
             )
-            Row(
-                Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(horizontal = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Box {
-                    IconButton(onClick = { menuOpen = true }) {
-                        Icon(painterResource(R.drawable.ic_add), contentDescription = "More actions")
+        }
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(if (expanded) 24.dp else 28.dp),
+            color = colors.surfaceContainerLow,
+            border = BorderStroke(1.dp, colors.outlineVariant),
+        ) {
+            Box {
+                Column {
+                    if (prompt != null) {
+                        InputChip(
+                            selected = true,
+                            onClick = {
+                                commands?.removePrompt()
+                                focusRequest++
+                            },
+                            label = { Text(prompt.label) },
+                            trailingIcon = { Text("×", Modifier.clearAndSetSemantics {}) },
+                            modifier = Modifier.padding(start = 16.dp).semantics {
+                                onClick(label = "Remove ${prompt.label}", action = null)
+                            },
+                            enabled = offerCommands,
+                        )
+                    } else if (commands?.hasDetachedArguments == true) {
+                        Text(
+                            "Choose a command to use these arguments, or clear them to return to the draft.",
+                            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.onSurfaceVariant,
+                        )
                     }
-                    DropdownMenu(
-                        expanded = menuOpen,
-                        onDismissRequest = { menuOpen = false },
-                        shape = composerMenuShape,
-                        containerColor = colors.surfaceContainerHigh,
-                    ) {
-                        PiComposerExampleAction { menuOpen = false }
-                    }
-                }
-                if (expanded) {
-                    Text(
-                        modelLabel ?: "Example model",
-                        modifier = Modifier.weight(1f),
-                        style = MaterialTheme.typography.terminalMetadata,
-                        color = colors.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                    PiDraftComposer(
+                        input, canEdit, syncing, expanded,
+                        { before, text -> if (commands?.edit(text) != true) onDraftChange(before, text) },
+                        { focused = it },
+                        Modifier.fillMaxWidth().then(
+                            if (expanded) Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 48.dp)
+                            else Modifier.padding(horizontal = 52.dp).heightIn(min = 48.dp),
+                        ),
+                        focusRequest = focusRequest,
+                        argumentInput = prompt != null || commands?.hasDetachedArguments == true,
                     )
-                } else {
-                    Spacer(Modifier.weight(1f))
                 }
-                if (showSend) {
-                    IconButton(onClick = { onSend?.invoke() }, enabled = onSend != null) {
-                        Box(
-                            Modifier.size(36.dp).background(
-                                if (onSend != null) Phosphor else colors.surfaceContainerHighest,
-                                CircleShape,
-                            ),
-                            contentAlignment = Alignment.Center,
+                Row(
+                    Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box {
+                        IconButton(onClick = { menuOpen = true }) {
+                            Icon(painterResource(R.drawable.ic_add), contentDescription = "More actions")
+                        }
+                        DropdownMenu(
+                            expanded = menuOpen,
+                            onDismissRequest = { menuOpen = false },
+                            shape = composerMenuShape,
+                            containerColor = colors.surfaceContainerHigh,
                         ) {
-                            Icon(
-                                painterResource(R.drawable.ic_send_up),
-                                contentDescription = "Send",
-                                tint = if (onSend != null) Ink else colors.onSurfaceVariant,
-                            )
+                            if (offerCommands) {
+                                DropdownMenuItem(text = { Text("Commands") }, onClick = {
+                                    menuOpen = false
+                                    commands.browse()
+                                    focusRequest++
+                                })
+                            } else {
+                                PiComposerExampleAction { menuOpen = false }
+                            }
+                        }
+                    }
+                    if (expanded) {
+                        Text(
+                            modelLabel ?: "Example model",
+                            modifier = Modifier.weight(1f),
+                            style = MaterialTheme.typography.terminalMetadata,
+                            color = colors.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    } else {
+                        Spacer(Modifier.weight(1f))
+                    }
+                    if ((showSend && commands?.blocksChatSend != true) || prompt != null) {
+                        IconButton(onClick = { send?.invoke() }, enabled = send != null) {
+                            Box(
+                                Modifier.size(36.dp).background(
+                                    if (send != null) Phosphor else colors.surfaceContainerHighest,
+                                    CircleShape,
+                                ),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    painterResource(R.drawable.ic_send_up),
+                                    contentDescription = if (prompt != null) "Send command" else "Send",
+                                    tint = if (send != null) Ink else colors.onSurfaceVariant,
+                                )
+                            }
                         }
                     }
                 }
             }
         }
+    }
+    if (offerCommands && commands.confirmingNewChat) {
+        PiNewChatConfirmation(commands::confirmNewChat, onDismiss = {
+            commands.dismissNewChat()
+            focusRequest++
+        })
     }
 }
 

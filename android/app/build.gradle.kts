@@ -1,6 +1,8 @@
 import java.io.IOException
 import java.time.Instant
-import java.time.temporal.ChronoUnit
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 
 plugins {
     alias(libs.plugins.android.application)
@@ -68,11 +70,14 @@ abstract class DebugVersionSuffix : ValueSource<String, DebugVersionSuffix.Param
                 .redirectError(ProcessBuilder.Redirect.DISCARD)
                 .start()
             val output = git.inputStream.bufferedReader().use { it.readText().trim() }
-            if (git.waitFor() == 0 && output.isNotEmpty()) output else "unknown"
+            if (git.waitFor() == 0 && output.isNotEmpty()) output.take(4) else "unknown"
         } catch (_: IOException) {
             "unknown"
         }
-        return "-debug $sha ${Instant.now().truncatedTo(ChronoUnit.SECONDS)}"
+        val timestamp = DateTimeFormatter.ofPattern("dd/MM HH:mm:ss", Locale.ROOT)
+            .withZone(ZoneOffset.UTC)
+            .format(Instant.now())
+        return "-debug $sha $timestamp"
     }
 }
 

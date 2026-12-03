@@ -22,6 +22,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.res.ResourcesCompat
+import androidx.core.view.SoftwareKeyboardControllerCompat
 import androidx.core.widget.doAfterTextChanged
 
 @Composable
@@ -33,6 +34,8 @@ internal fun PiDraftComposer(
     onDraftChange: (String, String) -> Unit,
     onFocusChange: (Boolean) -> Unit,
     modifier: Modifier,
+    focusRequest: Int = 0,
+    argumentInput: Boolean = false,
 ) {
     val colors = MaterialTheme.colorScheme
     val typography = MaterialTheme.typography
@@ -52,6 +55,7 @@ internal fun PiDraftComposer(
             }
         },
         update = { editor ->
+            editor.argumentInput = argumentInput
             editor.setOnFocusChangeListener { _, hasFocus -> onFocusChange(hasFocus) }
             editor.onDraftChange = null
             renderDraft(editor)
@@ -65,6 +69,7 @@ internal fun PiDraftComposer(
                 onDraftChange(before, text)
                 localEdits.intValue++
             }
+            if (canEdit && !syncing) editor.handleFocusRequest(focusRequest)
         },
     )
 }
@@ -76,6 +81,13 @@ private class DraftEditor(context: Context) : EditText(context) {
         keyListener
     }
     var onDraftChange: ((String, String) -> Unit)? = null
+    var argumentInput = false
+        set(value) {
+            if (field == value) return
+            field = value
+            hint = if (value) "Arguments (optional)" else "Message Pi"
+        }
+    private var lastFocusRequest = 0
     private var previousText = ""
     private var syncing = false
     private var reviewingDraft = false
@@ -132,6 +144,12 @@ private class DraftEditor(context: Context) : EditText(context) {
         this.syncing = syncing
     }
 
+    fun handleFocusRequest(request: Int) {
+        if (request == lastFocusRequest) return
+        lastFocusRequest = request
+        if (requestFocus()) SoftwareKeyboardControllerCompat(this).show()
+    }
+
     private fun revealEditedLine() {
         val textLayout = layout ?: return
         val caret = selectionEnd
@@ -173,7 +191,7 @@ private class DraftEditor(context: Context) : EditText(context) {
 
     override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
         super.onInitializeAccessibilityNodeInfo(info)
-        info.hintText = "Draft"
+        info.hintText = if (argumentInput) hint else "Draft"
         if (syncing) {
             info.isEditable = false
             info.removeAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_TEXT)
