@@ -10,6 +10,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.tooling.preview.Preview
 import dev.lhrb.app.glowkin.features.connection.domain.ConnectionState
 import dev.lhrb.app.glowkin.features.connection.domain.ConnectionStatus
+import dev.lhrb.app.glowkin.features.connection.domain.Endpoint
 import dev.lhrb.app.glowkin.features.connection.domain.SessionTarget
 import dev.lhrb.app.glowkin.features.connection.domain.Snapshot
 import dev.lhrb.app.glowkin.features.connection.domain.Workspace
@@ -21,6 +22,15 @@ import dev.lhrb.app.glowkin.ui.theme.GlowkinTheme
 @Preview(name = "Folders · dark", widthDp = 390, heightDp = 740, uiMode = Configuration.UI_MODE_NIGHT_YES)
 @Composable
 private fun AgentListFoldersPreview() = AgentListPreview(previewInventory)
+
+@Preview(name = "Expanded projects · new agent", widthDp = 390, heightDp = 740)
+@Composable
+private fun AgentListNewAgentPreview() = AgentListPreview(
+    previewInventory.copy(
+        endpoint = Endpoint.parse("localhost", 8080),
+        snapshot = previewInventory.snapshot!!.copy(startAgentEnabled = true),
+    ),
+)
 
 @Preview(name = "Refreshing stale inventory · large text", widthDp = 320, heightDp = 740, fontScale = 1.4f)
 @Composable
@@ -46,6 +56,7 @@ private fun AgentListPreview(state: ConnectionState, mutating: Boolean = false) 
                 listState = rememberLazyListState(),
                 onRefresh = {},
                 onSelectPane = { _, _ -> },
+                onStartAgent = {},
                 modifier = Modifier.padding(padding).consumeWindowInsets(padding),
             )
         }

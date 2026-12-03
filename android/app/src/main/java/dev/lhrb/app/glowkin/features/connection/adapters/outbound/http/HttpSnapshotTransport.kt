@@ -125,6 +125,14 @@ internal class HttpSnapshotTransport @Inject constructor(private val http: Bridg
             else -> PiSendOutcome.UNCERTAIN
         }
 
+    fun startAgent(endpoint: Endpoint, target: PaneTarget): ChangeOutcome =
+        when (mutate { api.startAgent(endpoint.workspaceUrl("start-agent"), target.request(null)) }?.code()) {
+            204 -> ChangeOutcome.APPLIED
+            409 -> ChangeOutcome.TARGET_UNAVAILABLE
+            400, 403, 404, 405, 408, 413, 415 -> ChangeOutcome.REJECTED
+            else -> ChangeOutcome.UNCERTAIN
+        }
+
     private fun mutate(request: suspend () -> Response<Unit>): Response<Unit>? = try {
         runBlocking { request().discardError() }
     } catch (_: IOException) {

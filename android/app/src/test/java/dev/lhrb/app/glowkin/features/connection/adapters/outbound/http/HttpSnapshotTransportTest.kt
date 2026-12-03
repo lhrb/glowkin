@@ -216,6 +216,25 @@ class HttpSnapshotTransportTest {
         }
     }
 
+    @Test fun startAgentSendsOnlyTheAnchorAndNeverReplaysAnUnconfirmedLaunch() {
+        val requests = mutableListOf<String>()
+        serve(listOf(503 to "", 204 to "", 409 to "", 403 to ""), requests,
+            extraHeaders = { index -> if (index == 0) "Retry-After: 0\r\n" else "" }) { endpoint ->
+            val transport = transport(timeoutMillis = 1500)
+            for (outcome in listOf(ChangeOutcome.UNCERTAIN, ChangeOutcome.APPLIED,
+                ChangeOutcome.TARGET_UNAVAILABLE, ChangeOutcome.REJECTED)) {
+                assertEquals(outcome, transport.startAgent(endpoint, target))
+            }
+        }
+        assertEquals(4, requests.size)
+        for (request in requests) {
+            assertEquals("POST /v1/workspace/start-agent HTTP/1.1", request.lineSequence().first())
+            val body = Json.parseToJsonElement(request.substringAfter("\r\n\r\n")).jsonObject
+            assertEquals(mapOf("sessionId" to target.session.id, "generation" to target.session.generation,
+                "windowId" to target.windowId, "paneId" to target.paneId), body.mapValues { it.value.jsonPrimitive.content })
+        }
+    }
+
     @Test fun mutationsAndUnsupportedFeedsReturnFromHeadersWithoutWaitingForBody() {
         ServerSocket(0).use { server ->
             server.soTimeout = 3000

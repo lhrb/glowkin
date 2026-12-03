@@ -135,6 +135,48 @@ class ConnectionUseCaseTest {
         assertEquals(2, sends)
     }
 
+    @Test fun `start agent validates the displayed project and requires fresh inventory after uncertainty`() {
+        val endpoint = Endpoint.parse("pc", 8787)
+        val session = SessionTarget("\$0", "generation")
+        val anchor = WorkspaceWindow("@1", "agent", "%1", WorkspaceFolder("folder", "project"))
+        val workspace = Workspace.Ready(session, "work", listOf(anchor))
+        var snapshot = Snapshot("bridge", workspace, startAgentEnabled = true)
+        val transport = FakeTransport().apply { fetch = { snapshot } }
+        val connection = ConnectionUseCase(MemoryStore(endpoint), transport)
+        connection.connect()
+        val shown = connection.state
+        assertNull(shown.startAgentTarget(anchor.copy(folder = null)))
+        assertNull(shown.startAgentTarget(anchor.copy(paneId = null)))
+        val rejectSend: (Endpoint, PaneTarget) -> ChangeOutcome = { _, _ -> error("must not launch") }
+        val original = snapshot
+        for (changed in listOf(
+            original.copy(startAgentEnabled = false),
+            original.copy(revision = "new-bridge"),
+            original.copy(workspace = workspace.copy(windows = listOf(anchor.copy(folder = WorkspaceFolder("other", "other"))))),
+        )) {
+            snapshot = changed
+            connection.poll()
+            assertEquals(ChangeOutcome.TARGET_UNAVAILABLE, connection.startAgent(shown, anchor, rejectSend))
+        }
+        snapshot = original
+        connection.poll()
+        var sends = 0
+        val result = connection.startAgent(shown, anchor) { address, target ->
+            assertEquals(endpoint, address)
+            assertEquals(PaneTarget(session, anchor.id, "%1"), target)
+            sends++
+            assertEquals(ChangeOutcome.RECONCILIATION_REQUIRED, connection.startAgent(shown, anchor, rejectSend))
+            ChangeOutcome.UNCERTAIN
+        }
+        assertEquals(ChangeOutcome.UNCERTAIN, result)
+        assertNull(connection.state.startAgentTarget(anchor))
+        assertEquals(ChangeOutcome.RECONCILIATION_REQUIRED, connection.startAgent(shown, anchor, rejectSend))
+        connection.poll()
+        assertEquals(1, sends)
+        assertEquals(ChangeOutcome.UNCERTAIN, connection.state.startAgentOutcome)
+        assertNotNull(connection.state.startAgentTarget(anchor))
+    }
+
     @Test fun `transport failure after change invocation is uncertain and never replayed`() {
         val transport = FakeTransport()
         val connection = ConnectionUseCase(MemoryStore(Endpoint.parse("pc", 8787)), transport)

@@ -101,9 +101,13 @@ class MainActivity : ComponentActivity() {
             entryProvider = entryProvider {
                 entry<Agents> {
                     DestinationScaffold(topBar = { AgentListHeader(onConnection = openConnection) }) { modifier ->
+                        val shown = state
                         AgentList(
-                            state, mutating, storageError, rememberLazyListState(),
+                            shown, mutating, storageError, rememberLazyListState(),
                             onRefresh = connection::retry,
+                            onStartAgent = { anchor ->
+                                if (backStack.last() == Agents && !recovering) connection.startAgent(shown, anchor)
+                            },
                             onSelectPane = { _, target ->
                                 if (backStack.last() == Agents && !recovering && connection.selectPane(state, target)) {
                                     backStack.add(PaneDetail(target.windowId, target.paneId))

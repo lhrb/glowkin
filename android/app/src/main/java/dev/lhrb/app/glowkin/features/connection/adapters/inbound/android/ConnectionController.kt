@@ -159,6 +159,31 @@ internal class ConnectionController @Inject constructor(
         }
     }
 
+    fun startAgent(shown: ConnectionState, anchor: WorkspaceWindow) {
+        val connection = useCase ?: return
+        if (!foreground || !wanted || mutating || shown.startAgentTarget(anchor) == null) return
+        val token = epoch
+        val readyAfter = SystemClock.elapsedRealtime() + 500
+        mutating = true // Set synchronously, before Compose can deliver another tap.
+        display(connection.state)
+        worker.execute {
+            try {
+                // The worker serializes the launch with inventory reads; recheck after any queued read.
+                if (token == epoch) {
+                    connection.startAgent(shown, anchor) { endpoint, target ->
+                        if (token == epoch) transport.startAgent(endpoint, target) else ChangeOutcome.NOT_CONNECTED
+                    }
+                    refresh(token)
+                }
+            } finally {
+                main.postDelayed({
+                    mutating = false
+                    if (foreground) display(connection.state)
+                }, (readyAfter - SystemClock.elapsedRealtime()).coerceAtLeast(0L))
+            }
+        }
+    }
+
     fun selectPane(shown: ConnectionState, target: PaneTarget): Boolean {
         val endpoint = shown.endpoint ?: return false
         val revision = shown.snapshot?.revision ?: return false

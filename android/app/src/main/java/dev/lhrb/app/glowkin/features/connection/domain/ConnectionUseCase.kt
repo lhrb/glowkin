@@ -42,12 +42,18 @@ data class ConnectionState(
     val error: ConnectionError? = null,
     val needsReconciliation: Boolean = false,
     val changeOutcome: ChangeOutcome? = null,
+    val startAgentOutcome: ChangeOutcome? = null,
 ) {
     fun paneTarget(window: WorkspaceWindow): PaneTarget? {
         val workspace = snapshot?.workspace as? Workspace.Ready ?: return null
         val pane = window.paneId ?: return null
         if (status != ConnectionStatus.CONNECTED || stale || window !in workspace.windows) return null
         return PaneTarget(workspace.target, window.id, pane)
+    }
+
+    fun startAgentTarget(window: WorkspaceWindow): PaneTarget? {
+        if (endpoint == null || snapshot?.startAgentEnabled != true || needsReconciliation || window.folder == null) return null
+        return paneTarget(window)
     }
 
     fun canRead(target: PaneTarget): Boolean {
@@ -112,28 +118,51 @@ class ConnectionUseCase(private val store: EndpointStorePort, private val transp
         state = state.copy(status = ConnectionStatus.DISCONNECTED, stale = state.snapshot != null, error = null)
     }
 
+    fun startAgent(shown: ConnectionState, anchor: WorkspaceWindow, send: (Endpoint, PaneTarget) -> ChangeOutcome): ChangeOutcome {
+        val endpoint = shown.endpoint ?: return ChangeOutcome.NOT_CONNECTED
+        val target = shown.startAgentTarget(anchor) ?: return ChangeOutcome.TARGET_UNAVAILABLE
+        return attemptChange(startingAgent = true) { current ->
+            val workspace = current.snapshot?.workspace as? Workspace.Ready
+            val window = workspace?.windows?.singleOrNull { it.id == anchor.id }
+            if (current.endpoint == endpoint && current.snapshot?.revision == shown.snapshot?.revision &&
+                window != null && window.folder == anchor.folder && current.startAgentTarget(window) == target) {
+                { send(endpoint, target) }
+            } else null
+        }
+    }
+
     /** Never retain the callback: only a fresh explicit edit may retry after reconciliation. */
-    fun attemptChange(send: () -> ChangeOutcome): ChangeOutcome {
-        val token = synchronized(lock) {
+    fun attemptChange(send: () -> ChangeOutcome): ChangeOutcome = attemptChange(startingAgent = false) { send }
+
+    private fun attemptChange(
+        startingAgent: Boolean,
+        prepare: (ConnectionState) -> (() -> ChangeOutcome)?,
+    ): ChangeOutcome {
+        val (token, send) = synchronized(lock) {
             if (state.needsReconciliation || changeInFlight) return ChangeOutcome.RECONCILIATION_REQUIRED
             if (state.status != ConnectionStatus.CONNECTED) return ChangeOutcome.NOT_CONNECTED
+            val request = prepare(state) ?: run {
+                if (startingAgent) state = state.copy(startAgentOutcome = ChangeOutcome.TARGET_UNAVAILABLE)
+                return ChangeOutcome.TARGET_UNAVAILABLE
+            }
             changeInFlight = true
-            endpointGeneration
+            endpointGeneration to request
         }
         val outcome = try { send() } catch (_: ConnectionFailure) { ChangeOutcome.UNCERTAIN }
         synchronized(lock) {
             if (endpointGeneration == token) {
                 changeInFlight = false
-                when (outcome) {
+                val updated = if (startingAgent) state.copy(startAgentOutcome = outcome) else state
+                state = when (outcome) {
                     ChangeOutcome.UNCERTAIN -> {
                         // Reads begun before delivery became uncertain cannot reconcile it.
                         generation++
-                        state = state.copy(needsReconciliation = true, stale = state.snapshot != null,
-                            changeOutcome = outcome)
+                        updated.copy(needsReconciliation = true, stale = updated.snapshot != null,
+                            changeOutcome = if (startingAgent) null else outcome)
                     }
                     ChangeOutcome.APPLIED, ChangeOutcome.TARGET_UNAVAILABLE, ChangeOutcome.REJECTED ->
-                        state = state.copy(changeOutcome = null)
-                    ChangeOutcome.RECONCILIATION_REQUIRED, ChangeOutcome.NOT_CONNECTED -> Unit
+                        updated.copy(changeOutcome = null)
+                    ChangeOutcome.RECONCILIATION_REQUIRED, ChangeOutcome.NOT_CONNECTED -> state
                 }
             }
         }

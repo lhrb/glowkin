@@ -51,6 +51,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import dev.lhrb.app.glowkin.features.connection.domain.ChangeOutcome
 import dev.lhrb.app.glowkin.features.connection.domain.ConnectionState
 import dev.lhrb.app.glowkin.features.connection.domain.PaneActivity
 import dev.lhrb.app.glowkin.features.connection.domain.PaneTarget
@@ -107,6 +108,7 @@ internal fun AgentList(
     listState: LazyListState,
     onRefresh: () -> Unit,
     onSelectPane: (WorkspaceWindow, PaneTarget) -> Unit,
+    onStartAgent: (WorkspaceWindow) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val workspace = state.snapshot?.workspace as? Workspace.Ready
@@ -132,7 +134,7 @@ internal fun AgentList(
                 item(key = label) {
                     // Folder keys are snapshot-local. Anchor disclosure to the session and group's first window.
                     key(state.snapshot?.revision, workspace?.target, section.windows.first().id) {
-                        FolderCard(label, section.windows, state, onSelectPane)
+                        FolderCard(label, section.windows, state, onSelectPane, onStartAgent, mutating)
                     }
                 }
             }
@@ -156,6 +158,17 @@ private fun AgentListNotice(state: ConnectionState, mutating: Boolean, actionErr
             )
             actionError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             state.uncertainMessage?.let { Text(it) }
+            when (state.startAgentOutcome) {
+                ChangeOutcome.APPLIED -> Text("New agent window accepted by tmux.")
+                ChangeOutcome.TARGET_UNAVAILABLE -> Text("Could not start an agent. Check the project window and Pi on the PC.")
+                ChangeOutcome.REJECTED -> Text("The PC bridge rejected the launch. Check that starting agents is enabled.")
+                ChangeOutcome.UNCERTAIN -> Text(if (state.needsReconciliation) {
+                    "Launch not confirmed. Wait for a fresh window list and check the PC before trying again."
+                } else {
+                    "Launch not confirmed. Check the window list and the PC before trying again."
+                })
+                else -> Unit
+            }
             val guidance = when (workspace) {
                 is Workspace.Ready -> if (workspace.windows.isEmpty()) {
                     "No tmux windows reported. Start Pi in a window on the PC."
@@ -183,8 +196,11 @@ private fun FolderCard(
     windows: List<WorkspaceWindow>,
     state: ConnectionState,
     onSelectPane: (WorkspaceWindow, PaneTarget) -> Unit,
+    onStartAgent: (WorkspaceWindow) -> Unit,
+    mutating: Boolean,
 ) {
     var expanded by rememberSaveable { mutableStateOf(true) }
+    val isProject = windows.first().folder != null
     OutlinedCard(
         modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
         colors = CardDefaults.outlinedCardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
@@ -201,7 +217,7 @@ private fun FolderCard(
             horizontalArrangement = Arrangement.spacedBy(12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (windows.first().folder != null) {
+            if (isProject) {
                 Icon(painterResource(R.drawable.ic_agent_folder), null, tint = MaterialTheme.colorScheme.primary)
             }
             Column(Modifier.weight(1f)) {
@@ -223,6 +239,23 @@ private fun FolderCard(
             for (window in windows) {
                 HorizontalDivider(Modifier.padding(horizontal = 12.dp), color = MaterialTheme.colorScheme.outlineVariant)
                 AgentWindowRow(window, state, onSelectPane)
+            }
+        }
+        if (expanded && isProject && state.snapshot?.startAgentEnabled == true) {
+            HorizontalDivider(Modifier.padding(horizontal = 12.dp), color = MaterialTheme.colorScheme.outlineVariant)
+            val anchor = windows.firstOrNull { state.startAgentTarget(it) != null }
+            val enabled = !mutating && anchor != null
+            Box(
+                Modifier.fillMaxWidth()
+                    .clickable(enabled = enabled, role = Role.Button) { anchor?.let(onStartAgent) }
+                    .heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 8.dp),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                Text(
+                    "+ new agent",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
     }
