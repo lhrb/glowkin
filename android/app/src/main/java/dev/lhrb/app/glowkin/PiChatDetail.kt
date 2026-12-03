@@ -1,6 +1,13 @@
 package dev.lhrb.app.glowkin
 
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.res.Configuration
+import android.os.Build
+import android.os.PersistableBundle
+import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -15,8 +22,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -39,6 +45,7 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -162,7 +169,7 @@ internal fun PiChatDetail(
                     Box(Modifier.padding(top = if (index == 0) 0.dp else 24.dp)) {
                         when (message.role) {
                             PiChatRole.USER -> PiUserBubble(message.text)
-                            PiChatRole.ASSISTANT -> Text(message.text, style = MaterialTheme.typography.bodyLarge)
+                            PiChatRole.ASSISTANT -> PiAssistantReply(message.text)
                             PiChatRole.TOOL -> PiToolResult(message) {
                                 val item = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == message.id }
                                 if (item != null && item.offset < 0) {
@@ -233,8 +240,6 @@ internal fun PiChatDetail(
     }
 }
 
-private val composerMenuShape = RoundedCornerShape(24.dp)
-
 @Composable
 private fun PiComposer(
     draft: String,
@@ -246,7 +251,6 @@ private fun PiComposer(
     initiallyFocused: Boolean = false,
 ) {
     var focused by remember { mutableStateOf(initiallyFocused) }
-    var menuOpen by remember { mutableStateOf(false) }
     val expanded = focused || draft.isNotEmpty()
     val colors = MaterialTheme.colorScheme
     Surface(
@@ -258,65 +262,36 @@ private fun PiComposer(
         Box {
             PiDraftComposer(
                 draft, canEdit, syncing, expanded, onDraftChange, { focused = it },
-                Modifier.fillMaxWidth().then(
-                    if (expanded) Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 48.dp)
-                    else Modifier.padding(horizontal = 52.dp).heightIn(min = 48.dp),
-                ),
+                Modifier.fillMaxWidth().padding(
+                    start = 16.dp,
+                    end = if (!expanded && showSend) 52.dp else 16.dp,
+                    top = if (expanded) 8.dp else 0.dp,
+                    bottom = if (expanded && showSend) 48.dp else if (expanded) 8.dp else 0.dp,
+                ).heightIn(min = if (expanded) 0.dp else 48.dp),
             )
-            Row(
-                Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(horizontal = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Box {
-                    IconButton(onClick = { menuOpen = true }) {
-                        Icon(painterResource(R.drawable.ic_add), contentDescription = "More actions")
-                    }
-                    DropdownMenu(
-                        expanded = menuOpen,
-                        onDismissRequest = { menuOpen = false },
-                        shape = composerMenuShape,
-                        containerColor = colors.surfaceContainerHigh,
+            if (showSend) {
+                IconButton(
+                    onClick = { onSend?.invoke() },
+                    enabled = onSend != null,
+                    modifier = Modifier.align(Alignment.BottomEnd).padding(end = 4.dp),
+                ) {
+                    Box(
+                        Modifier.size(36.dp).background(
+                            if (onSend != null) Phosphor else colors.surfaceContainerHighest,
+                            CircleShape,
+                        ),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        PiComposerExampleAction { menuOpen = false }
-                    }
-                }
-                if (expanded) {
-                    Text(
-                        "Example model",
-                        modifier = Modifier.weight(1f),
-                        style = MaterialTheme.typography.terminalMetadata,
-                        color = colors.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                } else {
-                    Spacer(Modifier.weight(1f))
-                }
-                if (showSend) {
-                    IconButton(onClick = { onSend?.invoke() }, enabled = onSend != null) {
-                        Box(
-                            Modifier.size(36.dp).background(
-                                if (onSend != null) Phosphor else colors.surfaceContainerHighest,
-                                CircleShape,
-                            ),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                painterResource(R.drawable.ic_send_up),
-                                contentDescription = "Send",
-                                tint = if (onSend != null) Ink else colors.onSurfaceVariant,
-                            )
-                        }
+                        Icon(
+                            painterResource(R.drawable.ic_send_up),
+                            contentDescription = "Send",
+                            tint = if (onSend != null) Ink else colors.onSurfaceVariant,
+                        )
                     }
                 }
             }
         }
     }
-}
-
-@Composable
-private fun PiComposerExampleAction(onClick: () -> Unit) {
-    DropdownMenuItem(text = { Text("Example") }, onClick = onClick)
 }
 
 @Composable
@@ -408,12 +383,57 @@ private fun PiUserBubble(text: String) {
 }
 
 @Composable
+private fun PiAssistantReply(text: String) {
+    if (text.isBlank()) return
+    val context = LocalContext.current
+    Column(Modifier.fillMaxWidth()) {
+        PiChatMarkdown(
+            text,
+            Modifier.fillMaxWidth(),
+            proseStyle = MaterialTheme.typography.bodyLarge,
+            onCopyCode = { context.copyChatText(it, "Code") },
+        )
+        TextButton(onClick = { context.copyChatText(text, "Pi reply") }) { Text("Copy reply") }
+    }
+}
+
+private fun Context.copyChatText(text: String, label: String) {
+    val clipboard = getSystemService(ClipboardManager::class.java) ?: return
+    val clip = ClipData.newPlainText(label, text)
+    clip.description.extras = PersistableBundle().apply {
+        putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+    }
+    clipboard.setPrimaryClip(clip)
+    if (Build.VERSION.SDK_INT < 33) Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show()
+}
+
+@Composable
 private fun PiToolResult(
     message: PiChatMessage,
     initiallyExpanded: Boolean = false,
     beforeCollapse: () -> Unit = {},
 ) {
-    var expanded by remember(message.id) { mutableStateOf(initiallyExpanded) }
+    PiToolCard(
+        id = message.id,
+        title = message.tool?.let { "Tool result: $it" } ?: "Tool result",
+        output = message.text,
+        initiallyExpanded = initiallyExpanded,
+        showOutputPreview = true,
+        beforeCollapse = beforeCollapse,
+    )
+}
+
+@Composable
+private fun PiToolCard(
+    id: String,
+    title: String,
+    output: String?,
+    initiallyExpanded: Boolean = false,
+    showOutputPreview: Boolean = false,
+    summary: (@Composable () -> Unit)? = null,
+    beforeCollapse: () -> Unit = {},
+) {
+    var expanded by remember(id) { mutableStateOf(initiallyExpanded) }
     val collapse = {
         beforeCollapse()
         expanded = false
@@ -433,28 +453,44 @@ private fun PiToolResult(
             collapseGesture.padding(8.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Text(message.tool?.let { "Tool result: $it" } ?: "Tool result", style = MaterialTheme.typography.titleSmall)
-            if (expanded) {
-                PiChatMarkdown(message.text, Modifier.fillMaxWidth())
-            } else {
-                val preview = remember(message.text) { message.text.trim() }
-                if (preview.isNotEmpty()) {
-                    Text(
-                        preview,
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontFamily = PlexMono,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 3,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+            Text(title, style = MaterialTheme.typography.titleSmall)
+            summary?.invoke()
+            if (output != null) {
+                if (expanded) {
+                    PiChatMarkdown(output, Modifier.fillMaxWidth())
+                } else if (showOutputPreview) {
+                    val preview = remember(output) { output.trim() }
+                    if (preview.isNotEmpty()) {
+                        Text(
+                            preview,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontFamily = PlexMono,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
-            }
-            TextButton(onClick = { if (expanded) collapse() else expanded = true }) {
-                Text(if (expanded) "Collapse" else "Expand")
+                TextButton(onClick = { if (expanded) collapse() else expanded = true }) {
+                    Text(if (expanded) "Collapse" else "Expand")
+                }
             }
         }
     }
 }
+
+private val demoAssistantReply = """
+    ## Daily export
+    The report is written to `reports/daily`.
+
+    - Open the **latest** summary.
+    - Check the *archive* for older exports.
+
+    ```sh
+    make report
+    ls reports/daily
+    ```
+""".trimIndent()
 
 private val demoToolResult = PiChatMessage(
     "tool", PiChatRole.TOOL,
@@ -485,6 +521,7 @@ private fun PiChatDetailPreview() {
                     PiChatMessage("assistant", PiChatRole.ASSISTANT,
                         "I’ll check the reporting configuration and see where it writes the daily summary."),
                     demoToolResult,
+                    PiChatMessage("summary", PiChatRole.ASSISTANT, demoAssistantReply),
                 ),
                 subagents = listOf("Report configuration check"),
                 draft = "Also check yesterday’s report.\nUse the local archive.",
@@ -500,15 +537,21 @@ private fun PiChatDetailPreview() {
     }
 }
 
+@Preview(name = "Assistant reply · Markdown and copy", widthDp = 320)
+@Composable
+private fun PiAssistantReplyPreview() {
+    GlowkinTheme(dynamicColor = false) {
+        Surface {
+            Box(Modifier.padding(16.dp)) { PiAssistantReply(demoAssistantReply) }
+        }
+    }
+}
+
 @Preview(name = "Composer · idle", widthDp = 400)
 @Composable
 private fun PiIdleComposerPreview() = PiComposerPreview()
 
-@Preview(name = "Composer · action menu", widthDp = 400)
-@Composable
-private fun PiComposerMenuPreview() = PiComposerPreview(menuOpen = true)
-
-@Preview(name = "Composer · focused with model", widthDp = 400)
+@Preview(name = "Composer · focused", widthDp = 400)
 @Composable
 private fun PiFocusedComposerPreview() = PiComposerPreview(focused = true)
 
@@ -520,31 +563,94 @@ private fun PiExpandedComposerPreview() = PiComposerPreview(draft = "Please summ
 @Composable
 private fun PiCappedComposerPreview() = PiComposerPreview(draft = (1..13).joinToString("\n") { "Draft line $it" })
 
+@Preview(name = "Composer · read-only", widthDp = 400)
 @Composable
-private fun PiComposerPreview(draft: String = "", focused: Boolean = false, menuOpen: Boolean = false) {
+private fun PiReadOnlyComposerPreview() = PiComposerPreview(draft = "Shared PC draft", canEdit = false)
+
+@Preview(name = "Composer · sending", widthDp = 400)
+@Composable
+private fun PiSendingComposerPreview() = PiComposerPreview(draft = "Check yesterday’s report.", sending = true)
+
+@Preview(name = "Composer · Working and model (preview only)", widthDp = 400)
+@Composable
+private fun PiWorkingComposerPreview() = PiComposerPreview(
+    draft = "Also check the archive.",
+    workingModel = "Claude Sonnet 4.6",
+)
+
+@Composable
+private fun PiComposerPreview(
+    draft: String = "",
+    focused: Boolean = false,
+    canEdit: Boolean = true,
+    sending: Boolean = false,
+    workingModel: String? = null,
+) {
     GlowkinTheme(dynamicColor = false) {
         Surface {
             Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (menuOpen) {
-                    Surface(shape = composerMenuShape, color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        shadowElevation = 6.dp) {
-                        Box(Modifier.width(180.dp).padding(vertical = 8.dp)) {
-                            PiComposerExampleAction {}
-                        }
-                    }
+                if (workingModel != null) PiWorkingIndicator()
+                if (!canEdit) {
+                    Text("Read-only draft. Send on PC.", style = MaterialTheme.typography.bodySmall)
                 }
+                if (sending) PiSendControls(true, null, null, draft, null, null)
                 PiComposer(
                     draft = draft,
-                    canEdit = true,
-                    syncing = false,
+                    canEdit = canEdit,
+                    syncing = sending,
                     onDraftChange = { _, _ -> },
-                    showSend = draft.isNotBlank(),
-                    onSend = {},
+                    showSend = canEdit && workingModel == null && draft.isNotBlank(),
+                    onSend = if (sending) null else ({}),
                     initiallyFocused = focused,
                 )
+                if (workingModel != null) {
+                    Text(
+                        workingModel,
+                        style = MaterialTheme.typography.terminalMetadata,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
         }
     }
+}
+
+@Composable
+private fun PiWorkingIndicator() {
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 2.dp)
+        Text("Working…", style = MaterialTheme.typography.terminalMetadata)
+    }
+}
+
+@Preview(name = "Tool cards · running, finished, failed (preview only)", widthDp = 400)
+@Composable
+private fun PiToolStatesPreview() {
+    GlowkinTheme(dynamicColor = false) {
+        Surface {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                PiToolCard("running", "Search files", output = null, summary = {
+                    PiToolStatus("reports/archive", "Running")
+                })
+                PiToolCard("finished", "Read file", output = demoToolResult.text, summary = {
+                    PiToolStatus("reports/config.toml", "Finished")
+                })
+                PiToolCard("failed", "Read file", output = "File not found.", summary = {
+                    PiToolStatus("reports/daily/missing.txt", "Failed", failed = true)
+                })
+            }
+        }
+    }
+}
+
+@Composable
+private fun PiToolStatus(target: String, status: String, failed: Boolean = false) {
+    val colors = MaterialTheme.colorScheme
+    Text(target, style = MaterialTheme.typography.terminalMetadata, color = colors.onSurfaceVariant)
+    Text(status, style = MaterialTheme.typography.bodySmall, color = if (failed) colors.error else colors.onSurfaceVariant)
 }
 
 @Preview(name = "Expanded tool result", widthDp = 320)

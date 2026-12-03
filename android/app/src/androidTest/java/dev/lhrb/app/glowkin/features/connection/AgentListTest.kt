@@ -1,6 +1,7 @@
 package dev.lhrb.app.glowkin.features.connection
 
 import android.content.Context
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.test.core.app.ActivityScenario
@@ -79,22 +80,48 @@ class AgentListTest {
         awaitWindow("Exact moving chat")
     }
 
+    @Test fun activityLabelsReplaceCanCheckWithoutChangingTheExactTarget() = withApp(grouped = true) { server ->
+        val row = { status: String -> compose.onNode(hasText("Preexisting editor") and hasText(status)) }
+        val progress = compose.onNode(SemanticsMatcher.keyIsDefined(SemanticsProperties.ProgressBarRangeInfo), useUnmergedTree = true)
+        row("Can check").assertHasClickAction()
+        for ((activity, label) in listOf(
+            "busy" to "Working", "idle" to "Idle", "done" to "Done",
+            "needs_input" to "Needs input", "permission" to "Permission", "future" to "Can check",
+        )) {
+            server.editorActivity = activity
+            click("Refresh")
+            compose.waitUntil(timeoutMillis = 10_000) {
+                compose.onAllNodes(hasText("Preexisting editor") and hasText(label)).fetchSemanticsNodes().isNotEmpty()
+            }
+            row(label).assertIsDisplayed().assertHasClickAction()
+            if (activity == "busy") progress.assertIsDisplayed() else progress.assertDoesNotExist()
+        }
+        row("Can check").performClick()
+        awaitWindow("Exact editor chat")
+    }
+
     @Test fun retainsGroupedRowsWithoutClickActionsWhileWaitingForAFreshSnapshot() = withApp(grouped = true) { server ->
+        server.editorActivity = "busy"
+        click("Refresh")
+        awaitWindow("Working")
         val pending = CountDownLatch(1)
         server.snapshotGate = pending
         try {
             click("Refresh")
             awaitWindow("Stale snapshot — not current PC state")
+            compose.onNodeWithText("Working").assertDoesNotExist()
             assertRowsInOrder("Stale snapshot — not current PC state", "work (1)", "Preexisting editor", "Moving tests",
                 "work (2)", "Other editor", "Ungrouped", "Split panes")
             for (name in listOf("Preexisting editor", "Moving tests", "Other editor", "Split panes")) {
                 compose.onNodeWithText(name).assertHasNoClickAction()
             }
         } finally {
+            server.editorActivity = null // Fresh snapshot no longer has a leased signal.
             pending.countDown()
         }
         compose.waitUntil(timeoutMillis = 10_000) {
-            compose.onAllNodes(hasText("Moving tests") and hasClickAction()).fetchSemanticsNodes().isNotEmpty()
+            compose.onAllNodes(hasText("Preexisting editor") and hasText("Can check") and hasClickAction())
+                .fetchSemanticsNodes().isNotEmpty()
         }
         compose.onNodeWithText("Stale snapshot — not current PC state").assertDoesNotExist()
     }
@@ -192,6 +219,7 @@ class AgentListTest {
 
     private class WorkspaceServer(private val longList: Boolean, private val grouped: Boolean) : AutoCloseable {
         @Volatile var moved = false
+        @Volatile var editorActivity: String? = null
         @Volatile var snapshotGate: CountDownLatch? = null
         @Volatile var pcWindow = false
         @Volatile var empty = false
@@ -229,6 +257,13 @@ class AgentListTest {
                                     "messages":[{"id":"m","role":"assistant","text":"$text"}],
                                     "subagents":null,"activity":"idle","queued":false,"inputEnabled":false}"""
                             }
+                            "POST /v1/workspace/stream-pi-draft HTTP/1.1" -> {
+                                val json = JSONObject(reader.readBody(headers))
+                                check((grouped && (json.targets(0) || json.targets(2))) || (longList && json.targets(25))) {
+                                    "Unexpected draft target: $json"
+                                }
+                                "404 Not Found" to ""
+                            }
                             else -> error("Unexpected request: $request")
                         }
                         val payload = body.toByteArray()
@@ -253,9 +288,10 @@ class AgentListTest {
             if (grouped) {
                 val secondKey = "opaque " // Distinct from "opaque", despite the same display name.
                 val movingKey = if (moved) secondKey else "opaque"
+                val activityField = editorActivity?.let { ",\"activity\":\"$it\"" }.orEmpty()
                 return """{"protocolVersion":1,"revision":"bridge","workspace":{"status":"ready",
                     "session":{"id":"${'$'}0","name":"work","generation":"first-generation","windows":[
-                    {"id":"@0","name":"Preexisting editor","paneId":"%0","folder":{"key":"opaque","name":"work"}},
+                    {"id":"@0","name":"Preexisting editor","paneId":"%0","folder":{"key":"opaque","name":"work"}$activityField},
                     {"id":"@1","name":"Other editor","paneId":"%1","folder":{"key":"$secondKey","name":"work"}},
                     {"id":"@2","name":"Moving tests","paneId":"%2","folder":{"key":"$movingKey","name":"work"}},
                     {"id":"@3","name":"Split panes"}]}}}"""

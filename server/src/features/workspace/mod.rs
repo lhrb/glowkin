@@ -29,6 +29,16 @@ pub(crate) struct Window {
     pub name: String,
     pub pane_id: Option<String>,
     pub folder: Option<Folder>,
+    pub activity: Option<PaneActivity>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PaneActivity {
+    Busy,
+    Idle,
+    Done,
+    NeedsInput,
+    Permission,
 }
 
 pub(crate) struct Folder {

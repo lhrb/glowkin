@@ -1,6 +1,12 @@
 use std::{
-    collections::HashMap, ffi::OsStr, fmt::Write, io, os::unix::ffi::OsStrExt, path::PathBuf,
-    process::Stdio, time::Duration,
+    collections::HashMap,
+    ffi::OsStr,
+    fmt::Write,
+    io,
+    os::unix::ffi::OsStrExt,
+    path::PathBuf,
+    process::Stdio,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use tokio::{
@@ -11,8 +17,8 @@ use tokio::{
 };
 
 use super::{
-    Folder, InputError, OpenError, PaneInput, PaneInputCommand, PaneKey, PaneTarget, PiChatError,
-    ReadError, Session, Target, Window, Workspace,
+    Folder, InputError, OpenError, PaneActivity, PaneInput, PaneInputCommand, PaneKey, PaneTarget,
+    PiChatError, ReadError, Session, Target, Window, Workspace,
 };
 
 const DEADLINE: Duration = Duration::from_secs(2);
@@ -37,17 +43,20 @@ impl Tmux {
     }
 
     pub(crate) async fn inventory(&self) -> Workspace {
-        if let Ok(out) = self.list_windows(true, true).await
-            && out.status.success()
-            && let Some(workspace) = parse_inventory_with_folders(&out.stdout)
-        {
-            return workspace;
+        // Signal failures (including output overflow) must not cost folder data.
+        for with_signals in [true, false] {
+            if let Ok(out) = self.list_windows(true, true, with_signals).await
+                && out.status.success()
+                && let Some(workspace) = parse_inventory_with_metadata(&out.stdout, with_signals)
+            {
+                return workspace;
+            }
         }
         // Folder failures (including output overflow) must not cost pane IDs.
-        let (out, has_panes) = match self.list_windows(true, false).await {
+        let (out, has_panes) = match self.list_windows(true, false, false).await {
             Err(error) if error.kind() == io::ErrorKind::FileTooLarge => {
                 // Optional pane IDs must not displace a previously listable inventory.
-                (self.list_windows(false, false).await, false)
+                (self.list_windows(false, false, false).await, false)
             }
             out => (out, true),
         };
@@ -63,6 +72,7 @@ impl Tmux {
         &self,
         has_panes: bool,
         with_folders: bool,
+        with_signals: bool,
     ) -> io::Result<std::process::Output> {
         let folder_field = if with_folders { FOLDER_FIELD } else { "" };
         let pane_field = if has_panes {
@@ -70,17 +80,31 @@ impl Tmux {
         } else {
             String::new()
         };
-        let command = format!(
-            "list-windows -a -F '{folder_field}#{{pid}}\t#{{start_time}}\t#{{session_id}}\t#{{window_id}}\t{pane_field}#{{session_name}}\t#{{window_name}}'"
+        // list-commands expands inventory without after-list-windows or after-display-message hooks.
+        let rows = format!(
+            "#{{S:#{{W:{folder_field}#{{pid}}\t#{{start_time}}\t#{{session_id}}\t#{{window_id}}\t{pane_field}#{{session_name}}\t#{{window_name}}\n}}}}"
         );
-        self.run(&[
-            "if-shell",
-            "-F",
-            "#{==:#{server_sessions},1}",
-            &command,
-            "display-message -p 'count #{server_sessions}'",
-        ])
-        .await
+        let ready = if with_signals {
+            format!("{rows}signals")
+        } else {
+            // Let list-commands supply the final newline without spending an extra byte.
+            format!("#{{s/\n$//:{rows}}}")
+        };
+        let format =
+            format!("#{{?#{{==:#{{server_sessions}},1}},{ready},count #{{server_sessions}}}}");
+        let mut args = vec!["list-commands", "-F", &format, "list-windows"];
+        if with_signals {
+            // Read only the server option, not same-named options in other scopes.
+            // The guard and read run in the same queue as inventory without yielding.
+            args.extend([
+                ";",
+                "if-shell",
+                "-F",
+                "#{&&:#{==:#{server_sessions},1},#{==:#{after-show-options},}}",
+                "show-options -sqv @glowkin-pi-signals",
+            ]);
+        }
+        self.run(&args).await
     }
 
     pub(crate) async fn open_shell(&self, target: Target) -> Result<(), OpenError> {
@@ -409,6 +433,7 @@ fn parse_inventory(bytes: &[u8], has_panes: bool) -> Option<Workspace> {
             name: row.next()?.to_owned(),
             pane_id,
             folder: None,
+            activity: None,
         });
         Some(session_name.to_owned())
     };
@@ -433,15 +458,20 @@ fn parse_inventory(bytes: &[u8], has_panes: bool) -> Option<Workspace> {
     }))
 }
 
-fn parse_inventory_with_folders(mut bytes: &[u8]) -> Option<Workspace> {
+fn parse_inventory_with_metadata(mut bytes: &[u8], with_signals: bool) -> Option<Workspace> {
     if bytes.starts_with(b"count ") {
         return parse_inventory(bytes, true);
     }
+    let mut signals = None;
     let mut inventory = Vec::new();
     let mut folders = Vec::new();
     let mut keys = HashMap::new();
     while !bytes.is_empty() {
-        let (path, row) = read_path_field(bytes)?;
+        if with_signals && let Some(rest) = bytes.strip_prefix(b"signals\n") {
+            signals = Some(rest);
+            break;
+        }
+        let (path, row) = read_quoted_field(bytes)?;
         let end = row.iter().position(|&byte| byte == b'\n')? + 1;
         inventory.extend_from_slice(&row[..end]);
         bytes = &row[end..];
@@ -455,16 +485,68 @@ fn parse_inventory_with_folders(mut bytes: &[u8]) -> Option<Workspace> {
             }
         }));
     }
+    if with_signals && signals.is_none() {
+        return None;
+    }
     let Workspace::Ready(mut session) = parse_inventory(&inventory, true)? else {
         return None;
     };
+    let activities = signals.and_then(leased_activities).unwrap_or_default();
     for (window, folder) in session.windows.iter_mut().zip(folders) {
         window.folder = folder;
+        window.activity = window
+            .pane_id
+            .as_ref()
+            .and_then(|pane| activities.get(pane.as_bytes()).copied().flatten());
     }
     Some(Workspace::Ready(session))
 }
 
-fn read_path_field(mut bytes: &[u8]) -> Option<(Vec<u8>, &[u8])> {
+fn leased_activities(bytes: &[u8]) -> Option<HashMap<&[u8], Option<PaneActivity>>> {
+    // Receiver format: <expiry>|%<pane>:<label>|... followed by the local unread tail.
+    let mut fields = bytes.split_inclusive(|&byte| byte == b'|');
+    let lease = fields.next()?.strip_suffix(b"|")?;
+    if !lease.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let expiry: u64 = std::str::from_utf8(lease).ok()?.parse().ok()?;
+    if expiry <= SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() {
+        return None;
+    }
+
+    let mut activities = HashMap::new();
+    for field in fields {
+        if field.starts_with(b"+") {
+            break;
+        }
+        let Some(colon) = field.iter().position(|&byte| byte == b':') else {
+            continue;
+        };
+        let (pane, label) = field.split_at(colon);
+        let Some(digits) = pane.strip_prefix(b"%") else {
+            continue;
+        };
+        if digits.is_empty() || digits.len() > 10 || !digits.iter().all(u8::is_ascii_digit) {
+            continue;
+        }
+        let activity = match label {
+            b":busy|" => Some(PaneActivity::Busy),
+            b":idle|" => Some(PaneActivity::Idle),
+            b":done|" => Some(PaneActivity::Done),
+            b":needs_input|" => Some(PaneActivity::NeedsInput),
+            b":permission|" => Some(PaneActivity::Permission),
+            _ => None,
+        };
+        // A duplicate record has no unambiguous current activity.
+        activities
+            .entry(pane)
+            .and_modify(|value| *value = None)
+            .or_insert(activity);
+    }
+    Some(activities)
+}
+
+fn read_quoted_field(mut bytes: &[u8]) -> Option<(Vec<u8>, &[u8])> {
     // tmux's q modifier prefixes shell specials (including backslash, LF and
     // tab) with a backslash, leaving other bytes intact. Decode before UTF-8
     // conversion and treat only unescaped tabs as delimiters.

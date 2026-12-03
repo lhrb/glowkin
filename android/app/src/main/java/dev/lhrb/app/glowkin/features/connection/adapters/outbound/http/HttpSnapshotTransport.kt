@@ -413,16 +413,33 @@ class HttpSnapshotTransport(private val timeoutMillis: Int = 3000) : SnapshotTra
         var name: String? = null
         var paneId: String? = null
         var folder: WorkspaceFolder? = null
+        var activity: PaneActivity? = null
         readFields { field ->
             when (field) {
                 "id" -> id = readString()
                 "name" -> name = readString()
                 "paneId" -> paneId = requireId(readString())
                 "folder" -> folder = readFolder()
+                "activity" -> activity = readPaneActivity()
                 else -> skipValue()
             }
         }
-        return WorkspaceWindow(requireId(id), requireString(name), paneId, folder)
+        return WorkspaceWindow(requireId(id), requireString(name), paneId, folder, activity.takeIf { paneId != null })
+    }
+
+    private fun JsonReader.readPaneActivity(): PaneActivity? {
+        if (peek() != JsonToken.STRING) {
+            skipValue()
+            return null
+        }
+        return when (nextString()) {
+            "busy" -> PaneActivity.BUSY
+            "idle" -> PaneActivity.IDLE
+            "done" -> PaneActivity.DONE
+            "needs_input" -> PaneActivity.NEEDS_INPUT
+            "permission" -> PaneActivity.PERMISSION
+            else -> null
+        }
     }
 
     private fun JsonReader.readFolder(): WorkspaceFolder? {

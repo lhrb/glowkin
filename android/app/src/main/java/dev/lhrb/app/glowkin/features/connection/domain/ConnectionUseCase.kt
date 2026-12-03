@@ -18,7 +18,9 @@ data class WorkspaceWindow(
     val name: String,
     val paneId: String? = null,
     val folder: WorkspaceFolder? = null,
+    val activity: PaneActivity? = null,
 )
+enum class PaneActivity { BUSY, IDLE, DONE, NEEDS_INPUT, PERMISSION }
 data class WorkspaceFolder(val key: String, val name: String)
 data class PaneTarget(val session: SessionTarget, val windowId: String, val paneId: String)
 

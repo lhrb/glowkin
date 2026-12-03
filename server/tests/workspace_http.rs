@@ -15,7 +15,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::mpsc,
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use serde_json::{Value, json};
@@ -583,6 +583,168 @@ fn snapshot_groups_exact_working_directories_without_changing_pane_targets() {
             .1
             .contains("moved-proof")
     );
+}
+
+#[test]
+fn snapshot_reports_only_live_signals_for_exact_eligible_panes_on_its_server() {
+    let tmux = Tmux::new();
+    start_activity_session(&tmux);
+    let other_server = Tmux::new();
+    start_activity_session(&other_server);
+    let set_signals =
+        |tmux: &Tmux, value: &str| tmux.run(&["set-option", "-s", "@glowkin-pi-signals", value]);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let live = now + 60;
+    set_signals(&other_server, &format!("{live}|%0:permission|"));
+    let bridge = Bridge::start(&tmux);
+    tmux.run(&[
+        "set-option",
+        "-g",
+        "@glowkin-pi-signals",
+        &format!("{live}|%0:done|"),
+    ]);
+    let baseline = bridge.workspace();
+    assert_eq!(window_named(&baseline, "work")["paneId"], "%0");
+    assert!(window_named(&baseline, "work").get("activity").is_none());
+
+    let names = [
+        "idle",
+        "done",
+        "input",
+        "permission",
+        "future",
+        "duplicate",
+        "split",
+        "plain",
+    ];
+    for name in names {
+        tmux.run(&[
+            "new-window",
+            "-d",
+            "-t",
+            "work:",
+            "-n",
+            name,
+            "/bin/sleep 300",
+        ]);
+    }
+    tmux.run(&["split-window", "-d", "-t", "work:split", "/bin/sleep 300"]);
+    let baseline = bridge.workspace();
+    let records = "%4:permission|%0:busy|%2:done|%3:needs_input|%1:idle|%5:working|%6:idle|%6:done|%7:busy|%9:done|%08:idle|bad|";
+    let hooks = ["after-list-windows", "after-display-message"];
+    for hook in hooks {
+        tmux.run(&[
+            "set-hook",
+            "-g",
+            hook,
+            "rename-window -t work:work hook-ran",
+        ]);
+    }
+    set_signals(&tmux, &format!("{live}|{records}+%2_\n\t|%8:idle|"));
+    let mut snapshot = bridge.workspace();
+    for (name, activity) in [
+        ("work", "busy"),
+        ("idle", "idle"),
+        ("done", "done"),
+        ("input", "needs_input"),
+        ("permission", "permission"),
+    ] {
+        assert_eq!(
+            window_named(&snapshot, name)["activity"],
+            activity,
+            "{name}"
+        );
+        assert_eq!(pane_target(&snapshot, name), pane_target(&baseline, name));
+    }
+    for name in ["future", "duplicate", "split", "plain"] {
+        assert!(
+            window_named(&snapshot, name).get("activity").is_none(),
+            "{name}"
+        );
+    }
+    for window in snapshot["session"]["windows"].as_array_mut().unwrap() {
+        window.as_object_mut().unwrap().remove("activity");
+    }
+    assert_eq!(snapshot, baseline);
+    for option in [
+        format!("{now}|{records}"),
+        format!("bad|{records}"),
+        format!("{live}|%0:busy"),
+    ] {
+        set_signals(&tmux, &option);
+        assert_eq!(bridge.workspace(), baseline);
+    }
+    set_signals(&tmux, &format!("{live}|{records}"));
+    tmux.run(&[
+        "set-hook",
+        "-g",
+        "after-show-options[18765]",
+        "rename-window -t work:work hook-ran",
+    ]);
+    assert_eq!(bridge.workspace(), baseline);
+    tmux.run(&["set-hook", "-gu", "after-show-options[18765]"]);
+    tmux.run(&["set-option", "-su", "@glowkin-pi-signals"]);
+    assert_eq!(bridge.workspace(), baseline);
+}
+
+fn start_activity_session(tmux: &Tmux) {
+    tmux.run(&[
+        "new-session",
+        "-d",
+        "-s",
+        "work",
+        "-n",
+        "work",
+        "/bin/sleep 300",
+    ]);
+}
+
+#[test]
+fn oversized_signal_option_does_not_displace_grouped_inventory() {
+    let tmux = Tmux::new();
+    start_activity_session(&tmux);
+    for _ in 0..11 {
+        tmux.run(&[
+            "new-window",
+            "-d",
+            "-t",
+            "work:",
+            "-n",
+            &"w".repeat(5400),
+            "/bin/sleep 300",
+        ]);
+    }
+    let bridge = Bridge::start_with_input(&tmux);
+    let baseline = bridge.request("GET", SNAPSHOT, "", "");
+    let snapshot: Value = serde_json::from_str(&baseline.1).unwrap();
+    assert_eq!(baseline.0, 200);
+    assert_eq!(snapshot["paneInputEnabled"], true);
+    let work = window_named(&snapshot["workspace"], "work");
+    assert_eq!(work["paneId"], "%0");
+    assert!(work.get("folder").is_some());
+    let lease = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 60;
+    let set_signals = |tail: &str| {
+        tmux.run(&[
+            "set-option",
+            "-s",
+            "@glowkin-pi-signals",
+            &format!("{lease}|%0:busy|{tail}"),
+        ]);
+    };
+    set_signals("");
+    assert_eq!(
+        window_named(&bridge.workspace(), "work")["activity"],
+        "busy"
+    );
+    set_signals(&"+%0_".repeat(2000));
+    assert_eq!(bridge.request("GET", SNAPSHOT, "", ""), baseline);
 }
 
 #[test]
@@ -1206,6 +1368,17 @@ fn optional_snapshot_fields_preserve_legacy_inventory_at_both_limits() {
             assert_eq!(bytes(LEGACY), 65536 - 8);
             assert!(bytes(WITH_PANES) > 65536);
         }
+        let lease = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 60;
+        tmux.run(&[
+            "set-option",
+            "-s",
+            "@glowkin-pi-signals",
+            &format!("{lease}|%0:busy|"),
+        ]);
         let (status, body) = bridge.request("GET", SNAPSHOT, "", "");
         assert_eq!(status, 200);
         assert!(body.len() <= 65536);
@@ -1225,7 +1398,9 @@ fn optional_snapshot_fields_preserve_legacy_inventory_at_both_limits() {
                 .as_array()
                 .unwrap()
                 .iter()
-                .all(|w| w.get("paneId").is_some() == panes_fit && w.get("folder").is_none())
+                .all(|w| w.get("paneId").is_some() == panes_fit
+                    && w.get("folder").is_none()
+                    && w.get("activity").is_none())
         );
         assert_eq!(bridge.open(&open_target(workspace), None), 204);
     }

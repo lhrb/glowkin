@@ -9,11 +9,15 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -22,14 +26,24 @@ import androidx.compose.ui.unit.dp
 import dev.lhrb.app.glowkin.ui.theme.PlexMono
 import dev.lhrb.app.glowkin.ui.theme.terminalMetadata
 
-// A text-only subset of Markdown. Unsupported syntax stays literal; nothing is interactive.
+// A text-only subset of Markdown. Unsupported syntax stays literal.
 @Composable
-internal fun PiChatMarkdown(text: String, modifier: Modifier) {
+internal fun PiChatMarkdown(
+    text: String,
+    modifier: Modifier,
+    proseStyle: TextStyle = MaterialTheme.typography.bodyMedium,
+    onCopyCode: ((String) -> Unit)? = null,
+) {
     val blocks = remember(text) { markdownBlocks(text) }
     Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
         blocks.forEach { block ->
             when (block) {
-                is MarkdownBlock.Prose -> Text(block.text, style = MaterialTheme.typography.bodyMedium)
+                is MarkdownBlock.Prose -> Text(block.text, style = proseStyle)
+                is MarkdownBlock.Heading -> Text(
+                    block.text,
+                    modifier = Modifier.semantics { heading() },
+                    style = MaterialTheme.typography.titleMedium,
+                )
                 is MarkdownBlock.Code -> Surface(
                     modifier = Modifier.fillMaxWidth(),
                     shape = MaterialTheme.shapes.small,
@@ -47,6 +61,9 @@ internal fun PiChatMarkdown(text: String, modifier: Modifier) {
                             fontFamily = PlexMono,
                             softWrap = false,
                         )
+                        if (onCopyCode != null && block.text.isNotEmpty()) {
+                            TextButton(onClick = { onCopyCode(block.text) }) { Text("Copy code") }
+                        }
                     }
                 }
             }
@@ -56,28 +73,38 @@ internal fun PiChatMarkdown(text: String, modifier: Modifier) {
 
 private sealed interface MarkdownBlock {
     data class Prose(val text: AnnotatedString) : MarkdownBlock
+    data class Heading(val text: AnnotatedString) : MarkdownBlock
     data class Code(val text: String, val language: String?) : MarkdownBlock
 }
 
 private val fenceStart = Regex("""^ {0,3}(`{3,}(?!`)|~{3,}(?!~))\s*(.*)$""")
-private val heading = Regex("""^ {0,3}#{1,6}\s+(.*)$""")
+private val headingLine = Regex("""^ {0,3}#{1,6}\s+(.*)$""")
 private val bullet = Regex("""^(\s*)[-+*]\s+""")
 private val inline = Regex("""(?<!`)`([^`\n]+)`(?!`)|\*\*([^*\n]+)\*\*|__([^_\n]+)__|\*([^*\n]+)\*|(?<!\w)_([^_\n]+)_(?!\w)""")
 
 private fun markdownBlocks(text: String): List<MarkdownBlock> = buildList {
     val lines = text.lineSequence().iterator()
     val prose = mutableListOf<String>()
+    fun flushProse() {
+        if (prose.any { it.isNotBlank() }) add(MarkdownBlock.Prose(proseText(prose)))
+        prose.clear()
+    }
     while (lines.hasNext()) {
         val line = lines.next()
         val opening = fenceStart.matchEntire(line)
         val fence = opening?.groupValues?.get(1)
         val info = opening?.groupValues?.get(2).orEmpty()
         if (fence == null || (fence.first() == '`' && '`' in info)) {
-            prose.add(line)
+            val title = headingLine.matchEntire(line)
+            if (title == null) {
+                prose.add(line)
+            } else {
+                flushProse()
+                add(MarkdownBlock.Heading(buildAnnotatedString { appendInline(title.groupValues[1]) }))
+            }
             continue
         }
-        if (prose.any { it.isNotBlank() }) add(MarkdownBlock.Prose(proseText(prose)))
-        prose.clear()
+        flushProse()
         val language = info.trim().takeWhile { !it.isWhitespace() }.ifEmpty { null }
         val code = mutableListOf<String>()
         while (lines.hasNext()) {
@@ -91,7 +118,7 @@ private fun markdownBlocks(text: String): List<MarkdownBlock> = buildList {
         }
         add(MarkdownBlock.Code(code.joinToString("\n"), language))
     }
-    if (prose.any { it.isNotBlank() }) add(MarkdownBlock.Prose(proseText(prose)))
+    flushProse()
 }
 
 private fun proseText(lines: List<String>): AnnotatedString = buildAnnotatedString {
@@ -100,18 +127,13 @@ private fun proseText(lines: List<String>): AnnotatedString = buildAnnotatedStri
     for (index in first..last) {
         if (index > first) append('\n')
         val line = lines[index]
-        val title = heading.matchEntire(line)
-        if (title != null) {
-            withStyle(SpanStyle(fontWeight = FontWeight.Bold)) { appendInline(title.groupValues[1]) }
+        val marker = bullet.find(line)
+        if (marker != null) {
+            append(marker.groupValues[1])
+            append("• ")
+            appendInline(line.substring(marker.range.last + 1))
         } else {
-            val marker = bullet.find(line)
-            if (marker != null) {
-                append(marker.groupValues[1])
-                append("• ")
-                appendInline(line.substring(marker.range.last + 1))
-            } else {
-                appendInline(line)
-            }
+            appendInline(line)
         }
     }
 }

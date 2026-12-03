@@ -18,6 +18,7 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -36,6 +37,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
@@ -46,6 +49,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import dev.lhrb.app.glowkin.features.connection.domain.ConnectionState
+import dev.lhrb.app.glowkin.features.connection.domain.PaneActivity
 import dev.lhrb.app.glowkin.features.connection.domain.PaneTarget
 import dev.lhrb.app.glowkin.features.connection.domain.Workspace
 import dev.lhrb.app.glowkin.features.connection.domain.WorkspaceWindow
@@ -206,13 +210,22 @@ private fun AgentWindowRow(
     onSelectPane: (WorkspaceWindow, PaneTarget) -> Unit,
 ) {
     val target = state.paneTarget(window)
-    val status = when {
-        state.stale -> "Stale"
-        target != null -> "Can check"
-        window.paneId == null -> "No target"
-        else -> "Unavailable"
+    val activity = window.activity.takeIf { target != null }
+    val status = when (activity) {
+        PaneActivity.BUSY -> "Working"
+        PaneActivity.IDLE -> "Idle"
+        PaneActivity.DONE -> "Done"
+        PaneActivity.NEEDS_INPUT -> "Needs input"
+        PaneActivity.PERMISSION -> "Permission"
+        null -> when {
+            state.stale -> "Stale"
+            target != null -> "Can check"
+            window.paneId == null -> "No target"
+            else -> "Unavailable"
+        }
     }
     val statusColor = if (target != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+    val stackStatus = LocalDensity.current.fontScale > 1.2f
     val action = if (target == null) Modifier else Modifier.clickable(role = Role.Button, onClickLabel = "Check for Pi chat") {
         onSelectPane(window, target)
     }
@@ -226,15 +239,9 @@ private fun AgentWindowRow(
         ) {
             Icon(painterResource(R.drawable.ic_agent_window), null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
             Text(window.name, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-            Row(
-                Modifier.width(104.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Box(Modifier.size(7.dp).background(statusColor, CircleShape))
-                Text(status, style = MaterialTheme.typography.terminalMetadata, color = statusColor)
-            }
+            if (!stackStatus) AgentWindowStatus(status, activity, statusColor, Modifier.width(104.dp))
         }
+        if (stackStatus) AgentWindowStatus(status, activity, statusColor, Modifier.padding(start = 26.dp, top = 4.dp))
         if (window.paneId == null) {
             Text(
                 "No eligible pane. Run Pi in a single-pane window.",
@@ -243,6 +250,27 @@ private fun AgentWindowRow(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
+    }
+}
+
+@Composable
+private fun AgentWindowStatus(
+    status: String,
+    activity: PaneActivity?,
+    color: Color,
+    modifier: Modifier,
+) {
+    Row(
+        modifier,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (activity == PaneActivity.BUSY) {
+            CircularProgressIndicator(Modifier.size(12.dp), color = color, strokeWidth = 2.dp)
+        } else if (activity == null) {
+            Box(Modifier.size(7.dp).background(color, CircleShape))
+        }
+        Text(status, style = MaterialTheme.typography.terminalMetadata, color = color)
     }
 }
 

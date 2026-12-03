@@ -1,6 +1,6 @@
 # Pi state in the tmux window chooser
 
-See which tmux windows have a running Pi or need your attention. Status is local and read-only; answer prompts in the original pane.
+See which tmux windows have a running Pi or need your attention. Chooser status is read-only; answer prompts in the original pane. The [Android bridge](../docs/features/android-agent-control/connection-deployment.md#v1-http-contract) can also show live Pi activity when it inventories this tmux server. Unread dots stay local to the chooser.
 
 ## Install and use
 

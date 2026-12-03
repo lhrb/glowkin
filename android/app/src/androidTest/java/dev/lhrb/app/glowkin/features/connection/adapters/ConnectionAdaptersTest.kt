@@ -86,6 +86,28 @@ class ConnectionAdaptersTest {
         }
     }
 
+    @Test fun optionalActivityOnlyAnnotatesRowsWithPaneIds() {
+        val observed = listOf(
+            "busy" to PaneActivity.BUSY, "idle" to PaneActivity.IDLE, "done" to PaneActivity.DONE,
+            "needs_input" to PaneActivity.NEEDS_INPUT, "permission" to PaneActivity.PERMISSION,
+        ).map { (wire, domain) -> "\"$wire\"" to domain }
+        val values = observed + listOf(null, "\"working\"", "null", "123", "false", "{}", "[]").map { it to null }
+        val windows = values.mapIndexed { index, (wire, _) ->
+            val activity = wire?.let { ",\"activity\":$it" }.orEmpty()
+            """{"id":"@$index","name":"window $index","paneId":"%$index"$activity}"""
+        } + """{"id":"@split","name":"split","activity":"busy"}"""
+        val body = """{"protocolVersion":1,"revision":"r","workspace":{
+            "status":"ready","session":{"id":"${'$'}0","generation":"g","name":"session",
+            "windows":[${windows.joinToString()}]}}}"""
+        serve(listOf(200 to body)) { endpoint ->
+            val workspace = HttpSnapshotTransport(timeoutMillis = 1000).fetch(endpoint).workspace as Workspace.Ready
+            val expected = values.mapIndexed { index, (_, activity) ->
+                WorkspaceWindow("@$index", "window $index", "%$index", activity = activity)
+            } + WorkspaceWindow("@split", "split")
+            assertEquals(expected, workspace.windows)
+        }
+    }
+
     @Test fun invalidOrIncompatibleSnapshotsNeverCountAsConnected() {
         for ((status, body) in listOf(
             200 to "not json",

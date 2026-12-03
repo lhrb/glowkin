@@ -20,9 +20,9 @@ use tokio::{
 
 use super::domain::Snapshot;
 use crate::features::workspace::{
-    CHAT_REQUEST_LIMIT, ChatSnapshot, DraftText, InputError, LiteralText, OpenError, PaneInput,
-    PaneInputCommand, PaneKey, PaneTarget, PiChatError, PiInstanceId, ReadError, Target, Tmux,
-    Workspace, edit_pi_draft, read_pi_chat, send_pi_draft, stream_pi_draft,
+    CHAT_REQUEST_LIMIT, ChatSnapshot, DraftText, InputError, LiteralText, OpenError, PaneActivity,
+    PaneInput, PaneInputCommand, PaneKey, PaneTarget, PiChatError, PiInstanceId, ReadError, Target,
+    Tmux, Workspace, edit_pi_draft, read_pi_chat, send_pi_draft, stream_pi_draft,
 };
 
 const SNAPSHOT_PATH: &str = "/v1/connection/snapshot";
@@ -233,6 +233,43 @@ async fn dispatch(
         let with_folders = body.to_string();
         if with_folders.len() <= SNAPSHOT_BODY_LIMIT {
             encoded = with_folders;
+        } else {
+            for entry in body["workspace"]["session"]["windows"]
+                .as_array_mut()
+                .unwrap()
+            {
+                entry.as_object_mut().unwrap().remove("folder");
+            }
+        }
+    }
+    // Activity cannot displace any previously supported metadata or imply a pane target.
+    if let Workspace::Ready(session) = &workspace
+        && session
+            .windows
+            .iter()
+            .any(|window| window.activity.is_some())
+        && let Some(entries) = body
+            .pointer_mut("/workspace/session/windows")
+            .and_then(Value::as_array_mut)
+    {
+        let mut added = false;
+        for (entry, window) in entries.iter_mut().zip(&session.windows) {
+            if let Some(activity) = window.activity.filter(|_| entry.get("paneId").is_some()) {
+                entry["activity"] = json!(match activity {
+                    PaneActivity::Busy => "busy",
+                    PaneActivity::Idle => "idle",
+                    PaneActivity::Done => "done",
+                    PaneActivity::NeedsInput => "needs_input",
+                    PaneActivity::Permission => "permission",
+                });
+                added = true;
+            }
+        }
+        if added {
+            let with_activity = body.to_string();
+            if with_activity.len() <= SNAPSHOT_BODY_LIMIT {
+                encoded = with_activity;
+            }
         }
     }
     let mut response = Response::new(Full::new(Bytes::from(encoded)));
