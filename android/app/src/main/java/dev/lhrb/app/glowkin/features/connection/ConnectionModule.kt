@@ -41,9 +41,11 @@ internal data class PanePreview(
 ) {
     val chat: PiPaneRoute.Chat? get() = route as? PiPaneRoute.Chat
 
-    val offersSend: Boolean get() = chat?.snapshot?.let {
+    val supportsLiveSend: Boolean get() = chat?.snapshot?.let {
         it.inputEnabled && it.sendEpoch != null && it.sendEpoch != unsupportedSendEpoch
-    } == true && chat?.pause == null && draft?.link == DraftLink.LIVE
+    } == true && draft?.link == DraftLink.LIVE
+
+    val offersSend: Boolean get() = supportsLiveSend && chat?.pause == null
 
     fun sendablePiDraft(state: ConnectionState): PiSendDraft? {
         if (!offersSend || state.needsReconciliation || selection?.matches(state) != true) return null

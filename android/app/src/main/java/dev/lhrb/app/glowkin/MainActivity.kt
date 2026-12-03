@@ -106,6 +106,7 @@ class MainActivity : ComponentActivity() {
                                 pane.sendNotice != PiSendNotice.HandedToPi && (reviewed == null || sendable.basis.text == reviewed.text)) {
                                 { connection.sendPiDraft(chosen, sendable, reviewed) }
                             } else null
+                            val offersSend = pane.offersComposerSend
                             val messages = remember(snapshot.messages) {
                                 snapshot.messages.map {
                                     val role = when (it.role) {
@@ -129,7 +130,9 @@ class MainActivity : ComponentActivity() {
                                         DraftLink.LIVE -> chat.notice
                                         null -> chat.notice
                                     },
-                                    pendingDraft = pane.draft?.pending != null,
+                                    pendingDraft = pane.syncingDraft,
+                                    // A native edit can publish a pending draft before the next Compose frame.
+                                    waitForDraftOnSend = { preview.selection === chosen && preview.waitingToSendDraft(state, mutating) },
                                     draftRecovery = recovery,
                                     onDiscardDraftRecovery = discardRecovery,
                                     queued = snapshot.queued,
@@ -137,11 +140,11 @@ class MainActivity : ComponentActivity() {
                                         if (chosen != null) connection.editPiDraft(chosen, before, text)
                                     },
                                     modifier = modifier,
-                                    offersSend = pane.offersSend,
+                                    offersSend = offersSend,
                                     sendDraft = pane.draft?.frame?.text?.takeIf { pane.draft.link == DraftLink.LIVE && chat.pause == null },
                                     sending = pane.sending,
                                     sendNotice = pane.sendNotice,
-                                    sendFeedback = pane.sendFeedback ?: if (pane.offersSend && chat.pause == null &&
+                                    sendFeedback = pane.sendFeedback ?: if (offersSend &&
                                         (snapshot.activity == PiActivity.WORKING || snapshot.queued)) "Send available when Pi is idle." else null,
                                     onSend = onSend,
                                     onStopTrackingSend = stopTracking,
@@ -317,14 +320,33 @@ private fun AgentEntryStatus(
     }
 }
 
+private val PanePreview.syncingDraft: Boolean
+    get() = draft?.pending != null || chat?.pause == PiChatPause.SYNCING
+
+// Keep the affordance during sync without offering a real send or resend.
+private val PanePreview.offersComposerSend: Boolean
+    get() = offersSend || (chat?.pause == PiChatPause.SYNCING && supportsLiveSend)
+
+private fun PanePreview.waitingToSendDraft(state: ConnectionState, mutating: Boolean): Boolean {
+    if (!syncingDraft || !offersComposerSend || mutating || state.needsReconciliation ||
+        selection?.matches(state) != true || sendNotice is PiSendNotice.Unconfirmed || sendNotice == PiSendNotice.HandedToPi) return false
+    val draft = draft ?: return false
+    if (!draft.editable || draft.text?.isNotBlank() != true) return false
+    val frame = draft.frame ?: return false
+    val chat = chat ?: return false
+    val snapshot = chat.snapshot ?: return false
+    if (chat.notice != null) return false
+    // The first characters have no sendable PC baseline yet, even if Pi is idle.
+    return frame.sendable || (frame.text?.isBlank() == true && snapshot.activity == PiActivity.IDLE && !snapshot.queued)
+}
+
 private val PiPaneRoute.Chat.notice: String?
     get() = when (pause) {
         PiChatPause.UNAVAILABLE -> "Pi conversation unavailable"
         PiChatPause.CONFLICT -> "Pi changed on the PC. Waiting for the current draft."
-        PiChatPause.SYNCING -> "Syncing draft…"
         PiChatPause.UNCERTAIN -> "Draft update uncertain. Waiting for a fresh Pi read."
         PiChatPause.INPUT_DISABLED -> "Draft editing was rejected. Checking the current draft."
-        null -> when {
+        PiChatPause.SYNCING, null -> when {
             snapshot == null -> "Checking for Pi…"
             snapshot.activity == PiActivity.RESPOND_ON_PC -> "Respond on PC"
             snapshot.activity == PiActivity.COMPACTING -> "Pi is compacting. Draft editing paused."

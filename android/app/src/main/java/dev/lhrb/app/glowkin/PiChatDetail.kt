@@ -35,6 +35,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
@@ -42,6 +45,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import dev.lhrb.app.glowkin.features.connection.PiSendNotice
 import dev.lhrb.app.glowkin.ui.theme.GlowkinTheme
+import kotlinx.coroutines.delay
 
 internal data class PiChatMessage(val id: String, val role: PiChatRole, val text: String, val tool: String? = null)
 
@@ -65,10 +69,37 @@ internal fun PiChatDetail(
     onSend: (() -> Unit)? = null,
     onStopTrackingSend: (() -> Unit)? = null,
     pendingDraft: Boolean = false,
+    waitForDraftOnSend: () -> Boolean = { false },
     draftRecovery: String? = null,
     onDiscardDraftRecovery: () -> Unit = {},
     sendDraft: String? = draft,
 ) {
+    val quietSync = pendingDraft && notice == null && draftRecovery == null
+    var showSyncHint by remember(quietSync) { mutableStateOf(false) }
+    LaunchedEffect(quietSync) {
+        if (quietSync) {
+            delay(500)
+            showSyncHint = true
+        }
+    }
+    var syncWaitTaps by remember(notice, draftRecovery, sendFeedback, sendNotice, sending) { mutableStateOf(0) }
+    LaunchedEffect(syncWaitTaps) {
+        if (syncWaitTaps > 0) {
+            delay(3_000)
+            syncWaitTaps = 0
+        }
+    }
+    val waitingToSend = waitForDraftOnSend()
+    val composerSend: (() -> Unit)? = if (!sending && (waitingToSend || onSend != null)) {
+        {
+            if (waitingToSend || waitForDraftOnSend()) {
+                syncWaitTaps++
+            } else {
+                syncWaitTaps = 0
+                onSend?.invoke()
+            }
+        }
+    } else null
     val runningSubagents = subagents.orEmpty()
     // A zero-height end marker lets even a tall final entry scroll fully into view.
     val endIndex = maxOf(messages.size, 1) + if (runningSubagents.isEmpty()) 0 else 1
@@ -120,8 +151,15 @@ internal fun PiChatDetail(
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             // Keep transient status above the composer so sync only resizes the conversation.
-            notice?.let { Text(it, style = MaterialTheme.typography.titleSmall) }
-            if (pendingDraft && notice == null) Text("Syncing draft…", style = MaterialTheme.typography.bodySmall)
+            when {
+                notice != null -> Text(notice, style = MaterialTheme.typography.titleSmall)
+                syncWaitTaps > 0 -> Text(
+                    "Still syncing. Tap Send again when ready.",
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                showSyncHint -> Text("Syncing draft…", style = MaterialTheme.typography.bodySmall)
+            }
             if (queued) {
                 Text("Work queued on PC", style = MaterialTheme.typography.bodySmall)
             }
@@ -138,9 +176,9 @@ internal fun PiChatDetail(
                     canEdit = canEdit,
                     syncing = syncingDraft || sending,
                     onDraftChange = onDraftChange,
-                    showSend = (draft.isNotBlank() || onSend != null) && offersSend && sendDraft != null &&
-                        (sending || sendNotice !is PiSendNotice.Unconfirmed),
-                    onSend = onSend.takeUnless { sending },
+                    showSend = (draft.isNotBlank() || onSend != null) && offersSend &&
+                        (sendDraft != null || waitingToSend) && (sending || sendNotice !is PiSendNotice.Unconfirmed),
+                    onSend = composerSend,
                 )
             }
         }
