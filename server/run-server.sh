@@ -1,4 +1,5 @@
 #!/bin/sh
+# example ./run-server.sh --bind 192.168.178.20 --tmux-socket /glowkin/tmux.sock
 set -eu
 
 server_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)

@@ -1,6 +1,6 @@
 use std::{
-    collections::HashMap, ffi::OsStr, fmt::Write, io, os::unix::ffi::OsStrExt, process::Stdio,
-    time::Duration,
+    collections::HashMap, ffi::OsStr, fmt::Write, io, os::unix::ffi::OsStrExt, path::PathBuf,
+    process::Stdio, time::Duration,
 };
 
 use tokio::{
@@ -24,12 +24,14 @@ const FOLDER_FIELD: &str =
     "#{?#{&&:#{==:#{window_panes},1},#{==:#{pane_dead},0}},#{q:pane_current_path},}\t";
 
 pub(crate) struct Tmux {
+    socket: Option<PathBuf>,
     slots: Semaphore,
 }
 
 impl Tmux {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(socket: Option<PathBuf>) -> Self {
         Self {
+            socket,
             slots: Semaphore::new(4),
         }
     }
@@ -238,8 +240,13 @@ impl Tmux {
     ) -> io::Result<std::process::Output> {
         let _slot = self.slots.try_acquire().map_err(io::Error::other)?;
         timeout(DEADLINE, async {
-            let mut child = Command::new("tmux")
-                .args(["-N", "-u"]) // Never start a server; force UTF-8 with the C locale.
+            let mut command = Command::new("tmux");
+            // Never start a server; force UTF-8 with the C locale.
+            command.args(["-N", "-u"]);
+            if let Some(socket) = &self.socket {
+                command.arg("-S").arg(socket);
+            }
+            let mut child = command
                 .args(args)
                 .env_remove("TMUX")
                 .env_remove("TMUX_PANE")

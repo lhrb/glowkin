@@ -1,4 +1,4 @@
-use std::{io, num::NonZeroU16};
+use std::{io, num::NonZeroU16, path::PathBuf};
 
 use clap::Parser;
 use tokio::net::TcpListener;
@@ -16,6 +16,9 @@ struct Args {
     bind: String,
     #[arg(long, default_value = "8787")]
     port: NonZeroU16,
+    /// Connect to this tmux socket instead of the default socket.
+    #[arg(long, value_name = "PATH")]
+    tmux_socket: Option<PathBuf>,
     /// Allow reachable peers to type into eligible panes.
     #[arg(long)]
     enable_pane_input: bool,
@@ -39,6 +42,6 @@ async fn main() -> io::Result<()> {
     println!("Bridge listening on {}", listener.local_addr()?);
     tokio::select! {
         result = tokio::signal::ctrl_c() => result,
-        result = features::connection::serve(listener, args.enable_pane_input) => result,
+        result = features::connection::serve(listener, args.enable_pane_input, args.tmux_socket) => result,
     }
 }

@@ -45,9 +45,10 @@ pub(super) async fn serve(
     listener: TcpListener,
     snapshot: Snapshot,
     enable_pane_input: bool,
+    tmux: Tmux,
 ) -> io::Result<()> {
     let snapshot = Arc::new(snapshot);
-    let tmux = Arc::new(Tmux::new());
+    let tmux = Arc::new(tmux);
     let mut http = http1::Builder::new();
     http.keep_alive(false)
         .timer(TokioTimer::new())

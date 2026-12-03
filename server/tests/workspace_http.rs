@@ -2060,14 +2060,9 @@ impl Bridge {
     }
 
     fn start_with_input_args(tmux: &Tmux, args: &[&str]) -> Self {
-        Self::start_with_tmux_wrapper(
-            tmux,
-            args,
-            r#"#!/bin/sh
-PATH=${PATH#*:}; export PATH
-exec tmux -S "$GLOWKIN_TEST_SOCKET" "$@"
-"#,
-        )
+        let mut command = tmux.command(env!("CARGO_BIN_EXE_glowkin-bridge"));
+        command.args(args).arg("--tmux-socket").arg(&tmux.socket);
+        Self::start_command(command)
     }
 
     fn start_with_tmux_wrapper(tmux: &Tmux, args: &[&str], script: &str) -> Self {
