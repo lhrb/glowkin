@@ -297,6 +297,23 @@ class MainActivity : ComponentActivity() {
             if (chosen != null && pane.stop.enabled) ({ connection.stopPiRun(chosen, run) }) else null
         }
         if (chat != null && snapshot != null) {
+            val view = LocalView.current
+            val settingsTarget = pane.modelSettingsTarget(state)
+            if (chosen != null) {
+                DisposableEffect(chosen) {
+                    onDispose { connection.closePiModelPicker(chosen) }
+                }
+                pane.modelPicker?.let { picker ->
+                    PiModelPicker(
+                        picker = picker,
+                        live = settingsTarget != null,
+                        canChoose = !mutating && snapshot.canChangeModelSettings && !pane.syncingDraft &&
+                            !pane.stop.pending && pane.sendNotice != PiSendNotice.HandedToPi,
+                        onChoose = { revision, choice -> connection.choosePiModelSetting(chosen, revision, choice) },
+                        onClose = { connection.closePiModelPicker(chosen) },
+                    )
+                }
+            }
             val sendable = pane.sendablePiDraft(state)
             val onSend: (() -> Boolean)? = if (chosen != null && sendable != null && !mutating &&
                 pane.sendNotice != PiSendNotice.HandedToPi && (reviewed == null || sendable.basis.text == reviewed.text)) {
@@ -332,6 +349,7 @@ class MainActivity : ComponentActivity() {
                         null -> chat.notice
                     },
                     pendingDraft = pane.syncingDraft,
+                    syncingDraft = pane.settingModel,
                     // A native edit can publish a pending draft before the next Compose frame.
                     waitForDraftOnSend = { preview.selection === chosen && preview.waitingToSendDraft(state, mutating) },
                     draftRecovery = recovery,
@@ -342,6 +360,12 @@ class MainActivity : ComponentActivity() {
                     onStop = onStop,
                     stop = pane.stop,
                     model = liveSnapshot?.model,
+                    onOpenModelPicker = if (chosen != null && settingsTarget != null) {
+                        {
+                            SoftwareKeyboardControllerCompat(view).hide()
+                            connection.openPiModelPicker(chosen)
+                        }
+                    } else null,
                     toolRuns = liveSnapshot?.toolRuns.orEmpty(),
                     onDraftChange = { before, text ->
                         if (chosen != null) connection.editPiDraft(chosen, before, text)

@@ -10,7 +10,7 @@ internal fun invalidProtocol(): Nothing = throw WireProtocolException()
 internal enum class WireShape {
     SNAPSHOT, WORKSPACE, SESSION, WINDOWS, WINDOW, FOLDER, CHAT, MESSAGES, MESSAGE, TOOL_RUNS, TOOL_RUN,
     WORK, WORK_TOOL, SUBAGENTS, SUBAGENT, DRAFT, COMMANDS, COMMAND_ITEMS, COMMAND, GIT_CHANGES, GIT_FILES, GIT_FILE,
-    HISTORY, HISTORY_NODES, HISTORY_NODE, HISTORY_NAVIGATION, OTHER;
+    HISTORY, HISTORY_NODES, HISTORY_NODE, HISTORY_NAVIGATION, MODEL_SETTINGS, MODELS, MODEL, OTHER;
 
     fun child(field: String): WireShape = when {
         this == SNAPSHOT && field == "workspace" -> WORKSPACE
@@ -26,6 +26,8 @@ internal enum class WireShape {
         this == GIT_CHANGES && field == "files" -> GIT_FILES
         this == HISTORY && field == "nodes" -> HISTORY_NODES
         this == HISTORY && field == "navigation" -> HISTORY_NAVIGATION
+        this == MODEL_SETTINGS && field == "models" -> MODELS
+        this == MODEL_SETTINGS && field == "model" -> MODEL
         else -> OTHER
     }
 
@@ -37,6 +39,7 @@ internal enum class WireShape {
         COMMAND_ITEMS -> COMMAND
         GIT_FILES -> GIT_FILE
         HISTORY_NODES -> HISTORY_NODE
+        MODELS -> MODEL
         else -> OTHER
     }
 

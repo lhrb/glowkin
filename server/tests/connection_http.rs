@@ -316,6 +316,58 @@ fn pi_history_requires_its_own_opt_in_and_validates_http_requests() {
     }
 }
 
+#[test]
+fn pi_model_settings_require_pane_input_and_validate_requests() {
+    const READ: &str = "/v1/workspace/read-pi-model-settings";
+    const SET: &str = "/v1/workspace/set-pi-model-settings";
+    let id = "0123456789abcdef0123456789abcdef";
+    let target = serde_json::json!({
+        "sessionId": "$1", "generation": "2-3", "windowId": "@4", "paneId": "%5",
+        "instanceId": id, "bridgeRevision": "stale"
+    });
+    let mut set = target.clone();
+    set["revision"] = id.into();
+    set["change"] = serde_json::json!({"kind":"model", "provider":"p", "id":"π".repeat(128)});
+
+    let (_off, disabled) = start_bridge();
+    let (_on, enabled) = start_bridge_with(
+        Command::new(BRIDGE)
+            .env("PATH", "/dev/null")
+            .arg("--enable-pane-input"),
+    );
+    let live_bridge_revision = revision(enabled);
+    for (path, body, limit) in [(READ, &target, 256), (SET, &set, 128 * 1024)] {
+        let mut current = body.clone();
+        current["bridgeRevision"] = live_bridge_revision.clone().into();
+        // A current bridge revision still requires the live target check (tmux is absent).
+        assert_chat_response(&post_chat(enabled, path, "", &current.to_string()), 503);
+        let body = body.to_string();
+        assert_chat_response(&post_chat(disabled, path, "", &body), 403);
+        assert_chat_response(&post_chat(enabled, path, "", &body), 409);
+        assert_chat_response(&post_chat(enabled, path, "Origin: null\r\n", &body), 403);
+        assert_chat_response(&post_chat(enabled, path, "", &" ".repeat(limit + 1)), 413);
+        let extra = format!(r#"{},"extra":true}}"#, body.strip_suffix('}').unwrap());
+        assert_chat_response(&post_chat(enabled, path, "", &extra), 400);
+    }
+
+    set["change"] = serde_json::json!({"kind":"effort", "effort":"π".repeat(128)});
+    assert_chat_response(&post_chat(enabled, SET, "", &set.to_string()), 409);
+    for change in [
+        serde_json::json!({"kind":"effort", "effort":""}),
+        serde_json::json!({"kind":"effort", "effort":"π".repeat(129)}),
+        serde_json::json!({"kind":"effort", "effort":"low", "provider":"p"}),
+        serde_json::json!({"kind":"model", "provider":"", "id":"m"}),
+        serde_json::json!({"kind":"model", "provider":"p", "id":"π".repeat(129)}),
+        serde_json::json!({"kind":"model", "provider":"p"}),
+    ] {
+        let mut invalid = set.clone();
+        invalid["change"] = change;
+        assert_chat_response(&post_chat(enabled, SET, "", &invalid.to_string()), 400);
+    }
+    set["revision"] = id.to_uppercase().into();
+    assert_chat_response(&post_chat(enabled, SET, "", &set.to_string()), 400);
+}
+
 fn post_chat(address: SocketAddr, path: &str, extra_headers: &str, body: &str) -> String {
     request_with_body(
         address,

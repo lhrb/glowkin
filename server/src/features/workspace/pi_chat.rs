@@ -1,6 +1,8 @@
 use super::{
     PaneTarget, Tmux,
-    pi_chat_socket::{self, ChatSnapshot, CommandList, DraftStream, HistorySnapshot},
+    pi_chat_socket::{
+        self, ChatSnapshot, CommandList, DraftStream, HistorySnapshot, ModelSettings,
+    },
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -138,6 +140,32 @@ pub(super) fn valid_history_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
+pub(crate) enum PiModelChange<'a> {
+    Model { provider: &'a str, id: &'a str },
+    Effort { effort: &'a str },
+}
+
+pub(crate) struct PiModelUpdate<'a> {
+    pub(super) revision: &'a str,
+    pub(super) change: PiModelChange<'a>,
+}
+
+impl<'a> PiModelUpdate<'a> {
+    pub(crate) fn new(revision: &'a str, change: PiModelChange<'a>) -> Option<Self> {
+        let valid_change = match change {
+            PiModelChange::Model { provider, id } => {
+                valid_model_identifier(provider) && valid_model_identifier(id)
+            }
+            PiModelChange::Effort { effort } => valid_model_identifier(effort),
+        };
+        (is_hex_token(revision) && valid_change).then_some(Self { revision, change })
+    }
+}
+
+pub(super) fn valid_model_identifier(value: &str) -> bool {
+    (1..=256).contains(&value.len())
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum PiChatError {
     Unsupported,
@@ -272,6 +300,17 @@ pub(crate) async fn navigate_pi_history(
     let marker = tmux.pi_chat_marker(&target).await?;
     let instance = active_instance(marker.as_deref(), Some(expected))?;
     pi_chat_socket::navigate_history(&target, instance, navigation).await
+}
+
+pub(crate) async fn pi_model_settings(
+    tmux: &Tmux,
+    target: PaneTarget,
+    expected: PiInstanceId<'_>,
+    update: Option<PiModelUpdate<'_>>,
+) -> Result<ModelSettings, PiChatError> {
+    let marker = tmux.pi_chat_marker(&target).await?;
+    let instance = active_instance(marker.as_deref(), Some(expected))?;
+    pi_chat_socket::model_settings(&target, instance, update).await
 }
 
 pub(crate) async fn new_pi_session(

@@ -25,9 +25,10 @@ use super::{Capabilities, domain::Snapshot};
 use crate::features::workspace::{
     CHAT_REQUEST_LIMIT, ChatSnapshot, DraftText, GitError, GitTarget, InputError, LiteralText,
     OpenError, PaneActivity, PaneInput, PaneInputCommand, PaneKey, PaneTarget, PiChatError,
-    PiCommandInvocation, PiHistoryNavigation, PiInstanceId, ReadError, StopRevision, Target, Tmux,
-    UnreadToken, Workspace, edit_pi_draft, list_pi_commands, list_pi_history, navigate_pi_history,
-    new_pi_session, read_pi_chat, run_pi_command, send_pi_draft, stop_pi_run, stream_pi_draft,
+    PiCommandInvocation, PiHistoryNavigation, PiInstanceId, PiModelChange, PiModelUpdate,
+    ReadError, StopRevision, Target, Tmux, UnreadToken, Workspace, edit_pi_draft, list_pi_commands,
+    list_pi_history, navigate_pi_history, new_pi_session, pi_model_settings, read_pi_chat,
+    run_pi_command, send_pi_draft, stop_pi_run, stream_pi_draft,
 };
 
 const SNAPSHOT_PATH: &str = "/v1/connection/snapshot";
@@ -45,6 +46,8 @@ const LIST_PI_COMMANDS_PATH: &str = "/v1/workspace/list-pi-commands";
 const RUN_PI_COMMAND_PATH: &str = "/v1/workspace/run-pi-command";
 const LIST_PI_HISTORY_PATH: &str = "/v1/workspace/list-pi-history";
 const NAVIGATE_PI_HISTORY_PATH: &str = "/v1/workspace/navigate-pi-history";
+const READ_PI_MODEL_SETTINGS_PATH: &str = "/v1/workspace/read-pi-model-settings";
+const SET_PI_MODEL_SETTINGS_PATH: &str = "/v1/workspace/set-pi-model-settings";
 const NEW_PI_SESSION_PATH: &str = "/v1/workspace/new-pi-session";
 const READ_GIT_CHANGES_PATH: &str = "/v1/workspace/read-git-changes";
 const COMMIT_GIT_CHANGES_PATH: &str = "/v1/workspace/commit-git-changes";
@@ -104,6 +107,8 @@ fn router(state: BridgeState) -> Router {
         .route(RUN_PI_COMMAND_PATH, post(run_command))
         .route(LIST_PI_HISTORY_PATH, post(list_history))
         .route(NAVIGATE_PI_HISTORY_PATH, post(navigate_history))
+        .route(READ_PI_MODEL_SETTINGS_PATH, post(read_model_settings))
+        .route(SET_PI_MODEL_SETTINGS_PATH, post(set_model_settings))
         .route(NEW_PI_SESSION_PATH, post(new_session))
         .route(READ_GIT_CHANGES_PATH, post(read_git_changes))
         .route(COMMIT_GIT_CHANGES_PATH, post(commit_git_changes))
@@ -156,6 +161,8 @@ async fn wire_contract(request: Request, next: Next) -> Response {
             | RUN_PI_COMMAND_PATH
             | LIST_PI_HISTORY_PATH
             | NAVIGATE_PI_HISTORY_PATH
+            | READ_PI_MODEL_SETTINGS_PATH
+            | SET_PI_MODEL_SETTINGS_PATH
             | NEW_PI_SESSION_PATH
             | READ_GIT_CHANGES_PATH
             | COMMIT_GIT_CHANGES_PATH
@@ -869,6 +876,85 @@ async fn navigate_history(State(state): State<Arc<BridgeState>>, request: Reques
     }
     .await;
     result.map_or_else(|status| status, |()| StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SetModelSettingsRequest {
+    session_id: String,
+    generation: String,
+    window_id: String,
+    pane_id: String,
+    instance_id: String,
+    bridge_revision: String,
+    revision: String,
+    change: ModelSettingsChangeRequest,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+enum ModelSettingsChangeRequest {
+    Model { provider: String, id: String },
+    Effort { effort: String },
+}
+
+async fn read_model_settings(State(state): State<Arc<BridgeState>>, request: Request) -> Response {
+    model_settings_response(request, &state, false).await
+}
+
+async fn set_model_settings(State(state): State<Arc<BridgeState>>, request: Request) -> Response {
+    model_settings_response(request, &state, true).await
+}
+
+async fn model_settings_response(request: Request, state: &BridgeState, set: bool) -> Response {
+    if !state.capabilities.pane_input {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let result = async {
+        let (identity, change) = if set {
+            let body = read_json_body(request, CHAT_REQUEST_LIMIT).await?;
+            let request: SetModelSettingsRequest =
+                parse_object(&body).ok_or(StatusCode::BAD_REQUEST)?;
+            let identity = PiTargetRequest {
+                session_id: request.session_id,
+                generation: request.generation,
+                window_id: request.window_id,
+                pane_id: request.pane_id,
+                instance_id: request.instance_id,
+                bridge_revision: request.bridge_revision,
+            };
+            (identity, Some((request.revision, request.change)))
+        } else {
+            (PiTargetRequest::read(request).await?, None)
+        };
+        let update = match &change {
+            Some((revision, change)) => {
+                let change = match change {
+                    ModelSettingsChangeRequest::Model { provider, id } => {
+                        PiModelChange::Model { provider, id }
+                    }
+                    ModelSettingsChangeRequest::Effort { effort } => {
+                        PiModelChange::Effort { effort }
+                    }
+                };
+                Some(PiModelUpdate::new(revision, change).ok_or(StatusCode::BAD_REQUEST)?)
+            }
+            None => None,
+        };
+        let (target, instance) = identity.resolve(&state.snapshot.revision)?;
+        pi_model_settings(&state.tmux, target, instance, update)
+            .await
+            .map_err(chat_error_status)
+    }
+    .await;
+    match result {
+        Ok(settings) => (
+            [(header::X_CONTENT_TYPE_OPTIONS, "nosniff")],
+            Json(settings),
+        )
+            .into_response(),
+        Err(status) => status.into_response(),
+    }
 }
 
 async fn new_session(State(state): State<Arc<BridgeState>>, request: Request) -> StatusCode {

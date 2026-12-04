@@ -19,7 +19,8 @@ use super::{
     PaneTarget,
     pi_chat::{
         DraftText, PiChatError, PiCommandInvocation, PiHistoryNavigation, PiInstanceId,
-        StopRevision, is_hex_token, valid_command_name, valid_history_id,
+        PiModelChange, PiModelUpdate, StopRevision, is_hex_token, valid_command_name,
+        valid_history_id, valid_model_identifier,
     },
 };
 
@@ -83,12 +84,39 @@ enum Operation<'a> {
         summarize: bool,
         operation_id: &'a str,
     },
+    #[serde(rename = "readModelSettings")]
+    ReadModelSettings,
+    #[serde(rename = "setModelSettings")]
+    SetModelSettings {
+        revision: &'a str,
+        change: ModelSettingsChange<'a>,
+    },
     #[serde(rename = "newSession")]
     NewSession,
     #[serde(rename = "stopRun")]
     StopRun {
         stop_revision: &'a str,
     },
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum ModelSettingsChange<'a> {
+    Model { provider: &'a str, id: &'a str },
+    Effort { effort: &'a str },
+}
+
+impl<'a> From<PiModelUpdate<'a>> for Operation<'a> {
+    fn from(update: PiModelUpdate<'a>) -> Self {
+        let change = match update.change {
+            PiModelChange::Model { provider, id } => ModelSettingsChange::Model { provider, id },
+            PiModelChange::Effort { effort } => ModelSettingsChange::Effort { effort },
+        };
+        Self::SetModelSettings {
+            revision: update.revision,
+            change,
+        }
+    }
 }
 
 impl Operation<'_> {
@@ -667,6 +695,68 @@ impl HistorySnapshot {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "lowercase", deny_unknown_fields)]
+enum ModelSettingsReply {
+    Ok(ModelSettings),
+    Conflict {},
+    Blocked {},
+    Unavailable {},
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ModelSettings {
+    revision: String,
+    models: Vec<ModelMetadata>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    model: Option<ModelMetadata>,
+    effort: String,
+    efforts: Vec<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ModelMetadata {
+    provider: String,
+    id: String,
+    name: String,
+}
+
+impl ModelMetadata {
+    fn is_valid(&self) -> bool {
+        valid_model_identifier(&self.provider)
+            && valid_model_identifier(&self.id)
+            && self.name.len() <= 512
+    }
+}
+
+impl ModelSettingsReply {
+    fn into_result(self) -> Result<ModelSettings, PiChatError> {
+        match self {
+            Self::Ok(settings)
+                if is_hex_token(&settings.revision)
+                    && settings.models.iter().all(ModelMetadata::is_valid)
+                    && valid_model_identifier(&settings.effort)
+                    && settings
+                        .efforts
+                        .iter()
+                        .all(|effort| valid_model_identifier(effort))
+                    && settings
+                        .model
+                        .as_ref()
+                        .map_or_else(|| settings.efforts.is_empty(), ModelMetadata::is_valid) =>
+            {
+                Ok(settings)
+            }
+            Self::Ok(_) => Err(PiChatError::Uncertain),
+            Self::Conflict {} | Self::Blocked {} => Err(PiChatError::Conflict),
+            // Older extensions reject unknown operations before dispatch.
+            Self::Unavailable {} => Err(PiChatError::Unsupported),
+        }
+    }
+}
+
 pub(super) async fn read(
     target: &PaneTarget,
     instance: PiInstanceId<'_>,
@@ -861,6 +951,18 @@ pub(super) async fn navigate_history(
     )
     .await?
     .into_result()
+}
+
+pub(super) async fn model_settings(
+    target: &PaneTarget,
+    instance: PiInstanceId<'_>,
+    update: Option<PiModelUpdate<'_>>,
+) -> Result<ModelSettings, PiChatError> {
+    let operation = update.map_or(Operation::ReadModelSettings, Operation::from);
+    // Do not retry: Pi may have applied the change before losing the reply.
+    exchange::<ModelSettingsReply>(target, instance, operation)
+        .await?
+        .into_result()
 }
 
 pub(super) async fn new_session(
@@ -1157,6 +1259,126 @@ mod tests {
         ] {
             assert_eq!(
                 read_frame::<HandoffReply>(&mut wire).await.err(),
+                Some(PiChatError::Uncertain)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn exchanges_model_settings_with_exact_identity_and_returns_confirmed_values() {
+        let identity = json!({
+            "sessionId":"$1", "generation":"2-3", "windowId":"@4", "paneId":"%5", "instanceId":ID,
+        });
+        let updates = [
+            (None, Value::Null),
+            (
+                Some(PiModelChange::Model {
+                    provider: "p",
+                    id: "m",
+                }),
+                json!({"kind":"model", "provider":"p", "id":"m"}),
+            ),
+            (
+                Some(PiModelChange::Effort { effort: "high" }),
+                json!({"kind":"effort", "effort":"high"}),
+            ),
+        ];
+        let settings = json!({
+            "revision":"abcdef0123456789abcdef0123456789",
+            "models":[
+                {"provider":"p", "id":"z", "name":"Z"},
+                {"provider":"p", "id":"a", "name":"A"},
+            ],
+            "model":{"provider":"p", "id":"m", "name":"Current"},
+            "effort":"high", "efforts":["off", "high"],
+        });
+        let mut reply = settings.clone();
+        reply["status"] = json!("ok");
+        let wire = format!("{reply}\n");
+        for (change, expected) in updates {
+            let operation = change.map_or(Operation::ReadModelSettings, |change| {
+                Operation::from(PiModelUpdate::new(ID, change).unwrap())
+            });
+            let request = request(operation);
+            let fixture = Fixture::new();
+            let (response, seen) = timeout(DEADLINE, async {
+                tokio::join!(
+                    exchange_at::<ModelSettingsReply>(&fixture.root, fixture.uid, &request),
+                    fake_pi(fixture.bind(), wire.as_bytes())
+                )
+            })
+            .await
+            .unwrap();
+            let mut expected_request = identity.clone();
+            if expected.is_null() {
+                expected_request["op"] = json!("readModelSettings");
+            } else {
+                expected_request["op"] = json!("setModelSettings");
+                expected_request["revision"] = json!(ID);
+                expected_request["change"] = expected;
+            }
+            assert_eq!(seen, expected_request);
+            let actual = response.unwrap().into_result().unwrap();
+            assert_eq!(serde_json::to_value(actual).unwrap(), settings);
+        }
+    }
+
+    #[tokio::test]
+    async fn model_settings_distinguish_rejection_from_uncertainty() {
+        let mut reply = json!({
+            "status":"ok", "revision":ID, "models":[], "model":null,
+            "effort":"off", "efforts":[],
+        });
+        let decode = |value: Value| async move {
+            read_frame::<ModelSettingsReply>(&mut format!("{value}\n").as_bytes())
+                .await?
+                .into_result()
+        };
+        assert!(decode(reply.clone()).await.is_ok());
+        for (key, value) in [
+            ("revision", json!(ID.to_uppercase())),
+            ("effort", json!("π".repeat(129))),
+            ("effort", json!("")),
+            ("efforts", json!(["off"])),
+            (
+                "model",
+                json!({"provider":"p", "id":"m", "name":"π".repeat(257)}),
+            ),
+            ("models", json!([{"provider":"p", "id":"", "name":"M"}])),
+            (
+                "models",
+                json!([{"provider":"p", "id":"m", "name":"M", "secret":"x"}]),
+            ),
+        ] {
+            let mut invalid = reply.clone();
+            invalid[key] = value;
+            assert_eq!(decode(invalid).await.err(), Some(PiChatError::Uncertain));
+        }
+        reply["model"] = json!({"provider":"p", "id":"m", "name":"M"});
+        reply["efforts"] = json!(["π".repeat(129)]);
+        assert_eq!(
+            decode(reply.clone()).await.err(),
+            Some(PiChatError::Uncertain)
+        );
+        reply["efforts"] = json!(["π".repeat(128)]);
+        assert!(decode(reply.clone()).await.is_ok());
+        reply.as_object_mut().unwrap().remove("model");
+        assert_eq!(decode(reply).await.err(), Some(PiChatError::Uncertain));
+        for (status, error) in [
+            ("unavailable", PiChatError::Unsupported),
+            ("conflict", PiChatError::Conflict),
+            ("blocked", PiChatError::Conflict),
+            ("unknown", PiChatError::Uncertain),
+        ] {
+            assert_eq!(decode(json!({"status":status})).await.err(), Some(error));
+        }
+        let oversized = format!(
+            "{{\"status\":\"unavailable\"}}{}\n",
+            " ".repeat(REPLY_LIMIT)
+        );
+        for mut wire in [b"".as_slice(), oversized.as_bytes()] {
+            assert_eq!(
+                read_frame::<ModelSettingsReply>(&mut wire).await.err(),
                 Some(PiChatError::Uncertain)
             );
         }

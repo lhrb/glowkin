@@ -34,6 +34,12 @@ The script also enables pane input, which commands require. Keep your existing b
 
 In an open chat, type `/` or tap **+ → Commands**. Select a prompt or skill, add optional arguments, and tap **Send**. This does not change the shared PC draft. See the [API contract](docs/pi-commands-api.md).
 
+## Change the Pi model and reasoning effort from chat
+
+Update Android, the bridge, and the `pi-chat` extension. Restart Pi with the updated extension and start the bridge with `--enable-pane-input` (`run-server.sh` enables it by default). Enable pane input only on a trusted network.
+
+Tap the model label in the chat composer, or **+ → Model & effort** when the composer is collapsed. Choose a model from Pi’s live scope or an effort supported by the current model. Changes apply to the open Pi session, not defaults for new sessions. See the [API contract](docs/pi-model-settings-api.md).
+
 ## See live Pi activity in Android chat
 
 Update Android, the bridge, and the `pi-chat` extension. No new bridge flag is required. Chat shows Pi’s current tool, delegated tasks and their progress, and response failures such as usage limits. See the [API contract](docs/pi-chat-activity-api.md).

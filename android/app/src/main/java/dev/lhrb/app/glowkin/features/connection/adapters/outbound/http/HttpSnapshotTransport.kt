@@ -138,6 +138,40 @@ internal class HttpSnapshotTransport @Inject constructor(private val http: Bridg
         PiCommandList.Failed(PiCommandFailure.UNAVAILABLE)
     }
 
+    fun readPiModelSettings(target: PiWorkspaceTarget): PiModelSettingsResult =
+        modelSettingsRequest(mutating = false) {
+            api.piModelSettings(target.endpoint.workspaceUrl("read-pi-model-settings"), target.request())
+        }
+
+    fun setPiModelSettings(target: PiWorkspaceTarget, revision: String, choice: PiModelChoice): PiModelSettingsResult =
+        modelSettingsRequest(mutating = true) {
+            api.piModelSettings(target.endpoint.workspaceUrl("set-pi-model-settings"),
+                target.request().copy(revision = revision, change = choice.toDto()))
+        }
+
+    private fun modelSettingsRequest(
+        mutating: Boolean,
+        request: suspend () -> Response<PiModelSettingsDto>,
+    ): PiModelSettingsResult {
+        val unavailable = if (mutating) PiModelSettingsFailure.UNCERTAIN else PiModelSettingsFailure.UNAVAILABLE
+        return try {
+            val response = runBlocking { request().discardError() }
+            if (response.code() == 200) PiModelSettingsResult.Available(response.body()?.toDomain() ?: invalidProtocol())
+            else PiModelSettingsResult.Failed(when (response.code()) {
+                400 -> PiModelSettingsFailure.INVALID
+                403 -> PiModelSettingsFailure.DISABLED
+                404 -> PiModelSettingsFailure.UNSUPPORTED
+                409 -> PiModelSettingsFailure.CONFLICT
+                410 -> PiModelSettingsFailure.EXITED
+                else -> unavailable
+            })
+        } catch (_: IOException) {
+            PiModelSettingsResult.Failed(unavailable)
+        } catch (_: SerializationException) {
+            PiModelSettingsResult.Failed(unavailable)
+        }
+    }
+
     fun listPiHistory(target: PiWorkspaceTarget): PiHistoryRead = try {
         runBlocking {
             val response = api.listPiHistory(target.endpoint.workspaceUrl("list-pi-history"), target.request()).discardError()

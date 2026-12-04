@@ -1,8 +1,10 @@
+import { getSupportedThinkingLevels } from "@earendil-works/pi-ai/compat";
 import { CustomEditor, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { TuiAltScreen, TuiMainScreen } from "@earendil-works/pi-tui";
 import { activityLabel, fileToolTarget, readSubagents, type SubagentsService } from "./activity.ts";
 import { createChat, nonce, sameTarget, toMessage, toolOutcome, type Activity, type Message, type ToolRun } from "./chat.ts";
 import { registerHistory } from "./history.ts";
+import { createModelSettings } from "./model-settings.ts";
 import { registerNewSession } from "./new-session.ts";
 import { tmuxPane } from "./pane.ts";
 import { activeEndpointGone, openEndpoint, prepareSocketDirectory } from "./socket.ts";
@@ -139,16 +141,25 @@ export default function (pi: ExtensionAPI) {
         !shutdown && !fromSignal && context.mode === "tui" && context.hasUI &&
         context.sessionManager.getSessionId() === sessionId && pane.foreground(target);
       const validate = async () => !shutdown && !fromSignal && await pane.validate(target, marker);
+      const settings = createModelSettings(pi, ctx, getSupportedThinkingLevels, {
+        live: () => liveTarget(ctx),
+        blocked: () => {
+          const editor = focusedEditor();
+          return activity() !== "idle" || ctx.hasPendingMessages() || !!ctx.ui.getEditorComponent() ||
+            !editor || editor.isShowingAutocomplete() || newSession.isPending() || piHistory.isPending();
+        },
+      });
       const close = await openEndpoint(directory, instanceId, async (request, connected, flushAcceptance) => {
         if (request.op === "newSession") {
           return newSession.request(request, {
             target, instanceId, context: ctx, live: liveTarget,
             validate,
             uiBlocked: () => compacting || prompting || !focusedEditor(),
-            mutationBlocked: piHistory.isPending,
+            mutationBlocked: () => piHistory.isPending() || settings.isPending(),
           }, flushAcceptance);
         }
-        const strictTarget = request.op === "listCommands" || request.op === "runCommand" ||
+        const modelSettings = request.op === "readModelSettings" || request.op === "setModelSettings";
+        const strictTarget = modelSettings || request.op === "listCommands" || request.op === "runCommand" ||
           request.op === "listHistory" || request.op === "navigateHistory" || request.op === "send" || request.op === "stopRun";
         const rejected = { status: strictTarget || request.op === "subscribe" ? "conflict" : "unavailable" } as const;
         if (request.instanceId !== instanceId || !sameTarget(request, target) || shutdown || fromSignal) return rejected;
@@ -165,8 +176,10 @@ export default function (pi: ExtensionAPI) {
             validate: async () => await pane.validate(target, marker) === true && liveTarget(ctx),
           };
         }
+        if (modelSettings) return settings.handle(request);
         if (request.op === "listHistory") return piHistory.list(ctx.sessionManager);
         if (request.op === "navigateHistory") {
+          if (settings.isPending()) return { status: "blocked" };
           return piHistory.navigate(request, {
             context: ctx, validate, live: liveTarget,
             uiBlocked: () => {
@@ -176,7 +189,8 @@ export default function (pi: ExtensionAPI) {
             newSessionPending: newSession.isPending,
           }, flushAcceptance);
         }
-        if (newSession.blocksMutation(request) || piHistory.blocksMutation(request)) return { status: "blocked" };
+        if (newSession.blocksMutation(request) || piHistory.blocksMutation(request) ||
+          (settings.isPending() && (request.op === "send" || request.op === "runCommand"))) return { status: "blocked" };
         if (request.op === "send" || (request.op === "read" && request.includeSend)) checkAncestry();
         return chat.handle(request);
       });

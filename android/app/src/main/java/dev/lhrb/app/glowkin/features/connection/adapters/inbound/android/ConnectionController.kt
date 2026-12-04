@@ -83,6 +83,8 @@ internal data class PanePreview(
     val stop: PiStopView = PiStopView(),
     val changes: PiGitChanges? = null,
     val history: PiHistory? = null,
+    val modelPicker: PiModelPickerView? = null,
+    val settingModel: Boolean = false,
 ) {
     val sessionActionsLocked: Boolean get() = requestingSession || newSessionOutcome?.requiresReopen == true
 
@@ -103,6 +105,9 @@ internal data class PanePreview(
         return PiWorkspaceTarget(chosen.endpoint, chosen.target, chosen.revision, instance)
     }
 
+    fun modelSettingsTarget(state: ConnectionState): PiWorkspaceTarget? =
+        liveWorkspaceTarget(state)?.takeIf { chat?.snapshot?.inputEnabled == true }
+
     fun sendablePiDraft(state: ConnectionState): PiSendDraft? {
         if (!offersSend || state.needsReconciliation || selection?.matches(state) != true) return null
         val basis = draft?.sendable ?: return null
@@ -119,6 +124,16 @@ internal data class PanePreview(
 
     fun historyDraft(state: ConnectionState, busy: Boolean): PiDraftBasis? =
         if (stop.pending || changes?.request == GitChangesRequest.COMMIT) null else newSessionDraft(state, busy)
+}
+
+internal data class PiModelPickerView(
+    val read: PiModelSettingsResult? = null,
+    val changeFailure: PiModelSettingsFailure? = null,
+    val changing: Boolean = false,
+)
+
+private class PiModelPickerSession(val selection: PaneSelection, val target: PiWorkspaceTarget) {
+    @Volatile var view = PiModelPickerView()
 }
 
 internal sealed interface PiSendNotice {
@@ -157,6 +172,8 @@ internal class ConnectionController @Inject constructor(
     @Volatile private var preview = PanePreview() // Worker only reads the immutable draft view for New session.
     private var gitChanges: PiGitChanges? = null
     private var history: PiHistory? = null
+    @Volatile private var modelPicker: PiModelPickerSession? = null
+    private var modelMutation: PiModelPickerSession? = null
     // Remember unresolved delivery, not labels, if the user leaves this exact route.
     private val historyOperations = mutableMapOf<PiWorkspaceTarget, String>()
     private val checkingNavigation: Boolean get() = history?.reading == true && history?.operationId != null
@@ -285,6 +302,7 @@ internal class ConnectionController @Inject constructor(
         }
         gitChanges = null
         history = null
+        modelPicker = null
         selection = chosen
         preview = PanePreview(chosen, chosen.route)
         render(shown, null, mutating, preview)
@@ -307,6 +325,7 @@ internal class ConnectionController @Inject constructor(
         stopDraftFeed()
         gitChanges = null
         history = null
+        modelPicker = null
         selection = null
         preview = PanePreview()
     }
@@ -558,6 +577,95 @@ internal class ConnectionController @Inject constructor(
                 gitChanges = result
                 if (foreground) display(useCase!!.state)
                 if (result.committed && pending.request == GitChangesRequest.COMMIT) refreshGitChanges(target)
+            }
+        }
+    }
+
+    fun openPiModelPicker(chosen: PaneSelection) {
+        val state = useCase?.state ?: return
+        if (!foreground || !wanted || selection !== chosen || sessionActionsLocked(chosen) || modelPicker != null) return
+        val target = preview.modelSettingsTarget(state) ?: return
+        val picker = PiModelPickerSession(chosen, target)
+        modelPicker = picker
+        display(state)
+        val token = epoch
+        worker.execute { readWhenIdle { readModelPicker(token, picker) } }
+    }
+
+    fun closePiModelPicker(chosen: PaneSelection) {
+        if (modelPicker?.selection !== chosen) return
+        modelPicker = null
+        if (foreground) display(useCase!!.state)
+    }
+
+    fun choosePiModelSetting(chosen: PaneSelection, revision: String, choice: PiModelChoice) {
+        val state = useCase?.state ?: return
+        val picker = modelPicker?.takeIf { it.selection === chosen } ?: return
+        val view = picker.view
+        val settings = (view.read as? PiModelSettingsResult.Available)?.settings ?: return
+        val conversation = PiConversation(picker.target.endpoint, picker.target.pane, picker.target.instanceId)
+        if (!foreground || !wanted || view.changing || inputBusy || sessionActionsLocked(chosen) ||
+            !isLiveModelPicker(epoch, picker) || preview.modelSettingsTarget(state) != picker.target ||
+            preview.chat?.snapshot?.canChangeModelSettings != true || chosen.sync.view.pending != null ||
+            stopRequests.view(chosen, state, preview.chat, locked = false).pending ||
+            pendingSends[conversation]?.notice() == PiSendNotice.HandedToPi ||
+            settings.revision != revision || !settings.offers(choice)) return
+        if (!network.tryAcquire()) {
+            picker.view = view.copy(changeFailure = PiModelSettingsFailure.BRIDGE_BUSY)
+            display(state)
+            return
+        }
+        val token = epoch
+        modelMutation = picker
+        mutating = true
+        picker.view = view.copy(changing = true, changeFailure = null)
+        display(state)
+        worker.execute {
+            val result: PiModelSettingsResult
+            val fresh: PiModelSettingsResult?
+            try {
+                val chat = chosen.route as? PiPaneRoute.Chat
+                result = if (isLiveModelPicker(token, picker) && chat?.snapshot?.canChangeModelSettings == true) {
+                    transport.setPiModelSettings(picker.target, revision, choice)
+                } else PiModelSettingsResult.Failed(PiModelSettingsFailure.CONFLICT)
+                // A failed or missing reply does not authorize another write. Only read the current settings.
+                fresh = when {
+                    result is PiModelSettingsResult.Available -> result
+                    isLiveModelPicker(token, picker) -> transport.readPiModelSettings(picker.target)
+                    else -> null
+                }
+            } finally {
+                network.release()
+            }
+            main.post {
+                modelMutation = null
+                mutating = false
+                if (token == epoch && modelPicker === picker) {
+                    picker.view = PiModelPickerView(fresh, (result as? PiModelSettingsResult.Failed)?.failure)
+                }
+                if (foreground) display(useCase!!.state)
+            }
+        }
+    }
+
+    private fun isLiveModelPicker(token: Long, picker: PiModelPickerSession): Boolean {
+        val chosen = picker.selection
+        return token == epoch && modelPicker === picker && selection === chosen &&
+            chosen.confirmsCommandRoute(useCase!!.state, picker.target.instanceId) &&
+            (chosen.route as? PiPaneRoute.Chat)?.snapshot?.inputEnabled == true
+    }
+
+    // Called with the network lease, on open and as part of the existing foreground poll.
+    private fun readModelPicker(token: Long, picker: PiModelPickerSession) {
+        val view = picker.view
+        val failure = (view.read as? PiModelSettingsResult.Failed)?.failure
+        if (view.changing || failure == PiModelSettingsFailure.UNSUPPORTED || failure == PiModelSettingsFailure.EXITED ||
+            !isLiveModelPicker(token, picker)) return
+        val result = transport.readPiModelSettings(picker.target)
+        main.post {
+            if (isLiveModelPicker(token, picker) && picker.view === view) {
+                picker.view = view.copy(read = result)
+                display(useCase!!.state)
             }
         }
     }
@@ -842,6 +950,7 @@ internal class ConnectionController @Inject constructor(
         preview.commands?.invalidateRoute()
         epoch++
         history = null
+        modelPicker = null
         polling?.cancel(false)
         polling = null
         if (forgetPane) clearPane() else {
@@ -892,6 +1001,7 @@ internal class ConnectionController @Inject constructor(
         if (token != epoch) connection.disconnect()
         publish(token)
         selection?.let { readPreview(token, connection.state, it) }
+        modelPicker?.let { readModelPicker(token, it) }
     }
 
     private fun readPreview(token: Long, state: ConnectionState, chosen: PaneSelection, explicitReopen: Boolean = false): PiChatRead? {
@@ -1012,7 +1122,9 @@ internal class ConnectionController @Inject constructor(
         val stop = pane.selection?.let { stopRequests.view(it, state, pane.chat, sessionActionsLocked(it)) }
         listener?.invoke(state, error, busy || inputBusy, pane.copy(commands = commands, sending = pane.selection != null && pane.selection === sendingPane,
             sendNotice = sendNotice, requestingSession = change != null && change === newSessionRequest,
-            chatReopen = change?.reopenStatus, newSessionOutcome = change?.outcome, stop = stop ?: PiStopView(), changes = changes, history = history))
+            chatReopen = change?.reopenStatus, newSessionOutcome = change?.outcome, stop = stop ?: PiStopView(), changes = changes, history = history,
+            modelPicker = modelPicker?.takeIf { it.selection === pane.selection }?.view,
+            settingModel = modelMutation?.selection?.sync?.let { it === pane.selection?.sync } == true))
     }
 
     private fun display(state: ConnectionState, error: String? = null) {

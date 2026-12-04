@@ -124,6 +124,7 @@ internal fun PiChatDetail(
     activity: PiActivity? = null,
     work: PiChatWork? = null,
     model: String? = null,
+    onOpenModelPicker: (() -> Unit)? = null,
     toolRuns: List<PiToolRun> = emptyList(),
     commands: PiComposerCommands? = null,
     commandSendReady: Boolean = true,
@@ -283,6 +284,7 @@ internal fun PiChatDetail(
                         (sendDraft != null || waitingToSend) && (sending || sendNotice !is PiSendNotice.Unconfirmed),
                     onSend = composerSend,
                     modelLabel = model,
+                    onOpenModelPicker = onOpenModelPicker,
                     commands = commands,
                     commandSendReady = commandSendReady,
                     showNewSession = showNewSession,
@@ -311,6 +313,7 @@ internal fun PiComposer(
     onSend: (() -> Unit)?,
     initiallyFocused: Boolean = false,
     modelLabel: String? = null,
+    onOpenModelPicker: (() -> Unit)? = null,
     commands: PiComposerCommands? = null,
     commandSendReady: Boolean = true,
     onCommandStarted: () -> Unit = {},
@@ -428,6 +431,12 @@ internal fun PiComposer(
                             } else if (!showNewSession) {
                                 PiComposerExampleAction { menuOpen = false }
                             }
+                            if (!expanded && onOpenModelPicker != null) {
+                                DropdownMenuItem(text = { Text("Model & effort") }, onClick = {
+                                    menuOpen = false
+                                    onOpenModelPicker()
+                                })
+                            }
                             if (showNewSession) {
                                 DropdownMenuItem(
                                     text = { Text("New session") },
@@ -440,17 +449,23 @@ internal fun PiComposer(
                             }
                         }
                     }
-                    if (expanded) {
-                        Text(
-                            modelLabel ?: "Example model",
-                            modifier = Modifier.weight(1f),
-                            style = MaterialTheme.typography.terminalMetadata,
-                            color = colors.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    } else {
-                        Spacer(Modifier.weight(1f))
+                    Box(Modifier.weight(1f)) {
+                        if (expanded) {
+                            val label = modelLabel ?: "Model & effort"
+                            if (onOpenModelPicker != null) {
+                                TextButton(
+                                    onClick = onOpenModelPicker,
+                                    contentPadding = PaddingValues(horizontal = 8.dp),
+                                    modifier = Modifier.semantics { onClick(label = "Choose model and effort", action = null) },
+                                ) {
+                                    Text(label, style = MaterialTheme.typography.terminalMetadata,
+                                        color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            } else if (modelLabel != null) {
+                                Text(modelLabel, style = MaterialTheme.typography.terminalMetadata,
+                                    color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
                     }
                     if ((showSend && !localInput) || prompt != null) {
                         IconButton(onClick = { send?.invoke() }, enabled = send != null) {

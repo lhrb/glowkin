@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type { SubagentSnapshot, Work } from "./activity.ts";
+import type { ModelSettingsOperation, ModelSettingsSnapshot } from "./model-settings.ts";
 
 export const REQUEST_LIMIT = 128 * 1024;
 export const RESPONSE_LIMIT = 256 * 1024;
@@ -28,6 +29,7 @@ export type Request = Target & { instanceId: string } & (
   | { op: "listHistory" }
   | { op: "navigateHistory"; revision: string; nodeId: string; summarize: boolean; operationId: string }
   | { op: "stopRun"; stopRevision: string }
+  | ModelSettingsOperation
 );
 
 type DraftMutation = { draftRevision: string; text: string };
@@ -70,7 +72,7 @@ export interface HistorySnapshot {
   navigation?: { id: string; state: "pending" | "succeeded" | "cancelled" | "uncertain" };
 }
 
-export type Reply = HistorySnapshot | { status: "ok"; draftRevision: string } | { status: "ok" | "conflict" | "blocked" | "unavailable" } |
+export type Reply = HistorySnapshot | ModelSettingsSnapshot | { status: "ok"; draftRevision: string } | { status: "ok" | "conflict" | "blocked" | "unavailable" } |
   { status: "ok"; commandRevision: string; commands: CommandInfo[] } | {
   status: "ok";
   instanceId: string;
@@ -107,6 +109,11 @@ function matches(value: unknown, re: RegExp): value is string {
   return typeof value === "string" && re.test(value);
 }
 
+export function supportsModelIdentifier(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= 256 &&
+    Buffer.byteLength(value) <= 256 && !/\p{Cs}/u.test(value);
+}
+
 export function supportsDraft(value: unknown): value is string {
   return typeof value === "string" && value.length <= DRAFT_LIMIT &&
     Buffer.byteLength(value) <= DRAFT_LIMIT && !INVALID_DRAFT.test(value);
@@ -141,6 +148,18 @@ export function parseRequest(line: Uint8Array): Request | undefined {
       matches(value.nodeId, ENTRY_ID) && typeof value.summarize === "boolean" && matches(value.operationId, INSTANCE_ID)) {
       return { ...target, op: "navigateHistory", revision: value.revision, nodeId: value.nodeId,
         summarize: value.summarize, operationId: value.operationId };
+    }
+    if (value.op === "readModelSettings" && Object.keys(value).length === 6) return { ...target, op: "readModelSettings" };
+    if (value.op === "setModelSettings" && Object.keys(value).length === 8 && matches(value.revision, INSTANCE_ID)) {
+      const { change, revision } = value;
+      if (!change || typeof change !== "object") return;
+      if (change.kind === "model" && Object.keys(change).length === 3 &&
+        supportsModelIdentifier(change.provider) && supportsModelIdentifier(change.id)) {
+        return { ...target, op: "setModelSettings", revision, change: { kind: "model", provider: change.provider, id: change.id } };
+      }
+      if (change.kind === "effort" && Object.keys(change).length === 2 && supportsModelIdentifier(change.effort)) {
+        return { ...target, op: "setModelSettings", revision, change: { kind: "effort", effort: change.effort } };
+      }
     }
     if (value.op === "stopRun" && Object.keys(value).length === 7 && matches(value.stopRevision, INSTANCE_ID)) {
       return { ...target, op: "stopRun", stopRevision: value.stopRevision };
@@ -249,7 +268,7 @@ export function createChat(instanceId: string, target: Target, pi: ChatPort) {
     };
   }
 
-  function handle(request: Exclude<Request, { op: "subscribe" | "newSession" | "listHistory" | "navigateHistory" }>): Reply {
+  function handle(request: Exclude<Request, ModelSettingsOperation | { op: "subscribe" | "newSession" | "listHistory" | "navigateHistory" }>): Reply {
     const command = request.op === "listCommands" || request.op === "runCommand";
     if (request.instanceId !== instanceId || !sameTarget(target, request)) {
       return { status: command || request.op === "send" || request.op === "stopRun" ? "conflict" : "unavailable" };

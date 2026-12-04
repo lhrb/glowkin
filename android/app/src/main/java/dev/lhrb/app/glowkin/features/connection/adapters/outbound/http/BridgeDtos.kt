@@ -33,6 +33,7 @@ internal data class PaneRequest(
     val nodeId: String? = null,
     val summarize: Boolean? = null,
     val operationId: String? = null,
+    val change: PiModelChoiceDto? = null,
 )
 
 @Serializable
