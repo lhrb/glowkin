@@ -6,6 +6,7 @@
 - Choose routine design and UX defaults. Escalate consequential product, security, privacy, data-lifecycle, or compatibility decisions.
 - Verify relevant behavior, report gaps, and stop at scope.
 - Be concise and use active voice. Give the answer, reason, then next step. Keep one idea per sentence.
+- Delegate without inheriting the parent conversation. Give each subagent one bounded outcome, relevant paths, decisions and constraints to preserve, and a verification target.
 
 ## tmux tests and probes
 
