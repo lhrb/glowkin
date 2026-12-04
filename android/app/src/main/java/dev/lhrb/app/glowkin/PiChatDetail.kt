@@ -10,7 +10,6 @@ import android.os.PersistableBundle
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -33,12 +32,12 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.snapshotFlow
@@ -48,7 +47,9 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
-import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.Clipboard
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
@@ -525,7 +526,9 @@ private fun PiUserBubble(text: String) {
             shape = MaterialTheme.shapes.large,
             color = MaterialTheme.colorScheme.primaryContainer,
         ) {
-            Text(text, Modifier.padding(horizontal = 16.dp, vertical = 8.dp), style = MaterialTheme.typography.bodyLarge)
+            PiChatTextSelection {
+                Text(text, Modifier.padding(horizontal = 16.dp, vertical = 8.dp), style = MaterialTheme.typography.bodyLarge)
+            }
         }
     }
 }
@@ -535,22 +538,44 @@ private fun PiAssistantReply(text: String) {
     if (text.isBlank()) return
     val context = LocalContext.current
     Column(Modifier.fillMaxWidth()) {
-        PiChatMarkdown(
-            text,
-            Modifier.fillMaxWidth(),
-            proseStyle = MaterialTheme.typography.bodyLarge,
-            onCopyCode = { context.copyChatText(it, "Code") },
-        )
+        PiChatTextSelection {
+            PiChatMarkdown(
+                text,
+                Modifier.fillMaxWidth(),
+                proseStyle = MaterialTheme.typography.bodyLarge,
+                onCopyCode = { context.copyChatText(it, "Code") },
+            )
+        }
         TextButton(onClick = { context.copyChatText(text, "Pi reply") }) { Text("Copy reply") }
+    }
+}
+
+@Composable
+private fun PiChatTextSelection(content: @Composable () -> Unit) {
+    val clipboard = LocalClipboard.current
+    val sensitiveClipboard = remember(clipboard) {
+        object : Clipboard by clipboard {
+            override suspend fun setClipEntry(clipEntry: ClipEntry?) {
+                clipEntry?.clipData?.markChatClipSensitive()
+                clipboard.setClipEntry(clipEntry)
+            }
+        }
+    }
+    CompositionLocalProvider(LocalClipboard provides sensitiveClipboard) {
+        SelectionContainer(content = content)
+    }
+}
+
+private fun ClipData.markChatClipSensitive() {
+    description.extras = (description.extras ?: PersistableBundle()).apply {
+        putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
     }
 }
 
 private fun Context.copyChatText(text: String, label: String) {
     val clipboard = getSystemService(ClipboardManager::class.java) ?: return
     val clip = ClipData.newPlainText(label, text)
-    clip.description.extras = PersistableBundle().apply {
-        putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
-    }
+    clip.markChatClipSensitive()
     clipboard.setPrimaryClip(clip)
     if (Build.VERSION.SDK_INT < 33) Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show()
 }
@@ -594,26 +619,22 @@ private fun PiToolCard(
         beforeCollapse()
         expanded = false
     }
-    val onLongPress by rememberUpdatedState(collapse)
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.surfaceContainerLow,
     ) {
-        val collapseGesture = if (expanded) {
-            Modifier.pointerInput(Unit) {
-                detectTapGestures(onLongPress = { onLongPress() })
-            }
-        } else Modifier
         Column(
-            collapseGesture.padding(8.dp),
+            Modifier.padding(8.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Text(title, style = MaterialTheme.typography.titleSmall)
             if (state != null) PiToolStatus(state)
             if (output != null) {
                 if (expanded) {
-                    PiChatMarkdown(output, Modifier.fillMaxWidth())
+                    PiChatTextSelection {
+                        PiChatMarkdown(output, Modifier.fillMaxWidth())
+                    }
                 } else if (showOutputPreview) {
                     val preview = remember(output) { output.trim() }
                     if (preview.isNotEmpty()) {

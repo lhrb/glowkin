@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -89,7 +90,9 @@ internal fun PiChatMarkdown(
                             softWrap = false,
                         )
                         if (onCopyCode != null && block.text.isNotEmpty()) {
-                            TextButton(onClick = { onCopyCode(block.text) }) { Text("Copy code") }
+                            DisableSelection {
+                                TextButton(onClick = { onCopyCode(block.text) }) { Text("Copy code") }
+                            }
                         }
                     }
                 }
@@ -138,11 +141,13 @@ private fun PiChatMarkdownTable(table: MarkdownBlock.Table, proseStyle: TextStyl
                 }
             }
             if (overflows) {
-                Text(
-                    "Swipe sideways for more columns",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                DisableSelection {
+                    Text(
+                        "Swipe sideways for more columns",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
         }
     }
