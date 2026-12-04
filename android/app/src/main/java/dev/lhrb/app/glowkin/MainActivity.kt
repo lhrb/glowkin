@@ -299,21 +299,6 @@ class MainActivity : ComponentActivity() {
         if (chat != null && snapshot != null) {
             val view = LocalView.current
             val settingsTarget = pane.modelSettingsTarget(state)
-            if (chosen != null) {
-                DisposableEffect(chosen) {
-                    onDispose { connection.closePiModelPicker(chosen) }
-                }
-                pane.modelPicker?.let { picker ->
-                    PiModelPicker(
-                        picker = picker,
-                        live = settingsTarget != null,
-                        canChoose = !mutating && snapshot.canChangeModelSettings && !pane.syncingDraft &&
-                            !pane.stop.pending && pane.sendNotice != PiSendNotice.HandedToPi,
-                        onChoose = { revision, choice -> connection.choosePiModelSetting(chosen, revision, choice) },
-                        onClose = { connection.closePiModelPicker(chosen) },
-                    )
-                }
-            }
             val sendable = pane.sendablePiDraft(state)
             val onSend: (() -> Boolean)? = if (chosen != null && sendable != null && !mutating &&
                 pane.sendNotice != PiSendNotice.HandedToPi && (reviewed == null || sendable.basis.text == reviewed.text)) {
@@ -360,10 +345,24 @@ class MainActivity : ComponentActivity() {
                     onStop = onStop,
                     stop = pane.stop,
                     model = liveSnapshot?.model,
-                    onOpenModelPicker = if (chosen != null && settingsTarget != null) {
+                    modelPicker = if (chosen != null && (settingsTarget != null || pane.modelPicker != null)) {
                         {
-                            SoftwareKeyboardControllerCompat(view).hide()
-                            connection.openPiModelPicker(chosen)
+                            DisposableEffect(chosen) {
+                                onDispose { connection.closePiModelPicker(chosen) }
+                            }
+                            PiModelPicker(
+                                picker = pane.modelPicker,
+                                modelLabel = liveSnapshot?.model,
+                                live = settingsTarget != null,
+                                canChoose = !mutating && snapshot.canChangeModelSettings && !pane.syncingDraft &&
+                                    !pane.stop.pending && pane.sendNotice != PiSendNotice.HandedToPi,
+                                onOpen = {
+                                    SoftwareKeyboardControllerCompat(view).hide()
+                                    connection.openPiModelPicker(chosen)
+                                },
+                                onChoose = { revision, choice -> connection.choosePiModelSetting(chosen, revision, choice) },
+                                onClose = { connection.closePiModelPicker(chosen) },
+                            )
                         }
                     } else null,
                     toolRuns = liveSnapshot?.toolRuns.orEmpty(),

@@ -124,7 +124,7 @@ internal fun PiChatDetail(
     activity: PiActivity? = null,
     work: PiChatWork? = null,
     model: String? = null,
-    onOpenModelPicker: (() -> Unit)? = null,
+    modelPicker: (@Composable () -> Unit)? = null,
     toolRuns: List<PiToolRun> = emptyList(),
     commands: PiComposerCommands? = null,
     commandSendReady: Boolean = true,
@@ -284,7 +284,7 @@ internal fun PiChatDetail(
                         (sendDraft != null || waitingToSend) && (sending || sendNotice !is PiSendNotice.Unconfirmed),
                     onSend = composerSend,
                     modelLabel = model,
-                    onOpenModelPicker = onOpenModelPicker,
+                    modelPicker = modelPicker,
                     commands = commands,
                     commandSendReady = commandSendReady,
                     showNewSession = showNewSession,
@@ -313,7 +313,7 @@ internal fun PiComposer(
     onSend: (() -> Unit)?,
     initiallyFocused: Boolean = false,
     modelLabel: String? = null,
-    onOpenModelPicker: (() -> Unit)? = null,
+    modelPicker: (@Composable () -> Unit)? = null,
     commands: PiComposerCommands? = null,
     commandSendReady: Boolean = true,
     onCommandStarted: () -> Unit = {},
@@ -350,141 +350,134 @@ internal fun PiComposer(
                 modifier = Modifier.weight(1f, fill = false),
             )
         }
+        val actions: @Composable (Modifier) -> Unit = { modifier ->
+            Row(
+                modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box {
+                    IconButton(onClick = { menuOpen = true }, enabled = commandState?.running != true) {
+                        Icon(painterResource(R.drawable.ic_add), contentDescription = "More actions")
+                    }
+                    DropdownMenu(
+                        expanded = menuOpen,
+                        onDismissRequest = { menuOpen = false },
+                        shape = composerMenuShape,
+                        containerColor = colors.surfaceContainerHigh,
+                    ) {
+                        if (commands != null) {
+                            DropdownMenuItem(text = { Text("Commands") }, onClick = {
+                                menuOpen = false
+                                commands.browse()
+                                focusRequest++
+                            })
+                        } else if (!showNewSession) {
+                            PiComposerExampleAction { menuOpen = false }
+                        }
+                        if (showNewSession) {
+                            DropdownMenuItem(
+                                text = { Text("New session") },
+                                enabled = onNewSession != null,
+                                onClick = {
+                                    menuOpen = false
+                                    onNewSession?.invoke()
+                                },
+                            )
+                        }
+                    }
+                }
+                Box(Modifier.weight(1f)) {
+                    if (modelPicker != null) {
+                        modelPicker()
+                    } else if (expanded && modelLabel != null) {
+                        Text(modelLabel, style = MaterialTheme.typography.terminalMetadata,
+                            color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                if ((showSend && !localInput) || prompt != null) {
+                    IconButton(onClick = { send?.invoke() }, enabled = send != null) {
+                        Box(
+                            Modifier.size(36.dp).background(
+                                if (send != null) Phosphor else colors.surfaceContainerHighest,
+                                CircleShape,
+                            ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                painterResource(R.drawable.ic_send_up),
+                                contentDescription = if (prompt != null) "Send command" else "Send",
+                                tint = if (send != null) Ink else colors.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+        }
         Surface(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(if (expanded) 24.dp else 28.dp),
             color = colors.surfaceContainerLow,
             border = BorderStroke(1.dp, colors.outlineVariant),
         ) {
-            Box {
-                Column {
-                    if (prompt != null) {
-                        InputChip(
-                            selected = true,
-                            onClick = {
-                                commands?.removeCommand()
-                                focusRequest++
-                            },
-                            label = { Text(prompt.invocation) },
-                            trailingIcon = { Text("×", Modifier.clearAndSetSemantics {}) },
-                            modifier = Modifier.padding(start = 16.dp).semantics {
-                                onClick(label = "Remove ${prompt.invocation}", action = null)
-                            },
-                            enabled = commandState?.running != true,
-                        )
-                    } else if (commandState?.detachedArguments == true) {
-                        Text(
-                            "Choose a command to use these arguments, or clear them to return to the draft.",
-                            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colors.onSurfaceVariant,
-                        )
-                    }
-                    val commandNotice = when {
-                        prompt == null || commandState?.pickerOpen == true || commandState?.running == true -> null
-                        !isValidPiDraft(input) -> "Arguments must be valid draft text and at most 16 KiB."
-                        commandState?.needsSelection == true && commandState.outcome == null -> "Open Commands to select again."
-                        commandState?.canRun == true && !commandSendReady -> "Command Send is available when this Pi chat is live and idle."
-                        else -> null
-                    }
-                    if (commandNotice != null) Text(commandNotice, Modifier.padding(horizontal = 16.dp),
-                        style = MaterialTheme.typography.bodySmall)
-                    PiDraftComposer(
-                        input, if (localInput) commandState?.running != true else canEdit,
-                        if (localInput) commandState?.running == true else syncing, expanded,
-                        { before, text ->
-                            // An old native editor callback must never promote local arguments to the PC draft.
-                            if (commands?.edit(before, text, wasLocal = localInput) != true && !localInput) {
-                                onDraftChange(before, text)
-                            }
-                        },
-                        { focused = it },
-                        Modifier.fillMaxWidth().then(
-                            if (expanded) Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 48.dp)
-                            else Modifier.padding(horizontal = 52.dp).heightIn(min = 48.dp),
-                        ),
-                        focusRequest = focusRequest,
-                        argumentInput = prompt != null || commandState?.detachedArguments == true,
-                        commandSearch = commandState?.pickerOpen == true && prompt == null && commandState.detachedArguments.not(),
-                    )
-                }
-                Row(
-                    Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(horizontal = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Box {
-                        IconButton(onClick = { menuOpen = true }, enabled = commandState?.running != true) {
-                            Icon(painterResource(R.drawable.ic_add), contentDescription = "More actions")
-                        }
-                        DropdownMenu(
-                            expanded = menuOpen,
-                            onDismissRequest = { menuOpen = false },
-                            shape = composerMenuShape,
-                            containerColor = colors.surfaceContainerHigh,
-                        ) {
-                            if (commands != null) {
-                                DropdownMenuItem(text = { Text("Commands") }, onClick = {
-                                    menuOpen = false
-                                    commands.browse()
+            Column {
+                Box {
+                    Column {
+                        if (prompt != null) {
+                            InputChip(
+                                selected = true,
+                                onClick = {
+                                    commands?.removeCommand()
                                     focusRequest++
-                                })
-                            } else if (!showNewSession) {
-                                PiComposerExampleAction { menuOpen = false }
-                            }
-                            if (!expanded && onOpenModelPicker != null) {
-                                DropdownMenuItem(text = { Text("Model & effort") }, onClick = {
-                                    menuOpen = false
-                                    onOpenModelPicker()
-                                })
-                            }
-                            if (showNewSession) {
-                                DropdownMenuItem(
-                                    text = { Text("New session") },
-                                    enabled = onNewSession != null,
-                                    onClick = {
-                                        menuOpen = false
-                                        onNewSession?.invoke()
-                                    },
-                                )
-                            }
+                                },
+                                label = { Text(prompt.invocation) },
+                                trailingIcon = { Text("×", Modifier.clearAndSetSemantics {}) },
+                                modifier = Modifier.padding(start = 16.dp).semantics {
+                                    onClick(label = "Remove ${prompt.invocation}", action = null)
+                                },
+                                enabled = commandState?.running != true,
+                            )
+                        } else if (commandState?.detachedArguments == true) {
+                            Text(
+                                "Choose a command to use these arguments, or clear them to return to the draft.",
+                                modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.onSurfaceVariant,
+                            )
                         }
-                    }
-                    Box(Modifier.weight(1f)) {
-                        if (expanded) {
-                            val label = modelLabel ?: "Model & effort"
-                            if (onOpenModelPicker != null) {
-                                TextButton(
-                                    onClick = onOpenModelPicker,
-                                    contentPadding = PaddingValues(horizontal = 8.dp),
-                                    modifier = Modifier.semantics { onClick(label = "Choose model and effort", action = null) },
-                                ) {
-                                    Text(label, style = MaterialTheme.typography.terminalMetadata,
-                                        color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        val commandNotice = when {
+                            prompt == null || commandState?.pickerOpen == true || commandState?.running == true -> null
+                            !isValidPiDraft(input) -> "Arguments must be valid draft text and at most 16 KiB."
+                            commandState?.needsSelection == true && commandState.outcome == null -> "Open Commands to select again."
+                            commandState?.canRun == true && !commandSendReady -> "Command Send is available when this Pi chat is live and idle."
+                            else -> null
+                        }
+                        if (commandNotice != null) Text(commandNotice, Modifier.padding(horizontal = 16.dp),
+                            style = MaterialTheme.typography.bodySmall)
+                        PiDraftComposer(
+                            input, if (localInput) commandState?.running != true else canEdit,
+                            if (localInput) commandState?.running == true else syncing, expanded,
+                            { before, text ->
+                                // An old native editor callback must never promote local arguments to the PC draft.
+                                if (commands?.edit(before, text, wasLocal = localInput) != true && !localInput) {
+                                    onDraftChange(before, text)
                                 }
-                            } else if (modelLabel != null) {
-                                Text(modelLabel, style = MaterialTheme.typography.terminalMetadata,
-                                    color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
-                        }
+                            },
+                            { focused = it },
+                            Modifier.fillMaxWidth().then(
+                                when {
+                                    modelPicker != null -> Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp)
+                                    expanded -> Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 48.dp)
+                                    else -> Modifier.padding(horizontal = 52.dp).heightIn(min = 48.dp)
+                                },
+                            ),
+                            focusRequest = focusRequest,
+                            argumentInput = prompt != null || commandState?.detachedArguments == true,
+                            commandSearch = commandState?.pickerOpen == true && prompt == null && commandState.detachedArguments.not(),
+                        )
                     }
-                    if ((showSend && !localInput) || prompt != null) {
-                        IconButton(onClick = { send?.invoke() }, enabled = send != null) {
-                            Box(
-                                Modifier.size(36.dp).background(
-                                    if (send != null) Phosphor else colors.surfaceContainerHighest,
-                                    CircleShape,
-                                ),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    painterResource(R.drawable.ic_send_up),
-                                    contentDescription = if (prompt != null) "Send command" else "Send",
-                                    tint = if (send != null) Ink else colors.onSurfaceVariant,
-                                )
-                            }
-                        }
-                    }
+                    if (modelPicker == null) actions(Modifier.align(Alignment.BottomCenter))
                 }
+                if (modelPicker != null) actions(Modifier)
             }
         }
     }
