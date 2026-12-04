@@ -21,12 +21,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
@@ -36,11 +40,19 @@ import dev.lhrb.app.glowkin.ui.theme.terminalMetadata
 import org.commonmark.ext.gfm.tables.TableBlock
 import org.commonmark.ext.gfm.tables.TableCell
 import org.commonmark.ext.gfm.tables.TablesExtension
+import org.commonmark.node.Code
+import org.commonmark.node.Emphasis
+import org.commonmark.node.Link
 import org.commonmark.node.Node
+import org.commonmark.node.Paragraph
+import org.commonmark.node.StrongEmphasis
+import org.commonmark.node.Text as MarkdownText
 import org.commonmark.parser.IncludeSourceSpans
 import org.commonmark.parser.Parser
+import java.net.URI
+import java.net.URISyntaxException
 
-// A text-only subset of Markdown. Unsupported syntax stays literal.
+// A subset of Markdown. Unsupported syntax stays literal.
 @Composable
 internal fun PiChatMarkdown(
     text: String,
@@ -136,7 +148,7 @@ private fun PiChatMarkdownTable(table: MarkdownBlock.Table, proseStyle: TextStyl
     }
 }
 
-private sealed interface MarkdownBlock {
+internal sealed interface MarkdownBlock {
     data class Prose(val text: AnnotatedString) : MarkdownBlock
     data class Heading(val text: AnnotatedString) : MarkdownBlock
     data class Code(val text: String, val language: String?) : MarkdownBlock
@@ -146,14 +158,18 @@ private sealed interface MarkdownBlock {
 private val fenceStart = Regex("""^ {0,3}(`{3,}(?!`)|~{3,}(?!~))\s*(.*)$""")
 private val headingLine = Regex("""^ {0,3}#{1,6}\s+(.*)$""")
 private val bullet = Regex("""^(\s*)[-+*]\s+""")
-private val inline = Regex("""(?<!`)`([^`\n]+)`(?!`)|\*\*([^*\n]+)\*\*|__([^_\n]+)__|\*([^*\n]+)\*|(?<!\w)_([^_\n]+)_(?!\w)""")
+private val inlineParser = Parser.builder()
+    .enabledBlockTypes(emptySet())
+    .includeSourceSpans(IncludeSourceSpans.BLOCKS_AND_INLINES)
+    .build()
+private val linkStyles = TextLinkStyles(style = SpanStyle(textDecoration = TextDecoration.Underline))
 
 private val tableParser = Parser.builder()
     .extensions(listOf(TablesExtension.builder().maxCells(2_000).build()))
     .includeSourceSpans(IncludeSourceSpans.BLOCKS_AND_INLINES)
     .build()
 
-private fun markdownBlocks(text: String): List<MarkdownBlock> = buildList {
+internal fun markdownBlocks(text: String): List<MarkdownBlock> = buildList {
     val lines = text.lineSequence().iterator()
     val prose = mutableListOf<String>()
     fun addProse(lines: List<String>) {
@@ -236,7 +252,6 @@ private fun TableBlock.toChatTable(lines: List<String>): MarkdownBlock.Table? {
     }
     val cells = rows.map { row ->
         row.map { cell ->
-            // Reuse the chat's inline subset rather than rendering links, images, or HTML.
             val source = cell.sourceSpans.singleOrNull()?.let { span ->
                 lines[span.lineIndex].substring(span.columnIndex, span.columnIndex + span.length)
             }.orEmpty()
@@ -264,19 +279,50 @@ private fun proseText(lines: List<String>): AnnotatedString = buildAnnotatedStri
 }
 
 private fun AnnotatedString.Builder.appendInline(text: String) {
-    var end = 0
-    for (match in inline.findAll(text)) {
-        append(text.substring(end, match.range.first))
-        val groups = match.groupValues
-        val style = when {
-            groups[1].isNotEmpty() -> SpanStyle(fontFamily = PlexMono)
-            groups[2].isNotEmpty() || groups[3].isNotEmpty() -> SpanStyle(fontWeight = FontWeight.Bold)
-            else -> SpanStyle(fontStyle = FontStyle.Italic)
-        }
-        withStyle(style) { append(groups.drop(1).first { it.isNotEmpty() }) }
-        end = match.range.last + 1
+    val paragraph = inlineParser.parse(text).firstChild as? Paragraph
+    if (paragraph == null) {
+        append(text)
+        return
     }
-    append(text.substring(end))
+    append(text.takeWhile { it == ' ' || it == '\t' })
+    appendInlineChildren(paragraph, text)
+    append(text.takeLastWhile { it == ' ' || it == '\t' })
+}
+
+private fun AnnotatedString.Builder.appendInlineChildren(parent: Node, source: String) {
+    fun Node.literalSource(): String = sourceSpans.single().let {
+        source.substring(it.columnIndex, it.columnIndex + it.length)
+    }
+    for (node in parent.children()) {
+        when (node) {
+            is MarkdownText -> append(node.literal)
+            is Code -> withStyle(SpanStyle(fontFamily = PlexMono)) { append(node.literal) }
+            is StrongEmphasis -> withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
+                appendInlineChildren(node, source)
+            }
+            is Emphasis -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
+                appendInlineChildren(node, source)
+            }
+            is Link -> if (node.destination.isWebLink()) {
+                withLink(LinkAnnotation.Url(node.destination, linkStyles)) {
+                    appendInlineChildren(node, source)
+                }
+            } else {
+                append(node.literalSource())
+            }
+            else -> append(node.literalSource())
+        }
+    }
+}
+
+private fun String.isWebLink(): Boolean {
+    val uri = try {
+        URI(this)
+    } catch (_: URISyntaxException) {
+        return false
+    }
+    return (uri.scheme.equals("https", ignoreCase = true) || uri.scheme.equals("http", ignoreCase = true)) &&
+        !uri.rawAuthority.isNullOrEmpty()
 }
 
 @Preview(name = "Markdown · narrow table", widthDp = 320)
