@@ -26,6 +26,7 @@ internal data class PaneRequest(
     val commandRevision: String? = null,
     val name: String? = null,
     val arguments: String? = null,
+    val stopRevision: String? = null,
 )
 
 @Serializable
@@ -111,9 +112,11 @@ internal data class ChatDto(
     val sendEpoch: String? = null,
     val model: String? = null,
     val toolRuns: List<ToolRunDto> = emptyList(),
+    val stopRevision: String? = null,
 ) {
     fun toDomain(): PiChatSnapshot {
-        if (draft?.let(::isValidPiDraft) == false || sendEpoch?.let(SendEpoch::matches) == false || toolRuns.size > 20) {
+        if (draft?.let(::isValidPiDraft) == false || sendEpoch?.let(SendEpoch::matches) == false ||
+            stopRevision?.let(StopRevision::matches) == false || toolRuns.size > 20) {
             invalidProtocol()
         }
         val conversation = messages.map(MessageDto::toDomain)
@@ -122,7 +125,7 @@ internal data class ChatDto(
         if (conversation.any { !ids.add(it.id) } || runs.any { !ids.add(it.id) }) invalidProtocol()
         return PiChatSnapshot(
             instanceId.requireId(), draftRevision.requireId(), draft, conversation, subagents, activity.domain,
-            queued.strictBoolean(), inputEnabled.strictBoolean(), sendEpoch, model?.requireLabel(), runs,
+            queued.strictBoolean(), inputEnabled.strictBoolean(), sendEpoch, model?.requireLabel(), runs, stopRevision,
         )
     }
 }
@@ -197,6 +200,7 @@ internal data class DraftFrameDto(
 }
 
 internal val DraftId = Regex("[0-9a-f]{32}")
+private val StopRevision = Regex("[0-9a-f]{32}")
 private val SendEpoch = Regex("[0-9a-fA-F]{32}")
 private fun String.requireId() = takeIf(String::isNotEmpty) ?: invalidProtocol()
 private fun String.requireLabel() = takeIf { it.isNotBlank() && it.length <= 128 } ?: invalidProtocol()

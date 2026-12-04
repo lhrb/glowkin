@@ -52,7 +52,7 @@ internal interface BridgeApi {
     suspend fun snapshot(@Url url: HttpUrl): Response<SnapshotDto>
 
     @POST @ReadReply(Reply.CHAT)
-    @Headers("Accept: application/json", "Cache-Control: no-cache, no-store", "X-Glowkin-Chat-Details: 1")
+    @Headers("Accept: application/json", "Cache-Control: no-cache, no-store", "X-Glowkin-Chat-Details: 1", "X-Glowkin-Pi-Stop: 1")
     suspend fun readChat(@Url url: HttpUrl, @Body body: PaneRequest, @Header(ChatUnread) opening: String?): Response<ChatDto>
 
     @POST
@@ -69,6 +69,9 @@ internal interface BridgeApi {
     suspend fun runPiCommand(@Url url: HttpUrl, @Body body: PaneRequest): Response<Unit>
 
     @POST
+    suspend fun stopPiRun(@Url url: HttpUrl, @Body body: PaneRequest): Response<Unit>
+
+    @POST
     suspend fun newPiSession(@Url url: HttpUrl, @Body body: PaneRequest): Response<Unit>
 
     @POST
@@ -83,7 +86,7 @@ internal interface BridgeApi {
     fun draftFeed(@Url url: HttpUrl, @Body body: PaneRequest): Call<ResponseBody>
 }
 
-internal class BridgeHttp(timeoutMillis: Int = 3000) {
+internal class BridgeHttp(timeoutMillis: Int = 3000, exchange: Interceptor? = null) {
     val json = Json { encodeDefaults = false }
 
     init { require(timeoutMillis > 0) }
@@ -99,6 +102,7 @@ internal class BridgeHttp(timeoutMillis: Int = 3000) {
         .readTimeout(timeoutMillis.toLong(), TimeUnit.MILLISECONDS)
         .writeTimeout(timeoutMillis.toLong(), TimeUnit.MILLISECONDS)
         .addInterceptor(::applyWirePolicy)
+        .apply { exchange?.let(::addInterceptor) }
         .build()
 
     // Each call supplies an absolute URL from the configured endpoint, including its current port.

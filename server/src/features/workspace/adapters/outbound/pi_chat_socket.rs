@@ -16,7 +16,8 @@ use tokio::{
 use super::{
     PaneTarget,
     pi_chat::{
-        DraftText, PiChatError, PiCommandInvocation, PiInstanceId, is_hex_token, valid_command_name,
+        DraftText, PiChatError, PiCommandInvocation, PiInstanceId, StopRevision, is_hex_token,
+        valid_command_name,
     },
 };
 
@@ -45,6 +46,8 @@ enum Operation<'a> {
         include_details: bool,
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         include_signal_source: bool,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        include_stop: bool,
     },
     Subscribe,
     Edit {
@@ -67,6 +70,10 @@ enum Operation<'a> {
     },
     #[serde(rename = "newSession")]
     NewSession,
+    #[serde(rename = "stopRun")]
+    StopRun {
+        stop_revision: &'a str,
+    },
 }
 
 #[derive(Deserialize)]
@@ -82,6 +89,12 @@ pub(crate) struct ChatSnapshot {
     draft_revision: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     send_epoch: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "read_stop_revision",
+        skip_serializing_if = "Option::is_none"
+    )]
+    stop_revision: Option<String>,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     draft: Option<String>,
     messages: Vec<ChatMessage>,
@@ -95,6 +108,14 @@ pub(crate) struct ChatSnapshot {
     tool_runs: Option<Vec<ToolRun>>,
     #[serde(skip_serializing)]
     pub(super) signal_source: Option<String>,
+}
+
+fn read_stop_revision<'de, D: serde::Deserializer<'de>>(
+    decoder: D,
+) -> Result<Option<String>, D::Error> {
+    let value = String::deserialize(decoder)?;
+    StopRevision::new(&value).ok_or_else(|| serde::de::Error::custom("invalid stop revision"))?;
+    Ok(Some(value))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -322,37 +343,54 @@ pub(super) async fn read(
     instance: PiInstanceId<'_>,
     include_details: bool,
     include_signal_source: bool,
+    include_stop: bool,
 ) -> Result<ChatSnapshot, PiChatError> {
-    let ReadReply::Ok(mut snapshot) = exchange(
+    let reply: ReadReply = exchange(
         target,
         instance,
         Operation::Read {
             include_send: true,
             include_details,
             include_signal_source,
+            include_stop,
         },
     )
     .await?;
-    if !include_details {
-        snapshot.model = None;
-        snapshot.tool_runs = None;
-        for message in &mut snapshot.messages {
-            message.tool_state = None;
+    reply.into_snapshot(instance, include_details, include_stop)
+}
+
+impl ReadReply {
+    fn into_snapshot(
+        self,
+        instance: PiInstanceId<'_>,
+        include_details: bool,
+        include_stop: bool,
+    ) -> Result<ChatSnapshot, PiChatError> {
+        let Self::Ok(mut snapshot) = self;
+        if !include_details {
+            snapshot.model = None;
+            snapshot.tool_runs = None;
+            for message in &mut snapshot.messages {
+                message.tool_state = None;
+            }
         }
+        if !include_stop {
+            snapshot.stop_revision = None;
+        }
+        if snapshot.instance_id != instance.as_str()
+            || snapshot
+                .send_epoch
+                .as_deref()
+                .is_some_and(|epoch| PiInstanceId::new(epoch).is_none())
+            || snapshot
+                .draft
+                .as_deref()
+                .is_some_and(|draft| DraftText::new(draft).is_none())
+        {
+            return Err(PiChatError::Uncertain);
+        }
+        Ok(snapshot)
     }
-    if snapshot.instance_id != instance.as_str()
-        || snapshot
-            .send_epoch
-            .as_deref()
-            .is_some_and(|epoch| PiInstanceId::new(epoch).is_none())
-        || snapshot
-            .draft
-            .as_deref()
-            .is_some_and(|draft| DraftText::new(draft).is_none())
-    {
-        return Err(PiChatError::Uncertain);
-    }
-    Ok(snapshot)
 }
 
 #[derive(Deserialize)]
@@ -454,6 +492,22 @@ pub(super) async fn new_session(
     exchange::<HandoffReply>(target, instance, Operation::NewSession)
         .await?
         .into_result()
+}
+
+pub(super) async fn stop_run(
+    target: &PaneTarget,
+    instance: PiInstanceId<'_>,
+    stop_revision: StopRevision<'_>,
+) -> Result<(), PiChatError> {
+    exchange::<HandoffReply>(
+        target,
+        instance,
+        Operation::StopRun {
+            stop_revision: stop_revision.as_str(),
+        },
+    )
+    .await?
+    .into_result()
 }
 
 async fn exchange<T: DeserializeOwned>(
@@ -788,6 +842,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stop_run_socket_contract_uses_only_target_and_token() {
+        let stop_revision = "fedcba9876543210fedcba9876543210";
+        let request = request(Operation::StopRun { stop_revision });
+        let expected = json!({
+            "op":"stopRun", "sessionId":"$1", "generation":"2-3", "windowId":"@4", "paneId":"%5",
+            "instanceId":ID, "stopRevision":stop_revision,
+        });
+        for (wire, outcome) in [
+            ("{\"status\":\"ok\"}\n", Ok(())),
+            (
+                "{\"status\":\"unavailable\"}\n",
+                Err(PiChatError::Unsupported),
+            ),
+            ("{\"status\":\"conflict\"}\n", Err(PiChatError::Conflict)),
+            ("{\"status\":\"blocked\"}\n", Err(PiChatError::Conflict)),
+            (
+                "{\"status\":\"ok\",\"extra\":true}\n",
+                Err(PiChatError::Uncertain),
+            ),
+            ("", Err(PiChatError::Uncertain)),
+        ] {
+            let fixture = Fixture::new();
+            let (response, seen) = timeout(DEADLINE, async {
+                tokio::join!(
+                    exchange_at::<HandoffReply>(&fixture.root, fixture.uid, &request),
+                    fake_pi(fixture.bind(), wire.as_bytes())
+                )
+            })
+            .await
+            .unwrap();
+            assert_eq!(seen, expected);
+            assert_eq!(response.and_then(HandoffReply::into_result), outcome);
+        }
+    }
+
+    #[tokio::test]
     async fn exchanges_one_edit_with_exact_identity_and_literal_draft() {
         let fixture = Fixture::new();
         let request = request(Operation::Edit {
@@ -826,6 +916,7 @@ mod tests {
             include_send: true,
             include_details: false,
             include_signal_source: false,
+            include_stop: false,
         });
         let (result, seen) = timeout(DEADLINE, async {
             tokio::join!(
@@ -847,6 +938,61 @@ mod tests {
         expected.as_object_mut().unwrap().remove("draft");
         expected["status"] = "ok".into();
         assert!(serde_json::from_value::<ReadReply>(expected).is_err());
+    }
+
+    #[tokio::test]
+    async fn reads_optional_stop_revision_without_leaking_it_to_legacy_clients() {
+        let base = json!({
+            "status":"ok","instanceId":ID,"draftRevision":"13","draft":null,
+            "messages":[],"subagents":null,"activity":"working","queued":false,
+        });
+        let instance = PiInstanceId::new(ID).unwrap();
+        let token = "fedcba9876543210fedcba9876543210";
+        for (include_stop, revision, valid) in [
+            (true, Some(json!(token)), true),
+            (true, None, true), // Older extension ignores the read flag.
+            (false, Some(json!(token)), true),
+            (true, Some(json!(token.to_uppercase())), false),
+            (true, Some(Value::Null), false),
+        ] {
+            let fixture = Fixture::new();
+            let mut reply = base.clone();
+            if let Some(revision) = revision {
+                reply["stopRevision"] = revision;
+            }
+            let wire = format!("{reply}\n");
+            let request = request(Operation::Read {
+                include_send: true,
+                include_details: false,
+                include_signal_source: false,
+                include_stop,
+            });
+            let (result, seen) = timeout(DEADLINE, async {
+                tokio::join!(
+                    exchange_at::<ReadReply>(&fixture.root, fixture.uid, &request),
+                    fake_pi(fixture.bind(), wire.as_bytes())
+                )
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                seen.get("includeStop"),
+                include_stop.then_some(&Value::Bool(true))
+            );
+            let result =
+                result.and_then(|reply| reply.into_snapshot(instance, false, include_stop));
+            if valid {
+                let mut expected = reply;
+                let fields = expected.as_object_mut().unwrap();
+                fields.remove("status");
+                if !include_stop {
+                    fields.remove("stopRevision");
+                }
+                assert_eq!(serde_json::to_value(result.unwrap()).unwrap(), expected);
+            } else {
+                assert_eq!(result.err(), Some(PiChatError::Uncertain));
+            }
+        }
     }
 
     #[tokio::test]

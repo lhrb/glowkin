@@ -150,6 +150,20 @@ internal class HttpSnapshotTransport @Inject constructor(private val http: Bridg
         return piCommandRunOutcome(code)
     }
 
+    fun stopPiRun(endpoint: Endpoint, target: PaneTarget, bridgeRevision: String, run: PiStopRun): PiStopOutcome =
+        when (mutate {
+            api.stopPiRun(endpoint.workspaceUrl("stop-pi-run"), target.request(run.instanceId)
+                .copy(bridgeRevision = bridgeRevision, stopRevision = run.revision))
+        }?.code()) {
+            204 -> PiStopOutcome.ACCEPTED
+            400, 413, 415 -> PiStopOutcome.INVALID
+            403 -> PiStopOutcome.DISABLED
+            404 -> PiStopOutcome.UNSUPPORTED
+            409 -> PiStopOutcome.STALE
+            410 -> PiStopOutcome.EXITED
+            else -> PiStopOutcome.UNCERTAIN
+        }
+
     fun newPiSession(endpoint: Endpoint, target: PaneTarget, bridgeRevision: String, instanceId: String): PiNewSessionOutcome =
         piNewSessionOutcome(mutate {
             api.newPiSession(endpoint.workspaceUrl("new-pi-session"), target.request(instanceId).copy(bridgeRevision = bridgeRevision))

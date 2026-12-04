@@ -104,7 +104,7 @@ export async function openEndpoint(
       }
       // Don't turn an uncertain outcome into a definite rejection or an unsupported peer.
       const disconnectOnFailure = request.op === "send" || request.op === "listCommands" ||
-        request.op === "runCommand" || request.op === "newSession";
+        request.op === "runCommand" || request.op === "newSession" || request.op === "stopRun";
       const flushAcceptance = () => new Promise<boolean>((resolve) => {
         if (request.op !== "newSession" || socket.destroyed || socket.writableEnded) return resolve(false);
         function finish(flushed: boolean) {

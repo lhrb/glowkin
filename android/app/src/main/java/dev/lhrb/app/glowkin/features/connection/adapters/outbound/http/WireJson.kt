@@ -39,7 +39,7 @@ internal enum class WireShape {
         SNAPSHOT -> field == "workspace" || field == "paneInputEnabled"
         WORKSPACE -> field == "session"
         WINDOW -> field == "paneId"
-        CHAT -> field == "sendEpoch" || field == "model"
+        CHAT -> field == "sendEpoch" || field == "model" || field == "stopRevision"
         MESSAGE -> field == "toolState"
         else -> false
     }

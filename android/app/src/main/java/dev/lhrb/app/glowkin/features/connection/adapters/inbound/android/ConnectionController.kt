@@ -38,6 +38,9 @@ internal class PaneSelection(
             chat.instanceId == instance && chat.snapshot?.instanceId == instance
     }
 
+    fun liveStopRun(state: ConnectionState): PiStopRun? =
+        (route as? PiPaneRoute.Chat)?.takeIf { matches(state) && !state.needsReconciliation }?.stoppableRun
+
     fun newSessionDraft(state: ConnectionState, draft: PiDraftView?): PiDraftBasis? =
         (route as? PiPaneRoute.Chat)?.takeIf { matches(state) && !state.needsReconciliation }
             ?.emptyDraftForNewSession(draft)
@@ -76,6 +79,7 @@ internal data class PanePreview(
     val requestingSession: Boolean = false,
     val chatReopen: PiChatReopen? = null,
     val newSessionOutcome: PiNewSessionOutcome? = null,
+    val stop: PiStopView = PiStopView(),
 ) {
     val sessionActionsLocked: Boolean get() = requestingSession || newSessionOutcome?.requiresReopen == true
 
@@ -108,7 +112,7 @@ internal sealed interface PiSendNotice {
     data class Unconfirmed(val attempt: PiSendAttempt) : PiSendNotice
 }
 
-private data class PiConversation(val endpoint: Endpoint, val target: PaneTarget, val instanceId: String)
+internal data class PiConversation(val endpoint: Endpoint, val target: PaneTarget, val instanceId: String)
 private data class SeenSend(val conversation: PiConversation, val epoch: String)
 private class PendingSend(val attempt: PiSendAttempt, val handoffDeadline: Long?) {
     fun notice(): PiSendNotice = if (handoffDeadline != null && SystemClock.elapsedRealtime() < handoffDeadline) {
@@ -139,6 +143,8 @@ internal class ConnectionController @Inject constructor(
     private var newSessionRequest: PiNewSessionTransition? = null
     private val feedWorker = Executors.newSingleThreadExecutor()
     private val editWorker = Executors.newSingleThreadExecutor()
+    private val stopWorker = Executors.newSingleThreadExecutor()
+    private val stopRequests = PiStopRequests()
     @Volatile private var draftFeed: HttpSnapshotTransport.DraftFeed? = null
     private var draftRetry: Runnable? = null
     private var draftTimeout: Runnable? = null
@@ -178,6 +184,7 @@ internal class ConnectionController @Inject constructor(
         stop()
         feedWorker.shutdownNow()
         editWorker.shutdownNow()
+        stopWorker.shutdown()
         worker.shutdownNow()
     }
 
@@ -464,6 +471,26 @@ internal class ConnectionController @Inject constructor(
         return true
     }
 
+    fun stopPiRun(chosen: PaneSelection, shown: PiStopRun) {
+        val connection = useCase ?: return
+        if (!foreground || !wanted || selection !== chosen || sessionActionsLocked(chosen) ||
+            preview.chat?.stoppableRun != shown) return
+        val request = stopRequests.begin(chosen, connection.state, shown) ?: return
+        val token = epoch
+        display(connection.state)
+        // Stop is bound to the displayed run, not to Send's HTTP response or tracking state.
+        stopWorker.execute {
+            val outcome = if (token == epoch && request.canDispatch(selection, connection.state)) {
+                transport.stopPiRun(chosen.endpoint, chosen.target, chosen.revision, request.run)
+            } else PiStopOutcome.STALE
+            main.post {
+                stopRequests.finish(request, outcome)
+                if (foreground) display(connection.state)
+                if (token == epoch && selection === chosen) worker.execute { refresh(token) }
+            }
+        }
+    }
+
     private fun sessionActionsLocked(chosen: PaneSelection): Boolean =
         newSessionRequest === chosen.sessionChange || chosen.sessionChange.outcome?.requiresReopen == true
 
@@ -680,9 +707,11 @@ internal class ConnectionController @Inject constructor(
             if (token != epoch || !foreground || selection !== chosen || chosen.route !== next) return@post
             if (next == PiPaneRoute.Exited && route.instanceId != null) {
                 uncertainCommands.remove(PiConversation(chosen.endpoint, chosen.target, route.instanceId))
+                stopRequests.exited(chosen, route.instanceId)
             }
             val chat = next as? PiPaneRoute.Chat
             val available = chat?.snapshot
+            if (available != null) stopRequests.observed(chosen, available)
             if (chosen.sessionChange.reopenStatus != null && available != null) {
                 chosen.sessionChange.outcome = null
                 chosen.sessionChange.reopenStatus = null
@@ -758,9 +787,10 @@ internal class ConnectionController @Inject constructor(
         val commands = conversation?.let(::commandComposer) ?: pane.commands.takeIf { pane.route == PiPaneRoute.Exited }
         if (pane.commands !== commands) preview = pane.copy(commands = commands)
         val change = pane.selection?.sessionChange
+        val stop = pane.selection?.let { stopRequests.view(it, state, pane.chat, sessionActionsLocked(it)) }
         listener?.invoke(state, error, busy, pane.copy(commands = commands, sending = pane.selection != null && pane.selection === sendingPane,
             sendNotice = sendNotice, requestingSession = change != null && change === newSessionRequest,
-            chatReopen = change?.reopenStatus, newSessionOutcome = change?.outcome))
+            chatReopen = change?.reopenStatus, newSessionOutcome = change?.outcome, stop = stop ?: PiStopView()))
     }
 
     private fun display(state: ConnectionState, error: String? = null) {

@@ -23,6 +23,18 @@ pub(super) fn is_hex_token(value: &str) -> bool {
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+pub(crate) struct StopRevision<'a>(&'a str);
+
+impl<'a> StopRevision<'a> {
+    pub(crate) fn new(value: &'a str) -> Option<Self> {
+        is_hex_token(value).then_some(Self(value))
+    }
+
+    pub(super) fn as_str(&self) -> &'a str {
+        self.0
+    }
+}
+
 pub(crate) struct UnreadToken<'a>(&'a str);
 
 impl<'a> UnreadToken<'a> {
@@ -109,6 +121,7 @@ pub(crate) async fn read_pi_chat(
     expected: Option<PiInstanceId<'_>>,
     include_details: bool,
     opening: bool,
+    include_stop: bool,
 ) -> Result<(ChatSnapshot, Option<String>), PiChatError> {
     // Capture before the snapshot. An event published during or after the read
     // is not evidence that the new attention was seen.
@@ -119,8 +132,14 @@ pub(crate) async fn read_pi_chat(
     };
     let marker = marker?;
     let instance = active_instance(marker.as_deref(), expected)?;
-    let snapshot =
-        pi_chat_socket::read(&target, instance, include_details, unread.is_some()).await?;
+    let snapshot = pi_chat_socket::read(
+        &target,
+        instance,
+        include_details,
+        unread.is_some(),
+        include_stop,
+    )
+    .await?;
     let unread = unread.filter(|token| {
         UnreadToken::new(token)
             .is_some_and(|token| snapshot.signal_source.as_deref() == Some(token.source()))
@@ -167,6 +186,17 @@ pub(crate) async fn send_pi_draft(
         }
     })?;
     pi_chat_socket::send(&target, instance, draft_revision, text).await
+}
+
+pub(crate) async fn stop_pi_run(
+    tmux: &Tmux,
+    target: PaneTarget,
+    expected: PiInstanceId<'_>,
+    stop_revision: StopRevision<'_>,
+) -> Result<(), PiChatError> {
+    let marker = tmux.pi_chat_marker(&target).await?;
+    let instance = active_instance(marker.as_deref(), Some(expected))?;
+    pi_chat_socket::stop_run(&target, instance, stop_revision).await
 }
 
 pub(crate) async fn list_pi_commands(

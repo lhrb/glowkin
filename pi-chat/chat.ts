@@ -15,13 +15,14 @@ export interface Target {
 }
 
 export type Request = Target & { instanceId: string } & (
-  | { op: "read"; includeSend?: true; includeDetails?: true; includeSignalSource?: true }
+  | { op: "read"; includeSend?: true; includeDetails?: true; includeSignalSource?: true; includeStop?: true }
   | { op: "subscribe" }
   | ({ op: "edit"; includeRevision?: true } & DraftMutation)
   | ({ op: "send" } & DraftMutation)
   | { op: "listCommands" }
   | { op: "runCommand"; commandRevision: string; name: string; arguments: string }
   | { op: "newSession" }
+  | { op: "stopRun"; stopRevision: string }
 );
 
 type DraftMutation = { draftRevision: string; text: string };
@@ -61,6 +62,7 @@ export type Reply = { status: "ok"; draftRevision: string } | { status: "ok" | "
   instanceId: string;
   draftRevision: string;
   sendEpoch?: string;
+  stopRevision?: string;
   draft: string | null;
   messages: Message[];
   subagents: string[] | null;
@@ -110,11 +112,15 @@ export function parseRequest(line: Uint8Array): Request | undefined {
         ...(value.includeSend === true ? { includeSend: true } : {}),
         ...(value.includeDetails === true ? { includeDetails: true } : {}),
         ...(value.includeSignalSource === true ? { includeSignalSource: true } : {}),
+        ...(value.includeStop === true ? { includeStop: true } : {}),
       };
     }
     if (value.op === "subscribe") return { ...target, op: "subscribe" };
     if (value.op === "listCommands") return { ...target, op: "listCommands" };
     if (value.op === "newSession" && Object.keys(value).length === 6) return { ...target, op: "newSession" };
+    if (value.op === "stopRun" && Object.keys(value).length === 7 && matches(value.stopRevision, INSTANCE_ID)) {
+      return { ...target, op: "stopRun", stopRevision: value.stopRevision };
+    }
     if (value.op === "runCommand" && matches(value.commandRevision, INSTANCE_ID) &&
       matches(value.name, COMMAND_NAME) && supportsDraft(value.arguments)) {
       return { ...target, op: "runCommand", commandRevision: value.commandRevision, name: value.name, arguments: value.arguments };
@@ -149,6 +155,7 @@ export interface ChatPort {
   subagents(): string[] | null;
   details?(): { model?: string; toolRuns?: ToolRun[] };
   signalSource?(): string | undefined;
+  getStopHandler?(): (() => void) | undefined;
   commands?: {
     getCommands(): CatalogCommand[];
     editorBlocked(): boolean;
@@ -187,6 +194,7 @@ export function createChat(instanceId: string, target: Target, pi: ChatPort) {
   let draftRevision = nonce();
   let commandRevision = nonce();
   let sendEpoch = nonce();
+  let stopRevision: string | undefined;
   let lastDraft: string | null | undefined;
   function invalidate() {
     draftRevision = nonce();
@@ -219,7 +227,17 @@ export function createChat(instanceId: string, target: Target, pi: ChatPort) {
   function handle(request: Exclude<Request, { op: "subscribe" | "newSession" }>): Reply {
     const command = request.op === "listCommands" || request.op === "runCommand";
     if (request.instanceId !== instanceId || !sameTarget(target, request)) {
-      return { status: command || request.op === "send" ? "conflict" : "unavailable" };
+      return { status: command || request.op === "send" || request.op === "stopRun" ? "conflict" : "unavailable" };
+    }
+    if (request.op === "stopRun") {
+      if (!pi.getStopHandler) return { status: "unavailable" };
+      if (request.stopRevision !== stopRevision) return { status: "conflict" };
+      const stop = pi.activity() === "working" ? pi.getStopHandler() : undefined;
+      if (!stop) return { status: "blocked" };
+      // Consume before invoking Pi, even if the native handler throws.
+      stopRevision = undefined;
+      stop();
+      return { status: "ok" };
     }
     if (command) {
       const port = pi.commands;
@@ -275,6 +293,7 @@ export function createChat(instanceId: string, target: Target, pi: ChatPort) {
     const reply: Extract<Reply, { messages: Message[] }> = {
       status: "ok", instanceId, draftRevision, draft, activity,
       ...(includeSend ? { sendEpoch } : {}),
+      ...(request.includeStop && activity === "working" && stopRevision && pi.getStopHandler?.() ? { stopRevision } : {}),
       queued: pi.queued(), subagents: pi.subagents(), messages: [],
     };
     // Leave room for the bridge's HTTP-only capability on opted-in reads.
@@ -311,7 +330,10 @@ export function createChat(instanceId: string, target: Target, pi: ChatPort) {
     reply.messages.reverse();
     return reply;
   }
-  return { handle, invalidate, resetHistory, draftFrame };
+  return {
+    handle, invalidate, resetHistory, draftFrame,
+    setRunActive: (active: boolean) => { stopRevision = active ? nonce() : undefined; },
+  };
 }
 
 export function boundedText(text: string, limit = TEXT_LIMIT): string {

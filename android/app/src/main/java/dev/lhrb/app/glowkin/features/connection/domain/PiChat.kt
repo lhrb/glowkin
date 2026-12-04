@@ -25,6 +25,7 @@ internal data class PiChatSnapshot(
     val sendEpoch: String? = null,
     val model: String? = null,
     val toolRuns: List<PiToolRun> = emptyList(),
+    val stopRevision: String? = null,
 ) {
     val editableDraft: PiDraftBasis?
         get() = draft?.takeIf { inputEnabled && (activity == PiActivity.IDLE || activity == PiActivity.WORKING) }
@@ -49,6 +50,10 @@ internal sealed interface PiPaneRoute {
         val pause: PiChatPause? = null,
         private val permit: PiDraftPermit? = snapshot?.editableDraft?.let(::PiDraftPermit),
     ) : PiPaneRoute {
+        val stoppableRun: PiStopRun? get() = snapshot?.takeIf {
+            pause == null && it.instanceId == instanceId && it.inputEnabled && it.activity == PiActivity.WORKING
+        }?.let { chat -> chat.stopRevision?.let { PiStopRun(chat.instanceId, it) } }
+
         val editableDraft: PiDraftPermit? get() = permit?.takeIf { pause == null }
 
         fun accepts(edit: PiDraftEdit): Boolean = editableDraft === edit.permit &&

@@ -31,6 +31,7 @@ export default function (pi: ExtensionAPI) {
   let stopSocket: (() => void) | undefined;
   let release: ((exited: boolean) => Promise<void>) | undefined;
   let invalidateDraft: (() => void) | undefined;
+  let setRunActive: ((active: boolean) => void) | undefined;
   let resetHistory: (() => void) | undefined;
   let compacting = false;
   let prompting = false;
@@ -73,7 +74,14 @@ export default function (pi: ExtensionAPI) {
         if (prompting) return "respond_on_pc";
         return ctx.isIdle() ? "idle" : "working";
       }
+      let focusedEditor: () => CustomEditor | undefined = () => undefined;
       const chat = createChat(instanceId, target, {
+        getStopHandler: () => {
+          if (ctx.ui.getEditorComponent()) return;
+          const editor = focusedEditor();
+          // Pi routes Escape to autocomplete first when it is open.
+          if (editor && !editor.isShowingAutocomplete()) return editor.onEscape;
+        },
         getDraft: () => ctx.ui.getEditorComponent() ? null : ctx.ui.getEditorText(),
         setDraft: (text) => {
           ctx.ui.setEditorText(text);
@@ -126,24 +134,21 @@ export default function (pi: ExtensionAPI) {
       const liveTarget = (context: ExtensionContext) =>
         !shutdown && !fromSignal && context.mode === "tui" && context.hasUI &&
         context.sessionManager.getSessionId() === sessionId && pane.foreground(target);
-      let editorFocused = () => false;
       const close = await openEndpoint(directory, instanceId, async (request, connected, flushAcceptance) => {
         if (request.op === "newSession") {
           return newSession.request(request, {
             target, instanceId, context: ctx, live: liveTarget,
             validate: async () => !shutdown && !fromSignal && await pane.validate(target, marker),
-            uiBlocked: () => compacting || prompting || !editorFocused(),
+            uiBlocked: () => compacting || prompting || !focusedEditor(),
           }, flushAcceptance);
         }
-        const command = request.op === "listCommands" || request.op === "runCommand";
-        const rejected = {
-          status: command || request.op === "send" || request.op === "subscribe" ? "conflict" : "unavailable",
-        } as const;
+        const strictTarget = request.op === "listCommands" || request.op === "runCommand" ||
+          request.op === "send" || request.op === "stopRun";
+        const rejected = { status: strictTarget || request.op === "subscribe" ? "conflict" : "unavailable" } as const;
         if (request.instanceId !== instanceId || !sameTarget(request, target) || shutdown || fromSignal) return rejected;
         const valid = await pane.validate(target, marker);
-        if ((command || request.op === "send") && valid === undefined) throw new Error("Cannot verify Pi pane");
-        if (!valid || !connected() || shutdown || fromSignal ||
-          ctx.sessionManager.getSessionId() !== sessionId || !pane.foreground(target)) return rejected;
+        if (strictTarget && valid === undefined) throw new Error("Cannot verify Pi pane");
+        if (!valid || !connected() || !liveTarget(ctx)) return rejected;
         if (request.op === "subscribe") {
           return {
             sample: () => liveTarget(ctx) ? chat.draftFrame() : undefined,
@@ -179,11 +184,15 @@ export default function (pi: ExtensionAPI) {
       // Pi's built-in selectors take focus without emitting ui_prompt events.
       // A zero-line widget gives us the public TUI focus query without changing the editor.
       ctx.ui.setWidget("glowkin-chat-focus", (tui) => {
-        editorFocused = () => (tui instanceof TuiMainScreen || tui instanceof TuiAltScreen) &&
-          tui.getFocusedComponent() instanceof CustomEditor && !tui.hasOverlay();
+        focusedEditor = () => {
+          if (!(tui instanceof TuiMainScreen || tui instanceof TuiAltScreen) || tui.hasOverlay()) return;
+          const editor = tui.getFocusedComponent();
+          if (editor instanceof CustomEditor) return editor;
+        };
         return { render: () => [], invalidate() {} };
       }, { placement: "belowEditor" });
       invalidateDraft = chat.invalidate;
+      setRunActive = chat.setRunActive;
       resetHistory = () => {
         previousLeaf = ctx.sessionManager.getLeafId();
         chat.resetHistory();
@@ -225,7 +234,14 @@ export default function (pi: ExtensionAPI) {
     if (typeof event.isError === "boolean") run.state = toolOutcome(event.isError);
     else toolRuns.delete(event.toolCallId);
   });
-  pi.on("agent_end", () => { toolRuns.clear(); });
+  pi.on("turn_start", ({ turnIndex }) => {
+    // Pi restores the normal Escape handler on its agent_start, before the first turn.
+    if (turnIndex === 0) setRunActive?.(true);
+  });
+  pi.on("agent_end", () => {
+    setRunActive?.(false);
+    toolRuns.clear();
+  });
   pi.on("message_start", (event) => {
     if (event.message.role !== "assistant" || !invalidateDraft) return;
     live = undefined;

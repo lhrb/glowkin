@@ -211,6 +211,9 @@ class MainActivity : ComponentActivity() {
         val stopTracking: (() -> Unit)? = if (chosen != null && reviewed != null && !mutating) {
             { connection.stopTrackingSend(chosen, reviewed) }
         } else null
+        val onStop: (() -> Unit)? = pane.stop.run?.let { run ->
+            if (chosen != null && pane.stop.enabled) ({ connection.stopPiRun(chosen, run) }) else null
+        }
         if (chat != null && snapshot != null) {
             val sendable = pane.sendablePiDraft(state)
             val onSend: (() -> Boolean)? = if (chosen != null && sendable != null && !mutating &&
@@ -253,6 +256,8 @@ class MainActivity : ComponentActivity() {
                     onDiscardDraftRecovery = discardRecovery,
                     queued = snapshot.queued,
                     activity = liveSnapshot?.activity,
+                    onStop = onStop,
+                    stop = pane.stop,
                     model = liveSnapshot?.model,
                     toolRuns = liveSnapshot?.toolRuns.orEmpty(),
                     onDraftChange = { before, text ->
@@ -286,6 +291,7 @@ class MainActivity : ComponentActivity() {
             }
         } else AgentEntryStatus(pane.route, state.error, modifier) {
             sessionFeedback()
+            PiStopFeedback(pane.stop)
             if (recovery != null) PiDraftRecovery(recovery, discardRecovery)
             pane.commands?.let { commands ->
                 PiCommandFeedback(commands)

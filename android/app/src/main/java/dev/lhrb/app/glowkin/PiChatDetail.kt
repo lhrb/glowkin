@@ -65,8 +65,11 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.core.view.SoftwareKeyboardControllerCompat
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PiSendNotice
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PiStopView
 import dev.lhrb.app.glowkin.features.connection.domain.PiActivity
 import dev.lhrb.app.glowkin.features.connection.domain.PiNewSessionOutcome
+import dev.lhrb.app.glowkin.features.connection.domain.PiStopOutcome
+import dev.lhrb.app.glowkin.features.connection.domain.PiStopRun
 import dev.lhrb.app.glowkin.features.connection.domain.PiToolRun
 import dev.lhrb.app.glowkin.features.connection.domain.PiToolState
 import dev.lhrb.app.glowkin.features.connection.domain.isValidPiDraft
@@ -120,6 +123,8 @@ internal fun PiChatDetail(
     onNewSession: (() -> Boolean)? = null,
     sessionActionsLocked: Boolean = false,
     sessionFeedback: @Composable () -> Unit = {},
+    stop: PiStopView = PiStopView(),
+    onStop: (() -> Unit)? = null,
 ) {
     val quietSync = pendingDraft && notice == null && draftRecovery == null
     var showSyncHint by remember(quietSync) { mutableStateOf(false) }
@@ -247,7 +252,8 @@ internal fun PiChatDetail(
                 )
                 showSyncHint -> Text("Syncing draft…", style = MaterialTheme.typography.terminalMetadata)
             }
-            if (activity == PiActivity.WORKING) PiWorkingIndicator()
+            if (activity == PiActivity.WORKING) PiWorkingIndicator(stop.run != null, onStop)
+            PiStopFeedback(stop)
             if (queued) {
                 Text("Work queued on PC", style = MaterialTheme.typography.terminalMetadata)
             }
@@ -808,9 +814,10 @@ private fun PiReadOnlyComposerPreview() = PiComposerPreview(draft = "Shared PC d
 @Composable
 private fun PiSendingComposerPreview() = PiComposerPreview(draft = "Check yesterday’s report.", sending = true)
 
-@Preview(name = "Composer · Working and model", widthDp = 400, heightDp = 300)
+@Preview(name = "Composer · Working with Stop", widthDp = 400, heightDp = 300)
 @Composable
 private fun PiWorkingComposerPreview() {
+    var requestingStop by remember { mutableStateOf(false) }
     GlowkinTheme(dynamicColor = false) {
         Surface {
             PiChatDetail(
@@ -825,6 +832,8 @@ private fun PiWorkingComposerPreview() {
                 offersSend = true,
                 sendFeedback = "Send available when Pi is idle.",
                 activity = PiActivity.WORKING,
+                stop = PiStopView(PiStopRun("preview", "0".repeat(32)), enabled = !requestingStop, pending = requestingStop),
+                onStop = if (requestingStop) null else ({ requestingStop = true }),
                 model = "Claude Sonnet 4.6",
                 toolRuns = listOf(PiToolRun("running", "grep", PiToolState.RUNNING)),
             )
@@ -873,14 +882,31 @@ private fun PiComposerPreview(
 }
 
 @Composable
-private fun PiWorkingIndicator() {
-    Row(
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 2.dp)
-        Text("Working…", style = MaterialTheme.typography.terminalMetadata)
+private fun PiWorkingIndicator(offersStop: Boolean, onStop: (() -> Unit)?) {
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 2.dp)
+            Text("Working…", style = MaterialTheme.typography.terminalMetadata)
+        }
+        if (offersStop) {
+            TextButton(onClick = { onStop?.invoke() }, enabled = onStop != null,
+                modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)) { Text("Stop") }
+        }
     }
+}
+
+@Composable
+internal fun PiStopFeedback(stop: PiStopView) {
+    val message = if (stop.pending) "Requesting Stop…" else when (stop.outcome) {
+        PiStopOutcome.INVALID -> "Stop rejected. The request was invalid."
+        PiStopOutcome.DISABLED -> "Stop rejected. The bridge did not allow it."
+        PiStopOutcome.UNSUPPORTED -> "Stop is not supported on this PC."
+        PiStopOutcome.STALE -> "Stop not applied. The chat changed or the run is no longer stoppable."
+        PiStopOutcome.EXITED -> "Stop rejected. The bridge reports that this Pi instance exited."
+        PiStopOutcome.UNCERTAIN -> "Could not confirm whether Pi received Stop. Check the current chat or Pi on the PC."
+        PiStopOutcome.ACCEPTED, null -> return
+    }
+    Text(message, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodyMedium)
 }
 
 @Preview(name = "Tool cards · running, finished, failed", widthDp = 400)
