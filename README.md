@@ -52,6 +52,12 @@ Keep your existing bind and tmux socket arguments. The script also enables the r
 
 When Pi is idle and the shared draft is empty, tap **+ → New session**. This starts a fresh conversation in the same pane without deleting the old session. Tap **Reopen chat** to read the current session after Pi accepts the request. See the [API contract](docs/pi-new-session-api.md).
 
+## Review and commit Git changes from Android
+
+Update Android and the bridge. Start the bridge with `--enable-git-changes`, keeping your existing bind and tmux socket arguments. The flag is off by default and independent of pane input. It lets reachable peers read diffs and create local commits, so enable it only on a trusted network. No Pi extension update is needed.
+
+Open a live Pi chat and tap **Changes**. Review the diffs, select whole files, enter a commit message, and tap **Commit**. The bridge resolves the worktree from the pane on the PC and does not push. See the [API contract](docs/git-changes-api.md).
+
 ## Start Pi through the bridge
 
 Enable `--enable-start-agent` on the PC bridge to allow reachable peers to start Pi. It is off by default and independent of `--enable-pane-input`. Use only on a trusted network: the bridge has no authentication. To opt in without the pane-input flag that `run-server.sh` adds, run the bridge directly:

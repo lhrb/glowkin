@@ -31,6 +31,9 @@ struct Args {
     /// Allow reachable peers to start Pi in eligible project folders.
     #[arg(long)]
     enable_start_agent: bool,
+    /// Allow reachable peers to review diffs and commit in eligible Pi worktrees.
+    #[arg(long)]
+    enable_git_changes: bool,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -65,6 +68,11 @@ async fn main() -> io::Result<()> {
             in eligible project folders."
         );
     }
+    if args.enable_git_changes {
+        eprintln!(
+            "WARNING: Git changes enabled. Any reachable peer can read diffs and create local commits in eligible Pi worktrees."
+        );
+    }
     let listener = TcpListener::bind((args.bind.as_str(), args.port.get())).await?;
     println!("Bridge listening on {}", listener.local_addr()?);
     tokio::select! {
@@ -75,6 +83,7 @@ async fn main() -> io::Result<()> {
             args.enable_pi_commands,
             args.enable_pi_new_session,
             args.enable_start_agent,
+            args.enable_git_changes,
             args.tmux_socket,
         ) => result,
     }

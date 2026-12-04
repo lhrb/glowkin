@@ -269,6 +269,58 @@ impl Tmux {
         parse_pi_chat_marker(output)
     }
 
+    pub(super) async fn git_pane_path(
+        &self,
+        target: &PaneTarget,
+        instance: PiInstanceId<'_>,
+    ) -> Result<PathBuf, PiChatError> {
+        let (_, pane, guard) = pane_window_selection(target);
+        let guard = format!("#{{&&:{guard},#{{==:#{{pane_dead}},0}}}}");
+        // Inspect the exact live pane and read its pane-local marker in one queue.
+        // list-commands prints the cwd without invoking a display-message hook.
+        let format = format!("anchor\t#{{S:#{{W:#{{?{guard},#{{q:pane_current_path}}\t,}}}}}}");
+        let script = format!(
+            "list-commands -F '{format}' show-options\n\
+             if-shell -F '#{{S:#{{W:#{{?{guard},1,}}}}}}' {{\n\
+                 if-shell -F -t '{pane}' '#{{==:#{{after-show-options}},}}' {{\n\
+                     list-commands -F eligible show-options\n\
+                     show-options -pqv -t '{pane}' @glowkin-chat\n\
+                 }}\n\
+             }}\n"
+        );
+        let output = self
+            .run_tmux(&["source-file", "-"], Some(script.as_bytes()))
+            .await
+            .map_err(|_| PiChatError::Uncertain)?;
+        let error = String::from_utf8_lossy(&output.stderr);
+        if !output.status.success()
+            && no_server(&error)
+            && !error.trim_end().ends_with(" (Permission denied)")
+        {
+            return Err(PiChatError::Conflict);
+        }
+        if !output.status.success() || !output.stderr.is_empty() {
+            return Err(PiChatError::Uncertain);
+        }
+        let bytes = output
+            .stdout
+            .strip_prefix(b"anchor\t")
+            .ok_or(PiChatError::Uncertain)?;
+        if bytes == b"\n" {
+            return Err(PiChatError::Conflict);
+        }
+        let (path, tail) = read_quoted_field(bytes).ok_or(PiChatError::Uncertain)?;
+        let active = format!("\neligible\nactive:{}\n", instance.as_str());
+        if tail == b"\n" {
+            return Err(PiChatError::Uncertain);
+        }
+        if tail != active.as_bytes() {
+            return Err(PiChatError::Conflict);
+        }
+        folder_name(&path).ok_or(PiChatError::Unsupported)?;
+        Ok(PathBuf::from(OsStr::from_bytes(&path)))
+    }
+
     pub(super) async fn unread_token(&self, target: &PaneTarget) -> Option<String> {
         let out = self
             .run(&[
@@ -665,7 +717,9 @@ fn parse_inventory_with_metadata(mut bytes: &[u8], with_signals: bool) -> Option
                 .pane_id
                 .as_deref()
                 .and_then(|pane| activities.get(pane).copied().flatten());
-            window.unread = panes.split_ascii_whitespace().any(|pane| unread.contains(pane));
+            window.unread = panes
+                .split_ascii_whitespace()
+                .any(|pane| unread.contains(pane));
         }
     }
     Some(Workspace::Ready(session))
@@ -673,7 +727,10 @@ fn parse_inventory_with_metadata(mut bytes: &[u8], with_signals: bool) -> Option
 
 fn leased_signals(bytes: &[u8]) -> Option<(&str, &str)> {
     // Receiver format: expiry|pane:label|pane=source-and-event|...|+pane_+pane_...
-    let (lease, rest) = std::str::from_utf8(bytes).ok()?.trim_end().split_once('|')?;
+    let (lease, rest) = std::str::from_utf8(bytes)
+        .ok()?
+        .trim_end()
+        .split_once('|')?;
     if !lease.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
@@ -700,7 +757,10 @@ fn valid_pane_id(pane: &str) -> bool {
 
 fn pane_activities(records: &str) -> HashMap<&str, Option<PaneActivity>> {
     let mut activities = HashMap::new();
-    for (pane, label) in records.split('|').filter_map(|record| record.split_once(':')) {
+    for (pane, label) in records
+        .split('|')
+        .filter_map(|record| record.split_once(':'))
+    {
         if !valid_pane_id(pane) {
             continue;
         }

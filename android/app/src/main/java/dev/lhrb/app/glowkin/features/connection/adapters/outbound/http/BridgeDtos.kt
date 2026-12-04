@@ -27,7 +27,28 @@ internal data class PaneRequest(
     val name: String? = null,
     val arguments: String? = null,
     val stopRevision: String? = null,
+    val revision: String? = null,
+    val paths: List<String>? = null,
+    val message: String? = null,
 )
+
+@Serializable
+@JsonIgnoreUnknownKeys
+internal data class GitChangesDto(
+    val worktree: String,
+    val branch: String,
+    val revision: String,
+    val files: List<GitChangedFileDto>,
+) {
+    fun toDomain(): GitChangesSnapshot {
+        if (revision.isEmpty() || files.any { it.path.isEmpty() } || files.distinctBy { it.path }.size != files.size) invalidProtocol()
+        return GitChangesSnapshot(worktree, branch, revision, files.map { GitChangedFile(it.path, it.diffLines) })
+    }
+}
+
+@Serializable
+@JsonIgnoreUnknownKeys
+internal data class GitChangedFileDto(val path: String, val diffLines: List<String>)
 
 @Serializable
 @JsonIgnoreUnknownKeys

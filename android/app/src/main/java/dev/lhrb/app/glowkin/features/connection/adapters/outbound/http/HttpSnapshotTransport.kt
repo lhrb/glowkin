@@ -164,6 +164,27 @@ internal class HttpSnapshotTransport @Inject constructor(private val http: Bridg
             else -> PiStopOutcome.UNCERTAIN
         }
 
+    fun readGitChanges(target: PiChangesTarget): GitChangesRead = try {
+        runBlocking {
+            val response = api.readGitChanges(target.endpoint.workspaceUrl("read-git-changes"), target.request()).discardError()
+            if (response.code() == 200) GitChangesRead.Available(response.body()?.toDomain() ?: invalidProtocol())
+            else GitChangesRead.Failed(gitChangesFailure(response.code()))
+        }
+    } catch (_: IOException) {
+        GitChangesRead.Failed(GitChangesFailure.UNAVAILABLE)
+    } catch (_: SerializationException) {
+        GitChangesRead.Failed(GitChangesFailure.UNAVAILABLE)
+    }
+
+    fun commitGitChanges(target: PiChangesTarget, commit: GitCommit): GitChangesFailure? {
+        val code = mutate {
+            api.commitGitChanges(target.endpoint.workspaceUrl("commit-git-changes"), target.request().copy(
+                revision = commit.revision, paths = commit.paths, message = commit.message,
+            ))
+        }?.code()
+        return if (code == 204) null else gitChangesFailure(code)
+    }
+
     fun newPiSession(endpoint: Endpoint, target: PaneTarget, bridgeRevision: String, instanceId: String): PiNewSessionOutcome =
         piNewSessionOutcome(mutate {
             api.newPiSession(endpoint.workspaceUrl("new-pi-session"), target.request(instanceId).copy(bridgeRevision = bridgeRevision))
@@ -187,6 +208,16 @@ internal class HttpSnapshotTransport @Inject constructor(private val http: Bridg
 private fun Endpoint.workspaceUrl(action: String) = url("v1/workspace/$action")
 private fun Endpoint.url(path: String): HttpUrl = HttpUrl.Builder()
     .scheme("http").host(host).port(port).addPathSegments(path).build()
+
+private fun PiChangesTarget.request() = pane.request(instanceId).copy(bridgeRevision = bridgeRevision)
+
+private fun gitChangesFailure(code: Int?): GitChangesFailure = when (code) {
+    404 -> GitChangesFailure.UNSUPPORTED
+    409 -> GitChangesFailure.STALE
+    400, 403, 415, 422 -> GitChangesFailure.REJECTED
+    413 -> GitChangesFailure.TOO_LARGE
+    else -> GitChangesFailure.UNAVAILABLE
+}
 
 private fun PaneTarget.request(instanceId: String?) = PaneRequest(session.id, session.generation, windowId, paneId, instanceId)
 

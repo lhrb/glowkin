@@ -23,11 +23,11 @@ use tower::{Service, ServiceBuilder};
 
 use super::domain::Snapshot;
 use crate::features::workspace::{
-    CHAT_REQUEST_LIMIT, ChatSnapshot, DraftText, InputError, LiteralText, OpenError, PaneActivity,
-    PaneInput, PaneInputCommand, PaneKey, PaneTarget, PiChatError, PiCommandInvocation,
-    PiInstanceId, ReadError, StopRevision, Target, Tmux, UnreadToken, Workspace, edit_pi_draft,
-    list_pi_commands, new_pi_session, read_pi_chat, run_pi_command, send_pi_draft, stop_pi_run,
-    stream_pi_draft,
+    CHAT_REQUEST_LIMIT, ChatSnapshot, DraftText, GitError, GitTarget, InputError, LiteralText,
+    OpenError, PaneActivity, PaneInput, PaneInputCommand, PaneKey, PaneTarget, PiChatError,
+    PiCommandInvocation, PiInstanceId, ReadError, StopRevision, Target, Tmux, UnreadToken,
+    Workspace, edit_pi_draft, list_pi_commands, new_pi_session, read_pi_chat, run_pi_command,
+    send_pi_draft, stop_pi_run, stream_pi_draft,
 };
 
 const SNAPSHOT_PATH: &str = "/v1/connection/snapshot";
@@ -44,6 +44,8 @@ const STREAM_PI_DRAFT_PATH: &str = "/v1/workspace/stream-pi-draft";
 const LIST_PI_COMMANDS_PATH: &str = "/v1/workspace/list-pi-commands";
 const RUN_PI_COMMAND_PATH: &str = "/v1/workspace/run-pi-command";
 const NEW_PI_SESSION_PATH: &str = "/v1/workspace/new-pi-session";
+const READ_GIT_CHANGES_PATH: &str = "/v1/workspace/read-git-changes";
+const COMMIT_GIT_CHANGES_PATH: &str = "/v1/workspace/commit-git-changes";
 const DRAFT_ACK: &str = "x-glowkin-draft-revision";
 const CHAT_DETAILS: &str = "x-glowkin-chat-details";
 const CHAT_UNREAD: &str = "x-glowkin-pi-unread";
@@ -55,7 +57,7 @@ const TARGET_BODY_LIMIT: usize = 256;
 const INPUT_BODY_LIMIT: usize = 2048;
 const STOP_BODY_LIMIT: usize = 512;
 
-struct BridgeState {
+pub(super) struct BridgeState {
     snapshot: Snapshot,
     tmux: Tmux,
     enable_pane_input: bool,
@@ -63,6 +65,30 @@ struct BridgeState {
     enable_pi_new_session: bool,
     enable_start_agent: bool,
     draft_slots: Arc<Semaphore>,
+    git_slot: Option<Arc<Semaphore>>,
+}
+
+impl BridgeState {
+    pub(super) fn new(
+        snapshot: Snapshot,
+        tmux: Tmux,
+        enable_pane_input: bool,
+        enable_pi_commands: bool,
+        enable_pi_new_session: bool,
+        enable_start_agent: bool,
+        enable_git_changes: bool,
+    ) -> Self {
+        Self {
+            snapshot,
+            tmux,
+            enable_pane_input,
+            enable_pi_commands,
+            enable_pi_new_session,
+            enable_start_agent,
+            draft_slots: Arc::new(Semaphore::new(8)),
+            git_slot: enable_git_changes.then(|| Arc::new(Semaphore::new(1))),
+        }
+    }
 }
 
 fn router(state: BridgeState) -> Router {
@@ -85,29 +111,15 @@ fn router(state: BridgeState) -> Router {
         .route(LIST_PI_COMMANDS_PATH, post(list_commands))
         .route(RUN_PI_COMMAND_PATH, post(run_command))
         .route(NEW_PI_SESSION_PATH, post(new_session))
+        .route(READ_GIT_CHANGES_PATH, post(read_git_changes))
+        .route(COMMIT_GIT_CHANGES_PATH, post(commit_git_changes))
         .with_state(Arc::new(state))
 }
 
-pub(super) async fn serve(
-    listener: TcpListener,
-    snapshot: Snapshot,
-    enable_pane_input: bool,
-    enable_pi_commands: bool,
-    enable_pi_new_session: bool,
-    enable_start_agent: bool,
-    tmux: Tmux,
-) -> io::Result<()> {
+pub(super) async fn serve(listener: TcpListener, state: BridgeState) -> io::Result<()> {
     let app = ServiceBuilder::new()
         .layer(middleware::from_fn(wire_contract))
-        .service(router(BridgeState {
-            snapshot,
-            tmux,
-            enable_pane_input,
-            enable_pi_commands,
-            enable_pi_new_session,
-            enable_start_agent,
-            draft_slots: Arc::new(Semaphore::new(8)),
-        }));
+        .service(router(state));
     // Keep connection-level deadlines and disable keep-alive as before.
     // A successful draft stream alone can outlive the connection deadline.
     let mut http = http1::Builder::new();
@@ -138,7 +150,7 @@ pub(super) async fn serve(
 }
 
 async fn wire_contract(request: Request, next: Next) -> Response {
-    let is_chat = matches!(
+    let no_store = matches!(
         request.uri().path(),
         READ_PI_CHAT_PATH
             | ACK_PI_UNREAD_PATH
@@ -149,6 +161,8 @@ async fn wire_contract(request: Request, next: Next) -> Response {
             | LIST_PI_COMMANDS_PATH
             | RUN_PI_COMMAND_PATH
             | NEW_PI_SESSION_PATH
+            | READ_GIT_CHANGES_PATH
+            | COMMIT_GIT_CHANGES_PATH
     );
     // Axum normally ignores queries for routing and accepts HEAD on GET routes.
     let mut response = if !matches!(
@@ -164,7 +178,7 @@ async fn wire_contract(request: Request, next: Next) -> Response {
     if response.status() == StatusCode::NO_CONTENT {
         response.headers_mut().remove(header::CONTENT_LENGTH);
     }
-    if is_chat {
+    if no_store {
         response.headers_mut().insert(
             header::CACHE_CONTROL,
             header::HeaderValue::from_static("no-store"),
@@ -805,6 +819,109 @@ async fn new_session(State(state): State<Arc<BridgeState>>, request: Request) ->
     result.map_or_else(|status| status, |()| StatusCode::NO_CONTENT)
 }
 
+fn git_error_status(error: GitError) -> StatusCode {
+    match error {
+        GitError::Stale => StatusCode::CONFLICT,
+        GitError::Unusable => StatusCode::UNPROCESSABLE_ENTITY,
+        GitError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+        GitError::Uncertain => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
+async fn read_git_changes(State(state): State<Arc<BridgeState>>, request: Request) -> Response {
+    let Some(slot) = &state.git_slot else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let result = async {
+        let identity = PiTargetRequest::read(request).await?;
+        let (pane, instance) = identity.resolve(&state.snapshot.revision)?;
+        let _permit = slot
+            .try_acquire()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        GitTarget {
+            tmux: &state.tmux,
+            pane,
+            instance,
+            bridge_revision: &state.snapshot.revision,
+        }
+        .read()
+        .await
+        .map_err(git_error_status)
+    }
+    .await;
+    match result {
+        Ok(review) => ([(header::X_CONTENT_TYPE_OPTIONS, "nosniff")], Json(review)).into_response(),
+        Err(status) => status.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CommitGitChangesRequest {
+    session_id: String,
+    generation: String,
+    window_id: String,
+    pane_id: String,
+    instance_id: String,
+    bridge_revision: String,
+    revision: String,
+    paths: Vec<String>,
+    message: String,
+}
+
+async fn commit_git_changes(State(state): State<Arc<BridgeState>>, request: Request) -> StatusCode {
+    let Some(slot) = state.git_slot.clone() else {
+        return StatusCode::NOT_FOUND;
+    };
+    let result = async {
+        let body = read_json_body(request, 128 * 1024).await?;
+        let request: CommitGitChangesRequest =
+            parse_object(&body).ok_or(StatusCode::BAD_REQUEST)?;
+        if request.revision.len() != 64
+            || !request
+                .revision
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let identity = PiTargetRequest {
+            session_id: request.session_id,
+            generation: request.generation,
+            window_id: request.window_id,
+            pane_id: request.pane_id,
+            instance_id: request.instance_id,
+            bridge_revision: request.bridge_revision,
+        };
+        let (pane, _) = identity.resolve(&state.snapshot.revision)?;
+        let _ = DraftText::new(&request.message)
+            .filter(|text| !text.is_blank())
+            .ok_or(StatusCode::BAD_REQUEST)?;
+        let permit = slot
+            .try_acquire_owned()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        // Finish the index/ref operation even if the HTTP connection goes away.
+        tokio::spawn(async move {
+            let _permit = permit;
+            let instance =
+                PiInstanceId::new(&identity.instance_id).ok_or(StatusCode::BAD_REQUEST)?;
+            GitTarget {
+                tmux: &state.tmux,
+                pane,
+                instance,
+                bridge_revision: &state.snapshot.revision,
+            }
+            .commit(&request.revision, &request.paths, &request.message)
+            .await
+            .map_err(git_error_status)
+        })
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    }
+    .await;
+    result.map_or_else(|status| status, |()| StatusCode::NO_CONTENT)
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct StopRunRequest {
@@ -1006,6 +1123,7 @@ mod tests {
                 enable_pi_new_session,
                 enable_start_agent: false,
                 draft_slots: Arc::new(Semaphore::new(8)),
+                git_slot: None,
             }))
     }
 
@@ -1015,6 +1133,43 @@ mod tests {
             .header(header::CONTENT_LENGTH, body.len())
             .body(Body::from(body.to_owned()))
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn git_routes_require_opt_in_and_reject_browser_requests() {
+        let app = |enabled| {
+            router(BridgeState::new(
+                Snapshot {
+                    revision: INSTANCE.into(),
+                },
+                Tmux::new(None),
+                false,
+                false,
+                false,
+                false,
+                enabled,
+            ))
+        };
+        for path in [READ_GIT_CHANGES_PATH, COMMIT_GIT_CHANGES_PATH] {
+            let middleware = || ServiceBuilder::new().layer(middleware::from_fn(wire_contract));
+            let mut off = middleware().service(app(false));
+            let response = off
+                .call(command_post(path, "{}", "application/json"))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            let mut on = middleware().service(app(true));
+            let mut request = command_post(path, "{}", "application/json");
+            request.headers_mut().insert(
+                header::ORIGIN,
+                header::HeaderValue::from_static("http://example.test"),
+            );
+            assert_eq!(
+                on.call(request).await.unwrap().status(),
+                StatusCode::FORBIDDEN
+            );
+        }
     }
 
     #[tokio::test]

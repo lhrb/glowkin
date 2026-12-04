@@ -15,19 +15,20 @@ pub(crate) async fn serve(
     enable_pi_commands: bool,
     enable_pi_new_session: bool,
     enable_start_agent: bool,
+    enable_git_changes: bool,
     tmux_socket: Option<PathBuf>,
 ) -> io::Result<()> {
     let snapshot = domain::Snapshot {
         revision: Uuid::new_v4().simple().to_string(),
     };
-    http::serve(
-        listener,
+    let state = http::BridgeState::new(
         snapshot,
+        Tmux::new(tmux_socket),
         enable_pane_input,
         enable_pi_commands,
         enable_pi_new_session,
         enable_start_agent,
-        Tmux::new(tmux_socket),
-    )
-    .await
+        enable_git_changes,
+    );
+    http::serve(listener, state).await
 }

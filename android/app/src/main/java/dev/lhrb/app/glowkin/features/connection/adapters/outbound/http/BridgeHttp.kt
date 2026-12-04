@@ -40,11 +40,15 @@ private enum class Reply(val mediaType: String, val shape: WireShape? = null, va
     SNAPSHOT(JsonType, WireShape.SNAPSHOT, 64 * 1024),
     CHAT(JsonType, WireShape.CHAT, 256 * 1024),
     COMMANDS(JsonType, WireShape.COMMANDS, 512 * 1024),
+    GIT_CHANGES(JsonType, WireShape.GIT_CHANGES, 2 * 1024 * 1024),
     FEED(NdjsonType),
 }
 
 @Target(AnnotationTarget.FUNCTION)
 private annotation class ReadReply(val value: Reply)
+
+@Target(AnnotationTarget.FUNCTION)
+private annotation class GitOperation
 
 internal interface BridgeApi {
     @GET @ReadReply(Reply.SNAPSHOT)
@@ -70,6 +74,13 @@ internal interface BridgeApi {
 
     @POST
     suspend fun stopPiRun(@Url url: HttpUrl, @Body body: PaneRequest): Response<Unit>
+
+    @POST @GitOperation @ReadReply(Reply.GIT_CHANGES)
+    @Headers("Accept: application/json", "Cache-Control: no-cache, no-store")
+    suspend fun readGitChanges(@Url url: HttpUrl, @Body body: PaneRequest): Response<GitChangesDto>
+
+    @POST @GitOperation
+    suspend fun commitGitChanges(@Url url: HttpUrl, @Body body: PaneRequest): Response<Unit>
 
     @POST
     suspend fun newPiSession(@Url url: HttpUrl, @Body body: PaneRequest): Response<Unit>
@@ -126,8 +137,12 @@ private fun applyWirePolicy(chain: Interceptor.Chain): okhttp3.Response {
         override fun writeTo(sink: BufferedSink) = body.writeTo(sink)
         override fun isOneShot() = true
     }).build()
-    val reply = request.tag(Invocation::class.java)?.method()?.getAnnotation(ReadReply::class.java)?.value
-    val response = chain.proceed(outgoing)
+    val method = request.tag(Invocation::class.java)?.method()
+    val reply = method?.getAnnotation(ReadReply::class.java)?.value
+    val exchange = if (method?.isAnnotationPresent(GitOperation::class.java) == true) {
+        chain.withReadTimeout(10, TimeUnit.SECONDS)
+    } else chain
+    val response = exchange.proceed(outgoing)
     if (reply == null || response.code != 200) {
         response.body.discard()
         if (reply?.shape != null && response.isSuccessful) invalidProtocol()

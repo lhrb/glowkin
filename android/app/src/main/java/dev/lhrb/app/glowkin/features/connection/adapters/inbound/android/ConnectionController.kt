@@ -80,6 +80,7 @@ internal data class PanePreview(
     val chatReopen: PiChatReopen? = null,
     val newSessionOutcome: PiNewSessionOutcome? = null,
     val stop: PiStopView = PiStopView(),
+    val changes: PiGitChanges? = null,
 ) {
     val sessionActionsLocked: Boolean get() = requestingSession || newSessionOutcome?.requiresReopen == true
 
@@ -90,6 +91,15 @@ internal data class PanePreview(
     } == true && draft?.link == DraftLink.LIVE
 
     val offersSend: Boolean get() = supportsLiveSend && chat?.pause == null
+
+    fun liveChangesTarget(state: ConnectionState): PiChangesTarget? {
+        val chosen = selection ?: return null
+        val chat = chat ?: return null
+        val instance = chat.instanceId ?: return null
+        if (sessionActionsLocked || chat.pause != null || chat.snapshot?.instanceId != instance ||
+            !chosen.confirmsCommandRoute(state, instance)) return null
+        return PiChangesTarget(chosen.endpoint, chosen.target, chosen.revision, instance)
+    }
 
     fun sendablePiDraft(state: ConnectionState): PiSendDraft? {
         if (!offersSend || state.needsReconciliation || selection?.matches(state) != true) return null
@@ -140,6 +150,7 @@ internal class ConnectionController @Inject constructor(
     private val network = Semaphore(1)
     @Volatile private var selection: PaneSelection? = null
     @Volatile private var preview = PanePreview() // Worker only reads the immutable draft view for New session.
+    private var gitChanges: PiGitChanges? = null
     private var newSessionRequest: PiNewSessionTransition? = null
     private val feedWorker = Executors.newSingleThreadExecutor()
     private val editWorker = Executors.newSingleThreadExecutor()
@@ -262,6 +273,7 @@ internal class ConnectionController @Inject constructor(
             if (seenSend?.conversation?.let(::isSamePane) == true) seenSend = null
             chosen.sessionChange.reopenStatus = PiChatReopen.READING
         }
+        gitChanges = null
         selection = chosen
         preview = PanePreview(chosen, chosen.route)
         render(shown, null, mutating, preview)
@@ -282,6 +294,7 @@ internal class ConnectionController @Inject constructor(
     fun clearPane() {
         preview.commands?.invalidateRoute()
         stopDraftFeed()
+        gitChanges = null
         selection = null
         preview = PanePreview()
     }
@@ -469,6 +482,72 @@ internal class ConnectionController @Inject constructor(
             }
         }
         return true
+    }
+
+    fun refreshGitChanges(target: PiChangesTarget) {
+        val chosen = liveChangesRoute(target) ?: return
+        val current = gitChanges ?: PiGitChanges(target)
+        if (current.target != target || current.request != null) return
+        val pending = current.refreshing()
+        runGitChangesRequest(chosen, pending) { canDispatch ->
+            var read: GitChangesRead = GitChangesRead.Failed(GitChangesFailure.UNAVAILABLE)
+            readWhenIdle { if (canDispatch()) read = transport.readGitChanges(target) }
+            pending.afterRefresh(read)
+        }
+    }
+
+    fun selectGitPaths(target: PiChangesTarget, shown: GitChangesSnapshot, paths: Set<String>) {
+        if (liveChangesRoute(target) == null) return
+        val current = gitChanges?.takeIf { it.target == target } ?: return
+        gitChanges = current.select(shown, paths)
+        display(useCase!!.state)
+    }
+
+    fun editGitMessage(target: PiChangesTarget, message: String) {
+        val current = gitChanges?.takeIf { it.target == target && it.request == null } ?: return
+        if (liveChangesRoute(target) == null) return
+        gitChanges = current.copy(message = message)
+        display(useCase!!.state)
+    }
+
+    fun commitGitChanges(target: PiChangesTarget, shown: GitChangesSnapshot) {
+        val chosen = liveChangesRoute(target) ?: return
+        val commit = gitChanges?.takeIf { it.target == target }?.commit(shown) ?: return
+        val pending = gitChanges!!.committing()
+        runGitChangesRequest(chosen, pending) { canDispatch ->
+            var failure: GitChangesFailure? = GitChangesFailure.STALE
+            readWhenIdle { if (canDispatch()) failure = transport.commitGitChanges(target, commit) }
+            pending.afterCommit(failure)
+        }
+    }
+
+    private fun liveChangesRoute(target: PiChangesTarget): PaneSelection? {
+        val current = useCase?.state ?: return null
+        val chosen = selection ?: return null
+        if (!foreground || !wanted || sessionActionsLocked(chosen) || preview.liveChangesTarget(current) != target) return null
+        return chosen
+    }
+
+    private fun runGitChangesRequest(
+        chosen: PaneSelection,
+        pending: PiGitChanges,
+        execute: (() -> Boolean) -> PiGitChanges,
+    ) {
+        val token = epoch
+        val target = pending.target
+        gitChanges = pending
+        display(useCase!!.state)
+        worker.execute {
+            val result = execute {
+                token == epoch && selection === chosen && chosen.confirmsCommandRoute(useCase!!.state, target.instanceId)
+            }
+            main.post {
+                if (gitChanges !== pending) return@post
+                gitChanges = result
+                if (foreground) display(useCase!!.state)
+                if (result.committed && pending.request == GitChangesRequest.COMMIT) refreshGitChanges(target)
+            }
+        }
     }
 
     fun stopPiRun(chosen: PaneSelection, shown: PiStopRun) {
@@ -787,10 +866,17 @@ internal class ConnectionController @Inject constructor(
         val commands = conversation?.let(::commandComposer) ?: pane.commands.takeIf { pane.route == PiPaneRoute.Exited }
         if (pane.commands !== commands) preview = pane.copy(commands = commands)
         val change = pane.selection?.sessionChange
+        val changes = gitChanges?.takeIf { changes ->
+            val target = changes.target
+            pane.selection?.let { it.endpoint == target.endpoint && it.target == target.pane && it.revision == target.bridgeRevision } == true &&
+                pane.chat?.instanceId == target.instanceId && change?.outcome?.requiresReopen != true &&
+                (state.status != ConnectionStatus.CONNECTED || (state.snapshot?.revision == target.bridgeRevision && state.canRead(target.pane)))
+        }
+        gitChanges = changes
         val stop = pane.selection?.let { stopRequests.view(it, state, pane.chat, sessionActionsLocked(it)) }
         listener?.invoke(state, error, busy, pane.copy(commands = commands, sending = pane.selection != null && pane.selection === sendingPane,
             sendNotice = sendNotice, requestingSession = change != null && change === newSessionRequest,
-            chatReopen = change?.reopenStatus, newSessionOutcome = change?.outcome, stop = stop ?: PiStopView()))
+            chatReopen = change?.reopenStatus, newSessionOutcome = change?.outcome, stop = stop ?: PiStopView(), changes = changes))
     }
 
     private fun display(state: ConnectionState, error: String? = null) {

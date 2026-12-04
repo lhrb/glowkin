@@ -1,3 +1,8 @@
+#[path = "adapters/outbound/git.rs"]
+mod git;
+mod git_changes;
+
+pub(crate) use git_changes::{GitError, GitTarget};
 mod pi_chat;
 #[path = "adapters/outbound/pi_chat_socket.rs"]
 mod pi_chat_socket;

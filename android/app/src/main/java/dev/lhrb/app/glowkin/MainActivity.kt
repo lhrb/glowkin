@@ -2,6 +2,7 @@ package dev.lhrb.app.glowkin
 
 import android.os.Bundle
 import android.view.WindowManager
+import androidx.activity.compose.BackHandler
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -15,6 +16,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
@@ -185,7 +187,67 @@ class MainActivity : ComponentActivity() {
                 // A restored key cannot authorize attaching to whatever is now running in this pane.
                 AgentEntryStatus(null, state.error, modifier, selectionLost = true) {}
             } else {
-                PaneContent(pane, modifier)
+                PaneTabs(pane, modifier)
+            }
+        }
+    }
+
+    @Composable
+    private fun PaneTabs(pane: PanePreview, modifier: Modifier) {
+        val target = pane.liveChangesTarget(state)
+        val changes = pane.changes
+        val view = LocalView.current
+        key(pane.selection, pane.chat?.instanceId) {
+            var showChanges by remember { mutableStateOf(false) }
+            var selectedPath by remember(changes?.snapshot, target) { mutableStateOf<String?>(null) }
+            val chatState = rememberSaveableStateHolder()
+            val needsRead = changes == null || (changes.committed && changes.snapshot == null &&
+                changes.request == null && changes.readFailure == null)
+            LaunchedEffect(showChanges, target, needsRead) {
+                if (showChanges && target != null && needsRead) connection.refreshGitChanges(target)
+            }
+            fun showChat() {
+                SoftwareKeyboardControllerCompat(view).hide()
+                selectedPath = null
+                showChanges = false
+            }
+            BackHandler(enabled = showChanges) {
+                if (selectedPath != null) selectedPath = null else showChat()
+            }
+            Column(modifier.fillMaxSize()) {
+                if (target != null || showChanges) {
+                    PiChangesTabs(showChanges, changes?.snapshot?.files?.size?.takeIf { target != null }, ::showChat) {
+                        if (showChanges) {
+                            selectedPath = null
+                        } else if (target != null) {
+                            SoftwareKeyboardControllerCompat(view).hide()
+                            showChanges = true
+                        }
+                    }
+                }
+                if (!showChanges) {
+                    chatState.SaveableStateProvider("chat") { PaneContent(pane, Modifier.weight(1f)) }
+                } else {
+                    val snapshot = changes?.snapshot
+                    LivePiChanges(
+                        changes = changes,
+                        live = target != null,
+                        selectedPath = selectedPath,
+                        onSelectFile = { selectedPath = it },
+                        onSelectPaths = { paths ->
+                            if (target != null && snapshot != null) connection.selectGitPaths(target, snapshot, paths)
+                        },
+                        onMessage = { if (target != null) connection.editGitMessage(target, it) },
+                        onRefresh = { if (target != null) connection.refreshGitChanges(target) },
+                        onCommit = {
+                            if (target != null && snapshot != null) {
+                                SoftwareKeyboardControllerCompat(view).hide()
+                                connection.commitGitChanges(target, snapshot)
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
             }
         }
     }
