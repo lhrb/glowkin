@@ -99,7 +99,6 @@ private class DraftEditor(context: Context) : EditText(context) {
 
     init {
         importantForAutofill = IMPORTANT_FOR_AUTOFILL_NO
-        // FLAG_SECURE blocks window capture; the per-view Content Capture switch starts at API 30.
         if (Build.VERSION.SDK_INT >= 30) importantForContentCapture = IMPORTANT_FOR_CONTENT_CAPTURE_NO
         isSaveEnabled = false
         // Block changes to the editable buffer without restarting the keyboard during routine sync.

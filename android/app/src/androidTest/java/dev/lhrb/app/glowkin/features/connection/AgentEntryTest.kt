@@ -6,7 +6,6 @@ import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.View
 import android.view.ViewGroup
-import android.view.WindowManager
 import android.widget.EditText
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
@@ -47,7 +46,6 @@ class AgentEntryTest {
         server.piChat = chat("Old draft", messages = listOf(chatUser("one", "Old conversation")))
         click("Pane A")
         awaitText("Old conversation")
-        activity.onActivity { assertTrue(it.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0) }
         server.chatStatus = "503 Unavailable"
         awaitText("Pi conversation unavailable", substring = true)
         assertChatTarget(server.lastChatRead!!, "%1", "pi")

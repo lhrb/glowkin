@@ -1,7 +1,6 @@
 package dev.lhrb.app.glowkin
 
 import android.os.Bundle
-import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -48,7 +47,6 @@ class MainActivity : ComponentActivity() {
     private var storageError by mutableStateOf<String?>(null)
     private var mutating by mutableStateOf(false)
     private var preview by mutableStateOf(PanePreview())
-    private var previewProtected = false
     private var recovering by mutableStateOf(true)
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -418,11 +416,6 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun renderConnection(current: ConnectionState, error: String?, busy: Boolean, pane: PanePreview) {
-        if (pane.selection != null && !previewProtected) {
-            // Protect chat and drafts before the first read reaches composition.
-            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-            previewProtected = true
-        }
         state = current
         storageError = error
         mutating = busy
