@@ -1,9 +1,11 @@
 import { randomBytes } from "node:crypto";
+import type { SubagentSnapshot, Work } from "./activity.ts";
 
 export const REQUEST_LIMIT = 128 * 1024;
 export const RESPONSE_LIMIT = 256 * 1024;
 const DRAFT_LIMIT = 16 * 1024;
 const HISTORY_LIMIT = 64;
+const OUTCOME_ONLY_LIMIT = 6;
 const TEXT_LIMIT = 12 * 1024; // UTF-16 code units, before the wire byte limit.
 const INVALID_DRAFT = /[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029\p{Cs}]/u;
 
@@ -15,7 +17,7 @@ export interface Target {
 }
 
 export type Request = Target & { instanceId: string } & (
-  | { op: "read"; includeSend?: true; includeDetails?: true; includeSignalSource?: true; includeStop?: true }
+  | { op: "read"; includeSend?: true; includeDetails?: true; includeSignalSource?: true; includeStop?: true; includeActivity?: true }
   | { op: "subscribe" }
   | ({ op: "edit"; includeRevision?: true } & DraftMutation)
   | ({ op: "send" } & DraftMutation)
@@ -37,6 +39,7 @@ export interface Message {
   tool?: string;
   textComplete?: false;
   toolState?: Exclude<ToolState, "running">;
+  outcome?: "limit" | "error" | "aborted" | "truncated";
 }
 
 export type ToolState = "running" | "finished" | "failed";
@@ -71,6 +74,7 @@ export type Reply = { status: "ok"; draftRevision: string } | { status: "ok" | "
   model?: string;
   toolRuns?: ToolRun[];
   signalSource?: string;
+  work?: Work;
 };
 
 export const INSTANCE_ID = /^[a-f0-9]{32}$/;
@@ -113,6 +117,7 @@ export function parseRequest(line: Uint8Array): Request | undefined {
         ...(value.includeDetails === true ? { includeDetails: true } : {}),
         ...(value.includeSignalSource === true ? { includeSignalSource: true } : {}),
         ...(value.includeStop === true ? { includeStop: true } : {}),
+        ...(value.includeActivity === true ? { includeActivity: true } : {}),
       };
     }
     if (value.op === "subscribe") return { ...target, op: "subscribe" };
@@ -151,8 +156,9 @@ export interface ChatPort {
   send(text: string): void;
   activity(): Activity;
   queued(): boolean;
-  history(includeSend: boolean, includeDetails: boolean): Iterable<Message>; // Newest first.
-  subagents(): string[] | null;
+  history(includeSend: boolean, includeDetails: boolean, includeActivity: boolean): Iterable<Message>; // Newest first.
+  subagents(includeActivity: boolean): SubagentSnapshot;
+  work?(): Omit<Work, "subagents">;
   details?(): { model?: string; toolRuns?: ToolRun[] };
   signalSource?(): string | undefined;
   getStopHandler?(): (() => void) | undefined;
@@ -290,43 +296,72 @@ export function createChat(instanceId: string, target: Target, pi: ChatPort) {
 
     const includeSend = request.includeSend === true;
     const includeDetails = request.includeDetails === true;
+    const includeActivity = request.includeActivity === true;
+    const { running, progress } = pi.subagents(includeActivity);
     const reply: Extract<Reply, { messages: Message[] }> = {
       status: "ok", instanceId, draftRevision, draft, activity,
       ...(includeSend ? { sendEpoch } : {}),
       ...(request.includeStop && activity === "working" && stopRevision && pi.getStopHandler?.() ? { stopRevision } : {}),
-      queued: pi.queued(), subagents: pi.subagents(), messages: [],
+      queued: pi.queued(), subagents: running, messages: [],
     };
     // Leave room for the bridge's HTTP-only capability on opted-in reads.
     const httpOverhead = includeSend ? Buffer.byteLength(',"inputEnabled":false') : 0;
     let remaining = RESPONSE_LIMIT - Buffer.byteLength(JSON.stringify(reply)) - httpOverhead - 1;
-    const outcomes: [Message, NonNullable<Message["toolState"]>][] = [];
-    for (const message of pi.history(includeSend, includeDetails)) {
-      const { toolState, ...plain } = message;
-      const bytes = Buffer.byteLength(JSON.stringify(plain)) + 1;
-      if (bytes > remaining) break;
+    function spend(bytes: number): boolean {
+      if (bytes > remaining) return false;
       remaining -= bytes;
+      return true;
+    }
+    const toolStates: [Message, NonNullable<Message["toolState"]>][] = [];
+    const outcomes: [Message, NonNullable<Message["outcome"]>][] = [];
+    const outcomeOnly: { index: number; message: Message }[] = [];
+    for (const message of pi.history(includeSend, includeDetails, includeActivity)) {
+      const { toolState, outcome, ...plain } = message;
+      const assistantOutcome = plain.role === "assistant" ? outcome : undefined;
+      if (assistantOutcome && !plain.text) {
+        if (includeActivity && outcomeOnly.length < OUTCOME_ONLY_LIMIT) {
+          outcomeOnly.push({ index: reply.messages.length, message: { ...plain, outcome: assistantOutcome } });
+        }
+        continue;
+      }
+      if (!spend(Buffer.byteLength(JSON.stringify(plain)) + 1)) break;
       reply.messages.push(plain);
-      if (includeDetails && toolState) outcomes.push([plain, toolState]);
+      if (includeDetails && toolState) toolStates.push([plain, toolState]);
+      if (includeActivity && assistantOutcome) outcomes.push([plain, assistantOutcome]);
       if (reply.messages.length === HISTORY_LIMIT) break;
     }
-    // Optional chrome must not displace messages that can confirm a send.
-    const details = includeDetails ? pi.details?.() : undefined;
-    if (details) {
-      const bytes = Buffer.byteLength(JSON.stringify(details)) - 1;
-      if (bytes <= remaining) {
-        remaining -= bytes;
-        Object.assign(reply, details);
+
+    const includeSignalSource = request.includeSignalSource === true;
+    function addSignalSource() {
+      const signalSource = includeSignalSource ? pi.signalSource?.() : undefined;
+      if (signalSource && INSTANCE_ID.test(signalSource) &&
+        spend(Buffer.byteLength(JSON.stringify({ signalSource })) - 1)) reply.signalSource = signalSource;
+    }
+    if (includeActivity) {
+      addSignalSource();
+      // Insert only after reserving the legacy selection, in newest-first order.
+      let added = 0;
+      for (const { index, message } of outcomeOnly) {
+        if (!spend(Buffer.byteLength(JSON.stringify(message)) + 1)) continue;
+        reply.messages.splice(index + added++, 0, message);
+      }
+      for (const [message, outcome] of outcomes) {
+        if (spend(Buffer.byteLength(JSON.stringify({ outcome })) - 1)) message.outcome = outcome;
       }
     }
-    for (const [message, toolState] of outcomes) {
-      const bytes = Buffer.byteLength(JSON.stringify({ toolState })) - 1;
-      if (bytes > remaining) break;
-      remaining -= bytes;
+    // Optional chrome must not displace send evidence or negotiated outcomes.
+    const details = includeDetails ? pi.details?.() : undefined;
+    if (details && spend(Buffer.byteLength(JSON.stringify(details)) - 1)) Object.assign(reply, details);
+    for (const [message, toolState] of toolStates) {
+      if (!spend(Buffer.byteLength(JSON.stringify({ toolState })) - 1)) break;
       message.toolState = toolState;
     }
-    const signalSource = request.includeSignalSource ? pi.signalSource?.() : undefined;
-    if (signalSource && INSTANCE_ID.test(signalSource) &&
-      Buffer.byteLength(JSON.stringify({ signalSource })) - 1 <= remaining) reply.signalSource = signalSource;
+    if (includeActivity) {
+      const work = { ...pi.work?.(), ...(progress === undefined ? {} : { subagents: progress }) };
+      if (Object.keys(work).length && spend(Buffer.byteLength(JSON.stringify({ work })) - 1)) reply.work = work;
+    } else {
+      addSignalSource();
+    }
     reply.messages.reverse();
     return reply;
   }
@@ -342,9 +377,10 @@ export function boundedText(text: string, limit = TEXT_LIMIT): string {
 
 export function toMessage(
   id: string,
-  message: { role: string; content?: unknown; toolName?: string; isError?: boolean },
+  message: { role: string; content?: unknown; toolName?: string; isError?: boolean; stopReason?: string; errorMessage?: string },
   includeSend = false,
   includeDetails = false,
+  includeActivity = false,
 ): Message | undefined {
   const role = message.role === "toolResult" ? "tool" : message.role;
   if (role !== "user" && role !== "assistant" && role !== "tool") return;
@@ -371,13 +407,23 @@ export function toMessage(
       if (text.length > limit || (!confirmable && text.length === limit)) break;
     }
   }
-  if (!text && role !== "tool") return;
+  const outcome = includeActivity && role === "assistant" ? assistantOutcome(message.stopReason, message.errorMessage) : undefined;
+  if (!text && role !== "tool" && !outcome) return;
   if (role === "tool") {
     const toolState = includeDetails && message.role === "toolResult" && typeof message.isError === "boolean"
       ? toolOutcome(message.isError) : undefined;
     return { id, role, text, tool: boundedText(message.toolName ?? "", 128), ...(toolState ? { toolState } : {}) };
   }
-  return incomplete ? { id, role, text, textComplete: false } : { id, role, text };
+  return { id, role, text, ...(incomplete ? { textComplete: false } : {}), ...(outcome ? { outcome } : {}) };
+}
+
+function assistantOutcome(stopReason?: string, errorMessage?: string): Message["outcome"] {
+  if (stopReason === "aborted") return "aborted";
+  if (stopReason === "length") return "truncated";
+  if (stopReason === "error") {
+    const limit = /quota|usage[_ -]?limit|usage_not_included|rate[_ -]?limit|too many requests|resource[_ -]exhausted|\b429\b/i;
+    return errorMessage && limit.test(errorMessage) ? "limit" : "error";
+  }
 }
 
 export function toolOutcome(isError: boolean): Exclude<ToolState, "running"> {

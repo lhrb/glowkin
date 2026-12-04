@@ -34,6 +34,10 @@ The script also enables pane input, which commands require. Keep your existing b
 
 In an open chat, type `/` or tap **+ → Commands**. Select a prompt or skill, add optional arguments, and tap **Send**. This does not change the shared PC draft. See the [API contract](docs/pi-commands-api.md).
 
+## See live Pi activity in Android chat
+
+Update Android, the bridge, and the `pi-chat` extension. No new bridge flag is required. Chat shows Pi’s current tool, delegated tasks and their progress, and response failures such as usage limits. See the [API contract](docs/pi-chat-activity-api.md).
+
 ## Stop a Pi run from chat
 
 Update Android, the bridge, and the `pi-chat` extension. Start the bridge as usual with pane input enabled (`run-server.sh` enables it by default). Keep your existing bind and tmux socket arguments. Enable pane input only on a trusted network.

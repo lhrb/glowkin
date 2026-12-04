@@ -48,6 +48,7 @@ const READ_GIT_CHANGES_PATH: &str = "/v1/workspace/read-git-changes";
 const COMMIT_GIT_CHANGES_PATH: &str = "/v1/workspace/commit-git-changes";
 const DRAFT_ACK: &str = "x-glowkin-draft-revision";
 const CHAT_DETAILS: &str = "x-glowkin-chat-details";
+const CHAT_ACTIVITY: &str = "x-glowkin-chat-activity";
 const CHAT_UNREAD: &str = "x-glowkin-pi-unread";
 const CHAT_STOP: &str = "x-glowkin-pi-stop";
 const NDJSON: &str = "application/x-ndjson";
@@ -604,6 +605,9 @@ async fn read_chat(
     let include_stop = input_enabled
         && stop_headers.next().is_some_and(|value| value == "1")
         && stop_headers.next().is_none();
+    let mut activity_headers = request.headers().get_all(CHAT_ACTIVITY).iter();
+    let include_activity = activity_headers.next().is_some_and(|value| value == "1")
+        && activity_headers.next().is_none();
     let body = read_json_body(request, TARGET_BODY_LIMIT).await?;
     let request: ReadChatRequest = parse_object(&body).ok_or(StatusCode::BAD_REQUEST)?;
     let target = pane_target(
@@ -624,6 +628,7 @@ async fn read_chat(
         include_details,
         opening,
         include_stop,
+        include_activity,
     )
     .await
     .map_err(chat_error_status)
@@ -1454,14 +1459,21 @@ mod tests {
             "instanceId": "0123456789abcdef0123456789abcdef", "draftRevision": "1", "draft": "π",
             "messages": [], "subagents": null, "activity": "idle", "queued": false,
         });
-        let snapshot = serde_json::from_value(body.clone()).unwrap();
-        let response = chat_response(snapshot, false);
-        assert_eq!(response.status(), StatusCode::OK);
-        let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
-        let actual: Value = serde_json::from_slice(&bytes).unwrap();
-        let mut expected = body;
-        expected["inputEnabled"] = json!(false);
-        assert_eq!(actual, expected);
+        let mut with_activity = body.clone();
+        with_activity["work"] = json!({"subagents": []});
+        with_activity["messages"] = json!([
+            {"id":"1","role":"assistant","text":"","outcome":"limit"},
+        ]);
+        for body in [body, with_activity] {
+            let snapshot = serde_json::from_value(body.clone()).unwrap();
+            let response = chat_response(snapshot, false);
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
+            let actual: Value = serde_json::from_slice(&bytes).unwrap();
+            let mut expected = body;
+            expected["inputEnabled"] = json!(false);
+            assert_eq!(actual, expected);
+        }
     }
 
     #[test]

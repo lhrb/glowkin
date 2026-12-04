@@ -30,7 +30,7 @@ function fixture() {
     activity: () => activity,
     queued: () => queued,
     history: () => messages,
-    subagents: () => null,
+    subagents: () => ({ running: null }),
   });
   const read = (includeSend?: true) => {
     const reply = chat.handle({ ...request, includeSend });

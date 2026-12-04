@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     fs::{self, Metadata},
     io,
     os::unix::fs::{FileTypeExt, MetadataExt},
@@ -12,6 +13,7 @@ use tokio::{
     net::UnixStream,
     time::timeout,
 };
+use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
 use super::{
     PaneTarget,
@@ -48,6 +50,8 @@ enum Operation<'a> {
         include_signal_source: bool,
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         include_stop: bool,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        include_activity: bool,
     },
     Subscribe,
     Edit {
@@ -106,6 +110,12 @@ pub(crate) struct ChatSnapshot {
     model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_runs: Option<Vec<ToolRun>>,
+    #[serde(
+        default,
+        deserialize_with = "omittable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    work: Option<Work>,
     #[serde(skip_serializing)]
     pub(super) signal_source: Option<String>,
 }
@@ -130,6 +140,153 @@ struct ChatMessage {
     text_complete: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_state: Option<ToolState>,
+    #[serde(
+        default,
+        deserialize_with = "omittable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    outcome: Option<Outcome>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Outcome {
+    Limit,
+    Error,
+    Aborted,
+    Truncated,
+}
+
+fn omittable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    decoder: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(decoder).map(Some)
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Work {
+    #[serde(
+        default,
+        deserialize_with = "omittable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    tool: Option<WorkTool>,
+    #[serde(
+        default,
+        deserialize_with = "omittable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    prompt_title: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "omittable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    subagents: Option<Vec<WorkSubagent>>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct WorkTool {
+    name: String,
+    #[serde(
+        default,
+        deserialize_with = "omittable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    target: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WorkSubagent {
+    id: String,
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(
+        default,
+        deserialize_with = "omittable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    task: Option<String>,
+    state: SubagentState,
+    #[serde(
+        default,
+        deserialize_with = "omittable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    tool_uses: Option<u32>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum SubagentState {
+    Queued,
+    Running,
+    Completed,
+    Stopped,
+    Failed,
+}
+
+impl Work {
+    fn is_valid(&self) -> bool {
+        self.tool.as_ref().is_none_or(WorkTool::is_valid)
+            && self
+                .prompt_title
+                .as_deref()
+                .is_none_or(|title| valid_label(title, 128))
+            && self.subagents.as_deref().is_none_or(|rows| {
+                let mut ids = HashSet::new();
+                let mut seen_terminal = false;
+                rows.len() <= 12
+                    && rows.iter().all(|row| {
+                        let active =
+                            matches!(row.state, SubagentState::Queued | SubagentState::Running);
+                        if active && seen_terminal {
+                            return false;
+                        }
+                        seen_terminal |= !active;
+                        ids.insert(row.id.as_str())
+                            && valid_label(&row.id, 128)
+                            && valid_label(&row.kind, 128)
+                            && row
+                                .task
+                                .as_deref()
+                                .is_none_or(|task| valid_label(task, 160))
+                            && row.tool_uses.is_none_or(|uses| uses <= 1_000_000)
+                    })
+            })
+    }
+}
+
+impl WorkTool {
+    fn is_valid(&self) -> bool {
+        valid_label(&self.name, 128)
+            && self.target.as_deref().is_none_or(|target| {
+                matches!(self.name.as_str(), "read" | "write" | "edit")
+                    && !matches!(target, "" | "." | "..")
+                    && target.len() <= 128
+                    && target.trim() == target
+                    && target.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b' ' | b'-')
+                    })
+            })
+    }
+}
+
+fn valid_label(value: &str, max_len: usize) -> bool {
+    value.encode_utf16().count() <= max_len
+        && !value.chars().any(|ch| {
+            matches!(
+                ch.general_category(),
+                GeneralCategory::Control
+                    | GeneralCategory::Format
+                    | GeneralCategory::Surrogate
+                    | GeneralCategory::LineSeparator
+                    | GeneralCategory::ParagraphSeparator
+            )
+        })
 }
 
 #[derive(Deserialize, Serialize)]
@@ -344,6 +501,7 @@ pub(super) async fn read(
     include_details: bool,
     include_signal_source: bool,
     include_stop: bool,
+    include_activity: bool,
 ) -> Result<ChatSnapshot, PiChatError> {
     let reply: ReadReply = exchange(
         target,
@@ -353,10 +511,11 @@ pub(super) async fn read(
             include_details,
             include_signal_source,
             include_stop,
+            include_activity,
         },
     )
     .await?;
-    reply.into_snapshot(instance, include_details, include_stop)
+    reply.into_snapshot(instance, include_details, include_stop, include_activity)
 }
 
 impl ReadReply {
@@ -365,6 +524,7 @@ impl ReadReply {
         instance: PiInstanceId<'_>,
         include_details: bool,
         include_stop: bool,
+        include_activity: bool,
     ) -> Result<ChatSnapshot, PiChatError> {
         let Self::Ok(mut snapshot) = self;
         if !include_details {
@@ -376,6 +536,22 @@ impl ReadReply {
         }
         if !include_stop {
             snapshot.stop_revision = None;
+        }
+        if include_activity {
+            if snapshot.work.as_ref().is_some_and(|work| !work.is_valid())
+                || snapshot.messages.iter().any(|message| {
+                    message.outcome.is_some() && !matches!(message.role, Role::Assistant)
+                })
+            {
+                return Err(PiChatError::Uncertain);
+            }
+        } else {
+            snapshot.work = None;
+            snapshot.messages.retain_mut(|message| {
+                !(message.outcome.take().is_some()
+                    && matches!(message.role, Role::Assistant)
+                    && message.text.is_empty())
+            });
         }
         if snapshot.instance_id != instance.as_str()
             || snapshot
@@ -917,6 +1093,7 @@ mod tests {
             include_details: false,
             include_signal_source: false,
             include_stop: false,
+            include_activity: false,
         });
         let (result, seen) = timeout(DEADLINE, async {
             tokio::join!(
@@ -966,6 +1143,7 @@ mod tests {
                 include_details: false,
                 include_signal_source: false,
                 include_stop,
+                include_activity: false,
             });
             let (result, seen) = timeout(DEADLINE, async {
                 tokio::join!(
@@ -980,7 +1158,7 @@ mod tests {
                 include_stop.then_some(&Value::Bool(true))
             );
             let result =
-                result.and_then(|reply| reply.into_snapshot(instance, false, include_stop));
+                result.and_then(|reply| reply.into_snapshot(instance, false, include_stop, false));
             if valid {
                 let mut expected = reply;
                 let fields = expected.as_object_mut().unwrap();
@@ -992,6 +1170,154 @@ mod tests {
             } else {
                 assert_eq!(result.err(), Some(PiChatError::Uncertain));
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn negotiates_activity_without_changing_legacy_chat_reads() {
+        let legacy = json!({
+            "instanceId": ID, "draftRevision": "13", "sendEpoch": ID, "draft": null,
+            "messages": [
+                {"id":"1","role":"user","text":"prompt","textComplete":false},
+                {"id":"2","role":"assistant","text":"partial answer"},
+                {"id":"3","role":"tool","text":"","tool":"read","toolState":"finished"},
+            ],
+            "subagents": ["legacy"], "activity": "working", "queued": false, "model":"model",
+        });
+        let mut current = legacy.clone();
+        current["work"] = json!({
+            "tool":{"name":"read","target":"data.txt"}, "promptTitle":"Choose an option",
+            "subagents":[
+                {"id":"q","type":"reviewer","state":"queued"},
+                {"id":"r","type":"worker","state":"running","task":"😀".repeat(80),"toolUses":1_000_000},
+                {"id":"d","type":"reviewer","state":"completed","toolUses":0},
+                {"id":"s","type":"reviewer","state":"stopped"},
+                {"id":"f","type":"reviewer","state":"failed"},
+            ],
+        });
+        current["messages"][1]["outcome"] = json!("truncated");
+        for (index, outcome) in ["limit", "error", "aborted"].into_iter().enumerate() {
+            current["messages"].as_array_mut().unwrap().insert(index + 2, json!({
+                "id": format!("outcome-{index}"), "role":"assistant", "text":"", "outcome":outcome,
+            }));
+        }
+        let mut empty_agents = legacy.clone();
+        empty_agents["work"] = json!({"subagents":[]});
+        let mut unavailable_agents = legacy.clone();
+        unavailable_agents["work"] = json!({"tool":{"name":"bash"}});
+        let instance = PiInstanceId::new(ID).unwrap();
+        for (include_activity, snapshot, expected) in [
+            (true, &current, &current),
+            (true, &empty_agents, &empty_agents),
+            (true, &unavailable_agents, &unavailable_agents),
+            (true, &legacy, &legacy),   // An old extension ignores the flag.
+            (false, &current, &legacy), // A nonconforming extension provides it anyway.
+            (false, &legacy, &legacy),
+        ] {
+            let fixture = Fixture::new();
+            let mut reply = snapshot.clone();
+            reply["status"] = json!("ok");
+            let wire = format!("{reply}\n");
+            let request = request(Operation::Read {
+                include_send: true,
+                include_details: true,
+                include_signal_source: false,
+                include_stop: false,
+                include_activity,
+            });
+            let (response, seen) = timeout(DEADLINE, async {
+                tokio::join!(
+                    exchange_at::<ReadReply>(&fixture.root, fixture.uid, &request),
+                    fake_pi(fixture.bind(), wire.as_bytes())
+                )
+            })
+            .await
+            .unwrap();
+            let mut expected_read = json!({
+                "op":"read", "includeSend":true, "includeDetails":true,
+                "sessionId":"$1", "generation":"2-3", "windowId":"@4", "paneId":"%5", "instanceId":ID,
+            });
+            if include_activity {
+                expected_read["includeActivity"] = json!(true);
+            }
+            assert_eq!(seen, expected_read);
+            let snapshot = response
+                .unwrap()
+                .into_snapshot(instance, true, false, include_activity)
+                .unwrap();
+            assert_eq!(&serde_json::to_value(snapshot).unwrap(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_activity_on_opted_in_reads() {
+        let base = json!({
+            "status":"ok", "instanceId":ID, "draftRevision":"13", "draft":null,
+            "messages":[], "subagents":null, "activity":"working", "queued":false,
+        });
+        let instance = PiInstanceId::new(ID).unwrap();
+        let row = json!({"id":"1","type":"reviewer","state":"running"});
+        let agents = |subagents: Value| json!({"subagents":subagents});
+        let agent_field = |field: &str, value: Value| {
+            let mut agent = row.clone();
+            agent[field] = value;
+            agents(json!([agent]))
+        };
+        let mut invalid = Vec::new();
+        for work in [
+            Value::Null,
+            json!({"promptTitle":null}),
+            json!({"promptTitle":"a\u{85}b"}),
+            json!({"promptTitle":"a\u{202e}b"}),
+            json!({"promptTitle":"a\u{2028}b"}),
+            json!({"promptTitle":"a\u{2029}b"}),
+            json!({"promptTitle":"😀".repeat(65)}),
+            json!({"tool":null}),
+            json!({"tool":{"name":"read","target":null}}),
+            json!({"tool":{"name":"read","target":"/tmp/file"}}),
+            json!({"tool":{"name":"read","target":"folder\\file"}}),
+            json!({"tool":{"name":"read","target":"C:file"}}),
+            json!({"tool":{"name":"read","target":".."}}),
+            json!({"tool":{"name":"bash","target":"file"}}),
+            json!({"tool":{"name":"read","args":[]}}),
+            json!({"subagents":null}),
+            agents(json!([row, row])),
+            agents(json!(
+                (0..13)
+                    .map(|id| json!({"id":id.to_string(),"type":"reviewer","state":"queued"}))
+                    .collect::<Vec<_>>()
+            )),
+            agents(json!([{"id":"done","type":"reviewer","state":"completed"}, row])),
+            agent_field("id", json!("a".repeat(129))),
+            agent_field("task", json!("😀".repeat(81))),
+            agent_field("task", Value::Null),
+            agent_field("toolUses", Value::Null),
+            agent_field("toolUses", json!(1_000_001)),
+            agent_field("toolUses", json!(1.5)),
+            agent_field("toolUses", json!(-1)),
+            agent_field("state", json!("unknown")),
+            agent_field("transcript", json!([])),
+        ] {
+            let mut reply = base.clone();
+            reply["work"] = work;
+            invalid.push(reply);
+        }
+        for (role, outcome) in [
+            ("user", json!("aborted")),
+            ("tool", json!("error")),
+            ("assistant", json!("provider error")),
+            ("assistant", Value::Null),
+        ] {
+            let mut reply = base.clone();
+            reply["messages"] = json!([{"id":"1","role":role,"text":"message","outcome":outcome}]);
+            invalid.push(reply);
+        }
+        for reply in invalid {
+            let wire = format!("{reply}\n");
+            let result = read_frame::<ReadReply>(&mut wire.as_bytes())
+                .await
+                .and_then(|reply| reply.into_snapshot(instance, false, false, true));
+            assert_eq!(result.err(), Some(PiChatError::Uncertain), "{reply}");
         }
     }
 

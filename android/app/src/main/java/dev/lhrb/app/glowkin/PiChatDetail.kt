@@ -67,9 +67,14 @@ import androidx.core.view.SoftwareKeyboardControllerCompat
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PiSendNotice
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PiStopView
 import dev.lhrb.app.glowkin.features.connection.domain.PiActivity
+import dev.lhrb.app.glowkin.features.connection.domain.PiAssistantOutcome
+import dev.lhrb.app.glowkin.features.connection.domain.PiChatWork
+import dev.lhrb.app.glowkin.features.connection.domain.PiCurrentTool
 import dev.lhrb.app.glowkin.features.connection.domain.PiNewSessionOutcome
 import dev.lhrb.app.glowkin.features.connection.domain.PiStopOutcome
 import dev.lhrb.app.glowkin.features.connection.domain.PiStopRun
+import dev.lhrb.app.glowkin.features.connection.domain.PiSubagent
+import dev.lhrb.app.glowkin.features.connection.domain.PiSubagentState
 import dev.lhrb.app.glowkin.features.connection.domain.PiToolRun
 import dev.lhrb.app.glowkin.features.connection.domain.PiToolState
 import dev.lhrb.app.glowkin.features.connection.domain.isValidPiDraft
@@ -88,6 +93,7 @@ internal data class PiChatMessage(
     val text: String,
     val tool: String? = null,
     val toolState: PiToolState? = null,
+    val outcome: PiAssistantOutcome? = null,
 )
 
 internal enum class PiChatRole { USER, ASSISTANT, TOOL }
@@ -115,6 +121,7 @@ internal fun PiChatDetail(
     onDiscardDraftRecovery: () -> Unit = {},
     sendDraft: String? = draft,
     activity: PiActivity? = null,
+    work: PiChatWork? = null,
     model: String? = null,
     toolRuns: List<PiToolRun> = emptyList(),
     commands: PiComposerCommands? = null,
@@ -141,7 +148,7 @@ internal fun PiChatDetail(
             syncWaitTaps = 0
         }
     }
-    val runningSubagents = subagents.orEmpty()
+    val runningSubagents = if (work?.subagents == null) subagents.orEmpty() else emptyList()
     // A zero-height end marker lets even a tall final entry scroll fully into view.
     val endIndex = maxOf(messages.size + toolRuns.size, 1) + if (runningSubagents.isEmpty()) 0 else 1
     val listState = rememberLazyListState(initialFirstVisibleItemIndex = endIndex)
@@ -201,7 +208,7 @@ internal fun PiChatDetail(
                     Box(Modifier.padding(top = if (index == 0) 0.dp else 24.dp)) {
                         when (message.role) {
                             PiChatRole.USER -> PiUserBubble(message.text)
-                            PiChatRole.ASSISTANT -> PiAssistantReply(message.text)
+                            PiChatRole.ASSISTANT -> PiAssistantReply(message.text, message.outcome)
                             PiChatRole.TOOL -> PiToolResult(message) {
                                 val item = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == message.id }
                                 if (item != null && item.offset < 0) {
@@ -252,7 +259,8 @@ internal fun PiChatDetail(
                 )
                 showSyncHint -> Text("Syncing draft…", style = MaterialTheme.typography.terminalMetadata)
             }
-            if (activity == PiActivity.WORKING) PiWorkingIndicator(stop.run != null, onStop)
+            if (activity == PiActivity.WORKING) PiWorkingIndicator(work?.tool, stop.run != null, onStop)
+            work?.subagents?.takeIf { it.isNotEmpty() }?.let { PiSubagentActivity(it) }
             PiStopFeedback(stop)
             if (queued) {
                 Text("Work queued on PC", style = MaterialTheme.typography.terminalMetadata)
@@ -595,19 +603,35 @@ private fun PiUserBubble(text: String) {
 }
 
 @Composable
-private fun PiAssistantReply(text: String) {
-    if (text.isBlank()) return
+private fun PiAssistantReply(text: String, outcome: PiAssistantOutcome? = null) {
+    val hasText = text.isNotBlank()
+    if (!hasText && outcome == null) return
     val context = LocalContext.current
     Column(Modifier.fillMaxWidth()) {
-        PiChatTextSelection {
-            PiChatMarkdown(
-                text,
-                Modifier.fillMaxWidth(),
-                proseStyle = MaterialTheme.typography.bodyLarge,
-                onCopyCode = { context.copyChatText(it, "Code") },
+        if (hasText) {
+            PiChatTextSelection {
+                PiChatMarkdown(
+                    text,
+                    Modifier.fillMaxWidth(),
+                    proseStyle = MaterialTheme.typography.bodyLarge,
+                    onCopyCode = { context.copyChatText(it, "Code") },
+                )
+            }
+        }
+        if (outcome != null) {
+            Text(
+                when (outcome) {
+                    PiAssistantOutcome.LIMIT -> "Model usage limit reached. Try again later."
+                    PiAssistantOutcome.ERROR -> "Pi couldn’t finish the reply. Try again."
+                    PiAssistantOutcome.ABORTED -> "Pi stopped before finishing the reply."
+                    PiAssistantOutcome.TRUNCATED -> "The reply reached its length limit. Ask Pi to continue."
+                },
+                modifier = Modifier.padding(top = if (hasText) 4.dp else 0.dp),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-        TextButton(onClick = { context.copyChatText(text, "Pi reply") }) { Text("Copy reply") }
+        if (hasText) TextButton(onClick = { context.copyChatText(text, "Pi reply") }) { Text("Copy reply") }
     }
 }
 
@@ -761,8 +785,17 @@ private fun PiChatDetailPreview() {
                     demoToolResult,
                     PiChatMessage("summary", PiChatRole.ASSISTANT,
                         "## Daily export\nThe report is written to `reports/daily`."),
+                    PiChatMessage("limit", PiChatRole.ASSISTANT, "", outcome = PiAssistantOutcome.LIMIT),
                 ),
-                subagents = listOf("Report configuration check"),
+                subagents = listOf("Researcher"),
+                activity = PiActivity.WORKING,
+                work = PiChatWork(
+                    PiCurrentTool("read", "report.toml"), null,
+                    listOf(
+                        PiSubagent("running", "Researcher", "Check the report schedule", PiSubagentState.RUNNING, 2),
+                        PiSubagent("completed", "Reviewer", "Find the export path", PiSubagentState.COMPLETED, 3),
+                    ),
+                ),
                 draft = "Also check yesterday’s report.\nUse the local archive.",
                 canEdit = true,
                 notice = null,
@@ -882,17 +915,84 @@ private fun PiComposerPreview(
 }
 
 @Composable
-private fun PiWorkingIndicator(offersStop: Boolean, onStop: (() -> Unit)?) {
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 2.dp)
-            Text("Working…", style = MaterialTheme.typography.terminalMetadata)
-        }
+private fun PiWorkingIndicator(tool: PiCurrentTool?, offersStop: Boolean, onStop: (() -> Unit)?) {
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 2.dp)
+        Text(
+            tool?.activityLabel() ?: "Working…",
+            modifier = Modifier.weight(1f, fill = false),
+            style = MaterialTheme.typography.terminalMetadata,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
         if (offersStop) {
             TextButton(onClick = { onStop?.invoke() }, enabled = onStop != null,
                 modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)) { Text("Stop") }
         }
     }
+}
+
+private fun PiCurrentTool.activityLabel(): String = when (name) {
+    "read" -> target?.let { "Reading $it…" } ?: "Reading a file…"
+    "edit" -> target?.let { "Editing $it…" } ?: "Editing a file…"
+    "write" -> target?.let { "Writing $it…" } ?: "Writing a file…"
+    "bash" -> "Running a command…"
+    "subagent" -> "Delegating work…"
+    "grep", "find" -> "Searching files…"
+    "ls" -> "Listing files…"
+    else -> if (name.isBlank()) "Working…" else "Running $name…"
+}
+
+@Composable
+private fun PiSubagentActivity(agents: List<PiSubagent>) {
+    var showDetails by remember { mutableStateOf(false) }
+    val active = agents.count { it.state.active }
+    val failed = agents.count { it.state == PiSubagentState.FAILED }
+    val counts = listOfNotNull(
+        "$active active".takeIf { active > 0 },
+        "${agents.size - active} recent".takeIf { active < agents.size },
+        "$failed failed".takeIf { failed > 0 },
+    ).joinToString(", ")
+    val latest = agents.first()
+    TextButton(onClick = { showDetails = true }, modifier = Modifier.heightIn(min = 48.dp)) {
+        Column {
+            Text("Subagents · $counts", maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(
+                "${latest.state.label} · ${latest.task?.takeIf { it.isNotBlank() } ?: latest.type.ifBlank { "Subagent" }}",
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+    }
+    if (showDetails) {
+        AlertDialog(
+            onDismissRequest = { showDetails = false },
+            properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+            title = { Text("Subagent activity") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    agents.forEach { agent ->
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(agent.type.ifBlank { "Subagent" }, style = MaterialTheme.typography.titleSmall)
+                            agent.task?.takeIf { it.isNotBlank() }?.let { Text(it) }
+                            val uses = agent.toolUses?.let { if (it == 1) " · 1 tool use" else " · $it tool uses" }.orEmpty()
+                            Text(agent.state.label + uses, style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showDetails = false }) { Text("Done") } },
+        )
+    }
+}
+
+private val PiSubagentState.label: String get() = when (this) {
+    PiSubagentState.QUEUED -> "Queued"
+    PiSubagentState.RUNNING -> "Running"
+    PiSubagentState.COMPLETED -> "Completed"
+    PiSubagentState.STOPPED -> "Stopped"
+    PiSubagentState.FAILED -> "Failed"
 }
 
 @Composable

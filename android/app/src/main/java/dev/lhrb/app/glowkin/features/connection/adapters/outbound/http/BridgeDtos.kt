@@ -134,6 +134,7 @@ internal data class ChatDto(
     val model: String? = null,
     val toolRuns: List<ToolRunDto> = emptyList(),
     val stopRevision: String? = null,
+    val work: ChatWorkDto? = null,
 ) {
     fun toDomain(): PiChatSnapshot {
         if (draft?.let(::isValidPiDraft) == false || sendEpoch?.let(SendEpoch::matches) == false ||
@@ -147,6 +148,7 @@ internal data class ChatDto(
         return PiChatSnapshot(
             instanceId.requireId(), draftRevision.requireId(), draft, conversation, subagents, activity.domain,
             queued.strictBoolean(), inputEnabled.strictBoolean(), sendEpoch, model?.requireLabel(), runs, stopRevision,
+            work?.toDomain(),
         )
     }
 }
@@ -160,11 +162,101 @@ internal data class MessageDto(
     val tool: String? = null,
     val textComplete: JsonElement = JsonPrimitive(true),
     val toolState: ToolStateDto? = null,
+    val outcome: AssistantOutcomeDto? = null,
 ) {
     fun toDomain(): ChatMessage {
         if (toolState != null && (role != ChatRoleDto.TOOL || toolState == ToolStateDto.RUNNING)) invalidProtocol()
-        return ChatMessage(id.requireId(), role.domain, text, tool, textComplete.strictBoolean(), toolState?.domain)
+        if (outcome != null && role != ChatRoleDto.ASSISTANT) invalidProtocol()
+        return ChatMessage(id.requireId(), role.domain, text, tool, textComplete.strictBoolean(), toolState?.domain, outcome?.domain)
     }
+}
+
+@Serializable
+internal enum class AssistantOutcomeDto(val domain: PiAssistantOutcome) {
+    @SerialName("limit") LIMIT(PiAssistantOutcome.LIMIT),
+    @SerialName("error") ERROR(PiAssistantOutcome.ERROR),
+    @SerialName("aborted") ABORTED(PiAssistantOutcome.ABORTED),
+    @SerialName("truncated") TRUNCATED(PiAssistantOutcome.TRUNCATED),
+}
+
+@Serializable
+@JsonIgnoreUnknownKeys
+internal data class ChatWorkDto(
+    val tool: CurrentToolDto? = null,
+    val promptTitle: JsonElement? = null,
+    val subagents: List<SubagentDto>? = null,
+) {
+    fun toDomain(): PiChatWork {
+        val progress = subagents?.let { rows ->
+            if (rows.size > 12) invalidProtocol()
+            val ids = HashSet<String>()
+            var sawTerminal = false
+            rows.map { row ->
+                val agent = row.toDomain()
+                if (!ids.add(agent.id) || (agent.state.active && sawTerminal)) invalidProtocol()
+                if (!agent.state.active) sawTerminal = true
+                agent
+            }
+        }
+        return PiChatWork(tool?.toDomain(), promptTitle?.strictActivityLabel(), progress)
+    }
+}
+
+@Serializable
+@JsonIgnoreUnknownKeys
+internal data class CurrentToolDto(val name: JsonElement, val target: JsonElement? = null) {
+    fun toDomain(): PiCurrentTool {
+        val toolName = name.strictActivityLabel()
+        val basename = target?.strictActivityLabel()
+        if (basename != null && (toolName !in FileTools || basename in NonFileBasenames ||
+            basename.any { it == '/' || it == '\\' || it == ':' })) invalidProtocol()
+        return PiCurrentTool(toolName, basename)
+    }
+}
+
+private val FileTools = setOf("read", "edit", "write")
+private val NonFileBasenames = setOf("", ".", "..")
+
+@Serializable
+@JsonIgnoreUnknownKeys
+internal data class SubagentDto(
+    val id: JsonElement,
+    val type: JsonElement,
+    val task: JsonElement? = null,
+    val state: SubagentStateDto,
+    val toolUses: JsonElement? = null,
+) {
+    fun toDomain(): PiSubagent {
+        val uses = toolUses?.let { value ->
+            (value as? JsonPrimitive)?.takeUnless(JsonPrimitive::isString)?.content?.toIntOrNull()
+                ?.takeIf { it in 0..1_000_000 } ?: invalidProtocol()
+        }
+        return PiSubagent(id.strictActivityLabel(), type.strictActivityLabel(), task?.strictActivityLabel(160), state.domain, uses)
+    }
+}
+
+@Serializable
+internal enum class SubagentStateDto(val domain: PiSubagentState) {
+    @SerialName("queued") QUEUED(PiSubagentState.QUEUED),
+    @SerialName("running") RUNNING(PiSubagentState.RUNNING),
+    @SerialName("completed") COMPLETED(PiSubagentState.COMPLETED),
+    @SerialName("stopped") STOPPED(PiSubagentState.STOPPED),
+    @SerialName("failed") FAILED(PiSubagentState.FAILED),
+}
+
+private fun JsonElement.strictActivityLabel(limit: Int = 128): String {
+    val label = stringOrNull() ?: invalidProtocol()
+    if (label.length > limit) invalidProtocol()
+    var index = 0
+    while (index < label.length) {
+        val codePoint = label.codePointAt(index)
+        when (Character.getType(codePoint)) {
+            Character.CONTROL.toInt(), Character.FORMAT.toInt(), Character.SURROGATE.toInt(),
+            Character.LINE_SEPARATOR.toInt(), Character.PARAGRAPH_SEPARATOR.toInt() -> invalidProtocol()
+        }
+        index += Character.charCount(codePoint)
+    }
+    return label
 }
 
 @Serializable

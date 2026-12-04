@@ -39,7 +39,7 @@ function fixture() {
     activity: () => state.activity,
     queued: () => state.queued,
     history: () => [],
-    subagents: () => null,
+    subagents: () => ({ running: null }),
     commands: {
       getCommands: () => state.catalog,
       editorBlocked: () => state.editorBlocked,

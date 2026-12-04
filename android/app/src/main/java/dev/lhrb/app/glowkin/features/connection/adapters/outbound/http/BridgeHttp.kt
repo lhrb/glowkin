@@ -56,7 +56,10 @@ internal interface BridgeApi {
     suspend fun snapshot(@Url url: HttpUrl): Response<SnapshotDto>
 
     @POST @ReadReply(Reply.CHAT)
-    @Headers("Accept: application/json", "Cache-Control: no-cache, no-store", "X-Glowkin-Chat-Details: 1", "X-Glowkin-Pi-Stop: 1")
+    @Headers(
+        "Accept: application/json", "Cache-Control: no-cache, no-store", "X-Glowkin-Chat-Details: 1",
+        "X-Glowkin-Pi-Stop: 1", "X-Glowkin-Chat-Activity: 1",
+    )
     suspend fun readChat(@Url url: HttpUrl, @Body body: PaneRequest, @Header(ChatUnread) opening: String?): Response<ChatDto>
 
     @POST

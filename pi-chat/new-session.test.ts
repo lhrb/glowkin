@@ -107,7 +107,7 @@ test("the internal command requires a live exact extension entry and is never di
   assert.notEqual(f.name, fixture().name);
   const entry = f.catalog[0]!;
   const port: ChatPort = {
-    activity: () => "idle", queued: () => false, history: () => [], subagents: () => null,
+    activity: () => "idle", queued: () => false, history: () => [], subagents: () => ({ running: null }),
     getDraft: () => assert.fail("draft read"), setDraft: () => assert.fail("draft write"), send: () => assert.fail("literal Send"),
     commands: { getCommands: () => f.catalog, editorBlocked: () => false, sendUserMessage: () => assert.fail("generic handoff") },
   };

@@ -292,13 +292,13 @@ class MainActivity : ComponentActivity() {
                         ChatRole.ASSISTANT -> PiChatRole.ASSISTANT
                         ChatRole.TOOL -> PiChatRole.TOOL
                     }
-                    PiChatMessage(it.id, role, it.text, it.tool, it.toolState)
+                    PiChatMessage(it.id, role, it.text, it.tool, it.toolState, it.outcome)
                 }
             }
             key(chosen) {
                 PiChatDetail(
                     messages = messages,
-                    subagents = snapshot.subagents,
+                    subagents = liveSnapshot?.subagents,
                     draft = if (pane.draft?.link == DraftLink.LIVE) pane.draft.text else snapshot.draft,
                     canEdit = pane.draft?.editable == true && !mutating,
                     notice = when (pane.draft?.link) {
@@ -318,6 +318,7 @@ class MainActivity : ComponentActivity() {
                     onDiscardDraftRecovery = discardRecovery,
                     queued = snapshot.queued,
                     activity = liveSnapshot?.activity,
+                    work = liveSnapshot?.work,
                     onStop = onStop,
                     stop = pane.stop,
                     model = liveSnapshot?.model,
@@ -558,7 +559,8 @@ private val PiPaneRoute.Chat.notice: String?
         PiChatPause.INPUT_DISABLED -> "Draft editing was rejected. Checking the current draft."
         PiChatPause.SYNCING, null -> when {
             snapshot == null -> "Checking for Pi…"
-            snapshot.activity == PiActivity.RESPOND_ON_PC -> "Respond on PC"
+            snapshot.activity == PiActivity.RESPOND_ON_PC -> snapshot.work?.promptTitle
+                ?.takeIf { pause == null && it.isNotBlank() }?.let { "Respond on PC: $it" } ?: "Respond on PC"
             snapshot.activity == PiActivity.COMPACTING -> "Pi is compacting. Draft editing paused."
             !snapshot.inputEnabled -> "Read-only bridge. Edit the draft on the PC."
             else -> null

@@ -1,13 +1,10 @@
 import { CustomEditor, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { TuiAltScreen, TuiMainScreen } from "@earendil-works/pi-tui";
-import { boundedText, createChat, nonce, sameTarget, toMessage, toolOutcome, type Activity, type Message, type ToolRun } from "./chat.ts";
+import { activityLabel, fileToolTarget, readSubagents, type SubagentsService } from "./activity.ts";
+import { createChat, nonce, sameTarget, toMessage, toolOutcome, type Activity, type Message, type ToolRun } from "./chat.ts";
 import { registerNewSession } from "./new-session.ts";
 import { tmuxPane } from "./pane.ts";
 import { activeEndpointGone, openEndpoint, prepareSocketDirectory } from "./socket.ts";
-
-interface SubagentsService {
-  listAgents(): { status: string; type: string }[];
-}
 
 function findSubagents(): SubagentsService | undefined {
   // The installed provider's getSubagentsService() reads this symbol. Capture
@@ -35,19 +32,20 @@ export default function (pi: ExtensionAPI) {
   let resetHistory: (() => void) | undefined;
   let compacting = false;
   let prompting = false;
+  let promptTitle: string | undefined;
   let live: Message | undefined;
   let liveId: string | undefined;
   const ids = new WeakMap<AgentMessage, string>();
   // Use Pi's call ID only in memory. Transient summaries never become chat/send evidence.
-  const toolRuns = new Map<string, ToolRun>();
+  const toolRuns = new Map<string, { run: ToolRun; target?: string }>();
   const markSignal = () => { fromSignal = true; };
 
-  function* history(session: Session, includeSend: boolean, includeDetails: boolean): Iterable<Message> {
+  function* history(session: Session, includeSend: boolean, includeDetails: boolean, includeActivity: boolean): Iterable<Message> {
     if (live) yield live;
     let entry = session.getLeafEntry();
     for (let scanned = 0; entry && scanned < 1024; scanned++) {
       if (entry.type === "message") {
-        const message = toMessage(ids.get(entry.message) ?? entry.id, entry.message, includeSend, includeDetails);
+        const message = toMessage(ids.get(entry.message) ?? entry.id, entry.message, includeSend, includeDetails, includeActivity);
         if (message) yield message;
       }
       entry = entry.parentId === null ? undefined : session.getEntry(entry.parentId);
@@ -97,20 +95,20 @@ export default function (pi: ExtensionAPI) {
         },
         activity,
         queued: () => ctx.hasPendingMessages(),
-        history: (includeSend, includeDetails) => history(ctx.sessionManager, includeSend, includeDetails),
+        history: (includeSend, includeDetails, includeActivity) => history(ctx.sessionManager, includeSend, includeDetails, includeActivity),
         signalSource: () => (globalThis as Record<symbol, string | undefined>)[Symbol.for("glowkin:pi-signal-source")],
         details: () => {
           const name = ctx.model?.name?.trim();
           const model = name && name.length <= 128 && !/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(name) ? name : undefined;
-          return { model, toolRuns: toolRuns.size ? [...toolRuns.values()] : undefined };
+          return { model, toolRuns: toolRuns.size ? [...toolRuns.values()].map(({ run }) => run) : undefined };
         },
-        subagents: () => {
-          try {
-            return subagents?.listAgents().filter((agent) => agent.status === "running")
-              .slice(0, 20).map((agent) => boundedText(agent.type, 128)) ?? null;
-          } catch {
-            return null;
-          }
+        subagents: (includeActivity) => readSubagents(subagents, includeActivity),
+        work: () => {
+          const current = [...toolRuns.values()].findLast(({ run }) => run.state === "running");
+          return {
+            ...(current ? { tool: { name: current.run.tool, ...(current.target ? { target: current.target } : {}) } } : {}),
+            ...(promptTitle ? { promptTitle } : {}),
+          };
         },
       });
       let previousLeaf: string | null = null;
@@ -213,8 +211,8 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_before_compact", () => { compacting = true; invalidateDraft?.(); });
   pi.on("session_compact", () => { compacting = false; invalidateDraft?.(); });
   pi.on("session_compact_failed", () => { compacting = false; invalidateDraft?.(); });
-  pi.on("ui_prompt_start", () => { prompting = true; invalidateDraft?.(); });
-  pi.on("ui_prompt_end", () => { prompting = false; invalidateDraft?.(); });
+  pi.on("ui_prompt_start", ({ title }) => { prompting = true; promptTitle = activityLabel(title); invalidateDraft?.(); });
+  pi.on("ui_prompt_end", () => { prompting = false; promptTitle = undefined; invalidateDraft?.(); });
   pi.on("session_tree", () => {
     live = undefined;
     liveId = undefined;
@@ -223,13 +221,16 @@ export default function (pi: ExtensionAPI) {
   });
   pi.on("tool_execution_start", (event) => {
     if (!invalidateDraft || event.parentToolCallId !== undefined || toolRuns.size >= 20) return;
-    // Only project names Pi declared to the model, not unknown model-supplied names or arguments.
+    // Show only names Pi declared to the model. Project a basename separately for file tools.
     if (!/^[a-zA-Z0-9_.-]{1,128}$/.test(event.toolName) || !pi.getActiveTools().includes(event.toolName)) return;
-    toolRuns.set(event.toolCallId, { id: `tool-${nonce()}`, tool: event.toolName, state: "running" });
+    toolRuns.set(event.toolCallId, {
+      run: { id: `tool-${nonce()}`, tool: event.toolName, state: "running" },
+      target: fileToolTarget(event.toolName, event.args),
+    });
   });
   pi.on("tool_execution_end", (event) => {
     if (event.parentToolCallId !== undefined) return;
-    const run = toolRuns.get(event.toolCallId);
+    const run = toolRuns.get(event.toolCallId)?.run;
     if (!run) return;
     if (typeof event.isError === "boolean") run.state = toolOutcome(event.isError);
     else toolRuns.delete(event.toolCallId);
@@ -248,7 +249,7 @@ export default function (pi: ExtensionAPI) {
     liveId = `live-${nonce()}`;
   });
   pi.on("message_update", (event) => {
-    if (event.message.role === "assistant" && liveId) live = toMessage(liveId, event.message);
+    if (event.message.role === "assistant" && liveId) live = toMessage(liveId, event.message, false, false, true);
   });
   pi.on("message_end", (event) => {
     if (event.message.role === "toolResult") toolRuns.delete(event.message.toolCallId);

@@ -12,8 +12,12 @@ internal val PiChatSnapshot.sendableDraft: PiSendDraft?
 
 internal enum class PiSendOutcome { HANDED_TO_PI, INPUT_DISABLED, REJECTED, UNSUPPORTED, UNCERTAIN }
 
-internal fun PiChatSnapshot.prepareSend(shown: PiSendDraft): PiSendAttempt? =
-    if (sendableDraft == shown) PiSendAttempt(shown, messages.lastOrNull()?.id) else null
+internal fun PiChatSnapshot.prepareSend(shown: PiSendDraft): PiSendAttempt? {
+    if (sendableDraft != shown) return null
+    // Outcome-only rows are display metadata and may disappear while the same history remains.
+    val lastMessage = messages.lastOrNull { it.outcome == null || it.text.isNotEmpty() }
+    return PiSendAttempt(shown, lastMessage?.id)
+}
 
 internal class PiSendAttempt(val draft: PiSendDraft, private val lastMessageId: String?) {
     val text: String get() = draft.basis.text

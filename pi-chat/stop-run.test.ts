@@ -31,7 +31,7 @@ function fixture() {
     activity: () => state.activity,
     queued: () => true,
     history: () => [],
-    subagents: () => null,
+    subagents: () => ({ running: null }),
     getStopHandler: () => state.focused ? () => { calls++; state.onEscape(); } : undefined,
   });
   return {

@@ -122,6 +122,7 @@ pub(crate) async fn read_pi_chat(
     include_details: bool,
     opening: bool,
     include_stop: bool,
+    include_activity: bool,
 ) -> Result<(ChatSnapshot, Option<String>), PiChatError> {
     // Capture before the snapshot. An event published during or after the read
     // is not evidence that the new attention was seen.
@@ -138,6 +139,7 @@ pub(crate) async fn read_pi_chat(
         include_details,
         unread.is_some(),
         include_stop,
+        include_activity,
     )
     .await?;
     let unread = unread.filter(|token| {

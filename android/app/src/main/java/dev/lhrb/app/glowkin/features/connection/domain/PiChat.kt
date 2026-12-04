@@ -5,6 +5,26 @@ internal enum class PiActivity { IDLE, WORKING, COMPACTING, RESPOND_ON_PC }
 internal enum class PiToolState { RUNNING, FINISHED, FAILED }
 internal data class PiToolRun(val id: String, val tool: String, val state: PiToolState)
 
+internal enum class PiAssistantOutcome { LIMIT, ERROR, ABORTED, TRUNCATED }
+internal enum class PiSubagentState {
+    QUEUED, RUNNING, COMPLETED, STOPPED, FAILED;
+
+    val active: Boolean get() = this == QUEUED || this == RUNNING
+}
+internal data class PiSubagent(
+    val id: String,
+    val type: String,
+    val task: String?,
+    val state: PiSubagentState,
+    val toolUses: Int?,
+)
+internal data class PiCurrentTool(val name: String, val target: String?)
+internal data class PiChatWork(
+    val tool: PiCurrentTool?,
+    val promptTitle: String?,
+    val subagents: List<PiSubagent>?,
+)
+
 internal data class ChatMessage(
     val id: String,
     val role: ChatRole,
@@ -12,6 +32,7 @@ internal data class ChatMessage(
     val tool: String?,
     val textComplete: Boolean = true,
     val toolState: PiToolState? = null,
+    val outcome: PiAssistantOutcome? = null,
 )
 internal data class PiChatSnapshot(
     val instanceId: String,
@@ -26,6 +47,7 @@ internal data class PiChatSnapshot(
     val model: String? = null,
     val toolRuns: List<PiToolRun> = emptyList(),
     val stopRevision: String? = null,
+    val work: PiChatWork? = null,
 ) {
     val editableDraft: PiDraftBasis?
         get() = draft?.takeIf { inputEnabled && (activity == PiActivity.IDLE || activity == PiActivity.WORKING) }

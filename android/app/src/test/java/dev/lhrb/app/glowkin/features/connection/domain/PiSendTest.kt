@@ -44,6 +44,15 @@ class PiSendTest {
         assertFalse(attempt.isSeenIn(matching.copy(sendEpoch = "other")))
     }
 
+    @Test fun `outcome-only rows do not replace the send anchor`() {
+        val outcome = ChatMessage("limit", ChatRole.ASSISTANT, "", null, outcome = PiAssistantOutcome.LIMIT)
+        val withOutcome = baseline.copy(messages = baseline.messages + outcome).prepareSend(shown)!!
+        val next = old.copy(id = "next")
+        assertFalse(withOutcome.isSeenIn(baseline))
+        assertFalse(withOutcome.isSeenIn(baseline.copy(messages = listOf(outcome, next))))
+        assertTrue(withOutcome.isSeenIn(baseline.copy(messages = listOf(anchor, next))))
+    }
+
     @Test fun `empty supported baseline accepts a first message only within the same history`() {
         val fromEmpty = baseline.copy(messages = emptyList()).prepareSend(shown)!!
         assertTrue(fromEmpty.isSeenIn(baseline.copy(messages = listOf(old))))
