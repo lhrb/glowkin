@@ -27,12 +27,14 @@ internal class PiComposerCommands(
     private val list: (PiComposerCommands, PiCommandComposer.Discovery) -> Unit,
     private val run: (PiComposerCommands) -> Boolean,
     private val onReviewed: () -> Unit = {},
+    private val canInteract: (PiComposerCommands) -> Boolean = { true },
 ) {
     private val composer = PiCommandComposer()
     var view by mutableStateOf(composer.view)
         private set
 
     fun edit(before: String, text: String, wasLocal: Boolean = view.blocksChatSend): Boolean {
+        if (!canInteract(this)) return true // Do not fall through to a shared draft edit.
         val wasOpen = view.pickerOpen
         val handled = update { edit(before, text, wasLocal) }
         if (!wasOpen && view.pickerOpen) refresh()
@@ -40,11 +42,14 @@ internal class PiComposerCommands(
     }
 
     fun browse() {
+        if (!canInteract(this)) return
         update { browse() }
         refresh()
     }
 
-    fun refresh() { update { discover() }?.let { list(this, it) } }
+    fun refresh() {
+        if (canInteract(this)) update { discover() }?.let { list(this, it) }
+    }
     fun closePicker() = update { closePicker() }
     fun select(command: PiCommand) = update { select(command) }
     fun removeCommand() = update { removeCommand() }

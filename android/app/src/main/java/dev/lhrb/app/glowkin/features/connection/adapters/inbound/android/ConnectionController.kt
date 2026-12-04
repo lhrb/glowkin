@@ -23,6 +23,8 @@ internal class PaneSelection(
     route: PiPaneRoute = PiPaneRoute.Chat(),
     val sync: PiDraftSync = PiDraftSync(),
     val opening: Boolean = false, // Only an explicit row tap can acknowledge unread.
+    val sessionChange: PiNewSessionTransition = PiNewSessionTransition(),
+    val reopenRead: Boolean = false,
 ) {
     var readStarted = false // Worker only; a poll already in progress may read first.
     @Volatile var route = route // Written by the network lease holder.
@@ -35,7 +37,32 @@ internal class PaneSelection(
         return matches(state) && !state.needsReconciliation && chat.pause == null &&
             chat.instanceId == instance && chat.snapshot?.instanceId == instance
     }
+
+    fun newSessionDraft(state: ConnectionState, draft: PiDraftView?): PiDraftBasis? =
+        (route as? PiPaneRoute.Chat)?.takeIf { matches(state) && !state.needsReconciliation }
+            ?.emptyDraftForNewSession(draft)
+
+    fun reopenRevision(state: ConnectionState): String? = state.snapshot?.revision?.takeIf {
+        sessionChange.outcome?.requiresReopen == true && state.endpoint == endpoint &&
+            !state.needsReconciliation && state.canRead(target)
+    }
+
+    fun freshChatForReopen(state: ConnectionState): PaneSelection? = reopenRevision(state)?.let {
+        PaneSelection(endpoint, target, it, sessionChange = PiNewSessionTransition(sessionChange.outcome), reopenRead = true)
+    }
+
+    fun chatReadRoute(explicitReopen: Boolean): PiPaneRoute.Chat? = (route as? PiPaneRoute.Chat)?.takeIf {
+        // During the marker gap, only another explicit tap may read without an instance binding.
+        !reopenRead || it.instanceId != null || explicitReopen
+    }
 }
+
+// Main-owned. Survives foreground epochs, independent of the old chat read or inventory.
+internal class PiNewSessionTransition(var outcome: PiNewSessionOutcome? = null) {
+    var reopenStatus: PiChatReopen? = null
+}
+
+internal enum class PiChatReopen { READING, FAILED }
 
 internal data class PanePreview(
     val selection: PaneSelection? = null,
@@ -46,7 +73,12 @@ internal data class PanePreview(
     val sendFeedback: String? = null,
     val unsupportedSendEpoch: String? = null,
     val commands: PiComposerCommands? = null,
+    val requestingSession: Boolean = false,
+    val chatReopen: PiChatReopen? = null,
+    val newSessionOutcome: PiNewSessionOutcome? = null,
 ) {
+    val sessionActionsLocked: Boolean get() = requestingSession || newSessionOutcome?.requiresReopen == true
+
     val chat: PiPaneRoute.Chat? get() = route as? PiPaneRoute.Chat
 
     val supportsLiveSend: Boolean get() = chat?.snapshot?.let {
@@ -62,6 +94,12 @@ internal data class PanePreview(
         return PiSendDraft(basis, epoch)
     }
 
+    fun newSessionDraft(state: ConnectionState, busy: Boolean): PiDraftBasis? {
+        if (busy || sessionActionsLocked || chat?.pause != null || chat?.snapshot == null ||
+            sending || sendNotice == PiSendNotice.HandedToPi || sendNotice is PiSendNotice.Unconfirmed ||
+            commands?.view?.let { it.blocksChatSend || it.loading || it.running || it.outcome == PiCommandRun.Uncertain } == true) return null
+        return selection?.newSessionDraft(state, draft)
+    }
 }
 
 internal sealed interface PiSendNotice {
@@ -97,7 +135,8 @@ internal class ConnectionController @Inject constructor(
     // reservation on the worker, so even already scheduled reads cannot jump ahead of it.
     private val network = Semaphore(1)
     @Volatile private var selection: PaneSelection? = null
-    private var preview = PanePreview()
+    @Volatile private var preview = PanePreview() // Worker only reads the immutable draft view for New session.
+    private var newSessionRequest: PiNewSessionTransition? = null
     private val feedWorker = Executors.newSingleThreadExecutor()
     private val editWorker = Executors.newSingleThreadExecutor()
     @Volatile private var draftFeed: HttpSnapshotTransport.DraftFeed? = null
@@ -199,17 +238,35 @@ internal class ConnectionController @Inject constructor(
         val endpoint = shown.endpoint ?: return false
         val revision = shown.snapshot?.revision ?: return false
         val chosen = PaneSelection(endpoint, target, revision, opening = true)
+        if (newSessionRequest != null) return false
+        return openPane(shown, chosen)
+    }
+
+    private fun openPane(shown: ConnectionState, chosen: PaneSelection): Boolean {
         val current = useCase?.state ?: return false
         if (!foreground || !wanted || !chosen.matches(shown) || !chosen.matches(current)) return false
         val token = epoch
         preview.commands?.invalidateRoute()
         stopDraftFeed()
+        if (chosen.reopenRead) {
+            // Reopen may find the same instance. Do not retain its phone composer or Send feedback.
+            fun isSamePane(it: PiConversation) = it.endpoint == chosen.endpoint && it.target == chosen.target
+            if (commandInput?.first?.let(::isSamePane) == true) commandInput = null
+            if (seenSend?.conversation?.let(::isSamePane) == true) seenSend = null
+            chosen.sessionChange.reopenStatus = PiChatReopen.READING
+        }
         selection = chosen
         preview = PanePreview(chosen, chosen.route)
         render(shown, null, mutating, preview)
         worker.execute {
             readWhenIdle {
-                if (!chosen.readStarted) readPreview(token, useCase!!.state, chosen)
+                if (!chosen.readStarted) readPreview(token, useCase!!.state, chosen, explicitReopen = chosen.reopenRead)
+            }
+            if (chosen.reopenRead) main.post {
+                if (chosen.sessionChange.reopenStatus == PiChatReopen.READING) {
+                    chosen.sessionChange.reopenStatus = PiChatReopen.FAILED
+                }
+                if (token == epoch && selection === chosen && foreground) display(useCase!!.state)
             }
         }
         return true
@@ -277,7 +334,7 @@ internal class ConnectionController @Inject constructor(
 
     fun editPiDraft(chosen: PaneSelection, before: String, text: String) {
         val state = useCase?.state ?: return
-        if (!foreground || !wanted || mutating || selection !== chosen) return
+        if (!foreground || !wanted || mutating || selection !== chosen || sessionActionsLocked(chosen)) return
         if (!chosen.matches(state)) display(state)
         chosen.sync.edit(before, text)
         preview = preview.copy(sendFeedback = null)
@@ -286,14 +343,14 @@ internal class ConnectionController @Inject constructor(
     }
 
     fun discardDraftRecovery(chosen: PaneSelection) {
-        if (selection !== chosen) return
+        if (selection !== chosen || sessionActionsLocked(chosen)) return
         chosen.sync.discardRecovery()
         display(useCase!!.state)
     }
 
     private fun dispatchDraft(chosen: PaneSelection) {
         val feed = draftFeed ?: return
-        if (selection !== chosen || mutating || !chosen.matches(useCase!!.state)) return
+        if (selection !== chosen || mutating || sessionActionsLocked(chosen) || !chosen.matches(useCase!!.state)) return
         val edit = chosen.sync.begin(SystemClock.elapsedRealtime()) ?: return
         draftTimeout?.let(main::removeCallbacks)
         val timeout = Runnable {
@@ -327,7 +384,8 @@ internal class ConnectionController @Inject constructor(
         val endpoint = state.endpoint ?: return false
         val conversation = PiConversation(endpoint, chosen.target, shown.basis.instanceId)
         val feed = draftFeed ?: return false
-        if (!foreground || !wanted || mutating || selection !== chosen || preview.sendablePiDraft(state) != shown) return false
+        if (!foreground || !wanted || mutating || selection !== chosen || sessionActionsLocked(chosen) ||
+            preview.sendablePiDraft(state) != shown) return false
         when (val notice = pendingSends[conversation]?.notice()) {
             PiSendNotice.HandedToPi -> return false
             is PiSendNotice.Unconfirmed -> if (notice.attempt !== reviewed || reviewed.text != shown.basis.text) return false
@@ -406,9 +464,59 @@ internal class ConnectionController @Inject constructor(
         return true
     }
 
+    private fun sessionActionsLocked(chosen: PaneSelection): Boolean =
+        newSessionRequest === chosen.sessionChange || chosen.sessionChange.outcome?.requiresReopen == true
+
+    /** Returns whether the request started, not whether Pi switched sessions. */
+    fun newPiSession(chosen: PaneSelection, shown: PiDraftBasis): Boolean {
+        val state = useCase?.state ?: return false
+        val feed = draftFeed ?: return false
+        val conversation = PiConversation(chosen.endpoint, chosen.target, shown.instanceId)
+        if (!foreground || !wanted || selection !== chosen || sessionActionsLocked(chosen) ||
+            preview.newSessionDraft(state, mutating) != shown || conversation in pendingSends) return false
+        val change = chosen.sessionChange
+        if (!network.tryAcquire()) {
+            change.outcome = PiNewSessionOutcome.BLOCKED
+            display(state)
+            return false
+        }
+        val token = epoch
+        newSessionRequest = change
+        change.outcome = null
+        mutating = true
+        display(state)
+        worker.execute {
+            val outcome = try {
+                if (token == epoch && selection === chosen && draftFeed === feed &&
+                    chosen.newSessionDraft(useCase!!.state, preview.draft) == shown) {
+                    transport.newPiSession(chosen.endpoint, chosen.target, chosen.revision, shown.instanceId)
+                } else PiNewSessionOutcome.BLOCKED
+            } finally {
+                network.release()
+            }
+            main.post {
+                // Keep the result even if the old instance disappeared or the Activity stopped.
+                change.outcome = outcome
+                newSessionRequest = null
+                mutating = false
+                if (foreground) display(useCase!!.state)
+                if (token == epoch && selection === chosen) worker.execute { refresh(token) }
+            }
+        }
+        return true
+    }
+
+    fun reopenPiChat(chosen: PaneSelection): Boolean {
+        val state = useCase?.state ?: return false
+        if (!foreground || !wanted || selection !== chosen || mutating ||
+            chosen.sessionChange.reopenStatus == PiChatReopen.READING) return false
+        val fresh = chosen.freshChatForReopen(state) ?: return false
+        return openPane(state, fresh)
+    }
+
     private fun commandRoute(conversation: PiConversation): PaneSelection? {
         val chosen = selection ?: return null
-        if (!foreground || !wanted || !isCommandRoute(chosen, conversation)) return null
+        if (!foreground || !wanted || sessionActionsLocked(chosen) || !isCommandRoute(chosen, conversation)) return null
         return chosen
     }
 
@@ -444,7 +552,8 @@ internal class ConnectionController @Inject constructor(
     }
 
     private fun runPiCommand(conversation: PiConversation, commands: PiComposerCommands): Boolean {
-        if (commandInput?.second !== commands || mutating || !commands.view.canRun) return false
+        if (commandInput?.second !== commands || mutating || !commands.view.canRun ||
+            selection?.let(::sessionActionsLocked) == true) return false
         val attempt = commands.begin() ?: return false
         val chosen = commandRoute(conversation)
         if (chosen == null || chosen.sync.view.pending != null || !network.tryAcquire()) {
@@ -502,7 +611,9 @@ internal class ConnectionController @Inject constructor(
                     is PiPaneRoute.Chat -> previous.copy(pause = PiChatPause.UNAVAILABLE)
                     PiPaneRoute.NoStructuredChat, PiPaneRoute.Exited -> previous
                 }
-                PaneSelection(it.endpoint, it.target, it.revision, route, it.sync)
+                if (it.sessionChange.reopenStatus == PiChatReopen.READING) it.sessionChange.reopenStatus = PiChatReopen.FAILED
+                PaneSelection(it.endpoint, it.target, it.revision, route, it.sync,
+                    sessionChange = it.sessionChange, reopenRead = it.reopenRead)
             }
             preview = PanePreview(selection, selection?.route, selection?.sync?.view, commands = preview.commands)
         }
@@ -542,10 +653,10 @@ internal class ConnectionController @Inject constructor(
         selection?.let { readPreview(token, connection.state, it) }
     }
 
-    private fun readPreview(token: Long, state: ConnectionState, chosen: PaneSelection) {
+    private fun readPreview(token: Long, state: ConnectionState, chosen: PaneSelection, explicitReopen: Boolean = false) {
         if (token != epoch || selection !== chosen) return
-        val route = chosen.route as? PiPaneRoute.Chat ?: return
-        if (!chosen.matches(state)) {
+        val route = chosen.chatReadRoute(explicitReopen) ?: return
+        if (!chosen.matches(state) || (explicitReopen && state.needsReconciliation)) {
             chosen.route = route.unavailable()
             return
         }
@@ -572,6 +683,10 @@ internal class ConnectionController @Inject constructor(
             }
             val chat = next as? PiPaneRoute.Chat
             val available = chat?.snapshot
+            if (chosen.sessionChange.reopenStatus != null && available != null) {
+                chosen.sessionChange.outcome = null
+                chosen.sessionChange.reopenStatus = null
+            }
             // Only a later read bound to this exact instance is evidence of appearance.
             if (available != null && route.instanceId == available.instanceId) {
                 val conversation = PiConversation(chosen.endpoint, chosen.target, available.instanceId)
@@ -626,6 +741,7 @@ internal class ConnectionController @Inject constructor(
             list = { commands, request -> listPiCommands(conversation, commands, request) },
             run = { commands -> runPiCommand(conversation, commands) },
             onReviewed = { uncertainCommands.remove(conversation) },
+            canInteract = { commands -> commandInput?.second === commands && selection?.let(::sessionActionsLocked) != true },
         ).also {
             if (conversation in uncertainCommands) it.restoreUncertainty()
             commandInput = conversation to it
@@ -641,8 +757,10 @@ internal class ConnectionController @Inject constructor(
         }
         val commands = conversation?.let(::commandComposer) ?: pane.commands.takeIf { pane.route == PiPaneRoute.Exited }
         if (pane.commands !== commands) preview = pane.copy(commands = commands)
+        val change = pane.selection?.sessionChange
         listener?.invoke(state, error, busy, pane.copy(commands = commands, sending = pane.selection != null && pane.selection === sendingPane,
-            sendNotice = sendNotice))
+            sendNotice = sendNotice, requestingSession = change != null && change === newSessionRequest,
+            chatReopen = change?.reopenStatus, newSessionOutcome = change?.outcome))
     }
 
     private fun display(state: ConnectionState, error: String? = null) {
@@ -651,7 +769,8 @@ internal class ConnectionController @Inject constructor(
             val chat = preview.chat
             val unavailable = !chosen.matches(state) || state.needsReconciliation
             if (unavailable || chat?.pause != null || chat?.snapshot == null) preview.commands?.invalidateRoute()
-            if (!foreground || !wanted || unavailable || chat?.instanceId == null) {
+            if (!foreground || !wanted || unavailable || chat?.instanceId == null ||
+                chosen.sessionChange.outcome?.requiresReopen == true) {
                 if (draftFeed != null || draftRetry != null) {
                     stopDraftFeed()
                     chosen.sync.disconnect()

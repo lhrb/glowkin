@@ -69,6 +69,9 @@ internal interface BridgeApi {
     suspend fun runPiCommand(@Url url: HttpUrl, @Body body: PaneRequest): Response<Unit>
 
     @POST
+    suspend fun newPiSession(@Url url: HttpUrl, @Body body: PaneRequest): Response<Unit>
+
+    @POST
     suspend fun startAgent(@Url url: HttpUrl, @Body body: PaneRequest): Response<Unit>
 
     @POST

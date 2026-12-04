@@ -21,6 +21,7 @@ export type Request = Target & { instanceId: string } & (
   | ({ op: "send" } & DraftMutation)
   | { op: "listCommands" }
   | { op: "runCommand"; commandRevision: string; name: string; arguments: string }
+  | { op: "newSession" }
 );
 
 type DraftMutation = { draftRevision: string; text: string };
@@ -113,6 +114,7 @@ export function parseRequest(line: Uint8Array): Request | undefined {
     }
     if (value.op === "subscribe") return { ...target, op: "subscribe" };
     if (value.op === "listCommands") return { ...target, op: "listCommands" };
+    if (value.op === "newSession" && Object.keys(value).length === 6) return { ...target, op: "newSession" };
     if (value.op === "runCommand" && matches(value.commandRevision, INSTANCE_ID) &&
       matches(value.name, COMMAND_NAME) && supportsDraft(value.arguments)) {
       return { ...target, op: "runCommand", commandRevision: value.commandRevision, name: value.name, arguments: value.arguments };
@@ -214,7 +216,7 @@ export function createChat(instanceId: string, target: Target, pi: ChatPort) {
     };
   }
 
-  function handle(request: Exclude<Request, { op: "subscribe" }>): Reply {
+  function handle(request: Exclude<Request, { op: "subscribe" | "newSession" }>): Reply {
     const command = request.op === "listCommands" || request.op === "runCommand";
     if (request.instanceId !== instanceId || !sameTarget(target, request)) {
       return { status: command || request.op === "send" ? "conflict" : "unavailable" };

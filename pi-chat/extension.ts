@@ -1,5 +1,7 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { CustomEditor, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { TuiAltScreen, TuiMainScreen } from "@earendil-works/pi-tui";
 import { boundedText, createChat, nonce, sameTarget, toMessage, toolOutcome, type Activity, type Message, type ToolRun } from "./chat.ts";
+import { registerNewSession } from "./new-session.ts";
 import { tmuxPane } from "./pane.ts";
 import { activeEndpointGone, openEndpoint, prepareSocketDirectory } from "./socket.ts";
 
@@ -21,6 +23,7 @@ type AgentMessage = Extract<ReturnType<Session["getBranch"]>[number], { type: "m
 export default function (pi: ExtensionAPI) {
   const pane = tmuxPane(process.env);
   if (!pane) return;
+  const newSession = registerNewSession(pi);
 
   let shutdown = false;
   let fromSignal = false;
@@ -120,7 +123,18 @@ export default function (pi: ExtensionAPI) {
         }
         previousLeaf = leaf;
       }
-      const close = await openEndpoint(directory, instanceId, async (request, connected) => {
+      const liveTarget = (context: ExtensionContext) =>
+        !shutdown && !fromSignal && context.mode === "tui" && context.hasUI &&
+        context.sessionManager.getSessionId() === sessionId && pane.foreground(target);
+      let editorFocused = () => false;
+      const close = await openEndpoint(directory, instanceId, async (request, connected, flushAcceptance) => {
+        if (request.op === "newSession") {
+          return newSession.request(request, {
+            target, instanceId, context: ctx, live: liveTarget,
+            validate: async () => !shutdown && !fromSignal && await pane.validate(target, marker),
+            uiBlocked: () => compacting || prompting || !editorFocused(),
+          }, flushAcceptance);
+        }
         const command = request.op === "listCommands" || request.op === "runCommand";
         const rejected = {
           status: command || request.op === "send" || request.op === "subscribe" ? "conflict" : "unavailable",
@@ -131,13 +145,12 @@ export default function (pi: ExtensionAPI) {
         if (!valid || !connected() || shutdown || fromSignal ||
           ctx.sessionManager.getSessionId() !== sessionId || !pane.foreground(target)) return rejected;
         if (request.op === "subscribe") {
-          const liveTarget = () => !shutdown && !fromSignal &&
-            ctx.sessionManager.getSessionId() === sessionId && pane.foreground(target);
           return {
-            sample: () => liveTarget() ? chat.draftFrame() : undefined,
-            validate: async () => await pane.validate(target, marker) === true && liveTarget(),
+            sample: () => liveTarget(ctx) ? chat.draftFrame() : undefined,
+            validate: async () => await pane.validate(target, marker) === true && liveTarget(ctx),
           };
         }
+        if (newSession.blocksMutation(request)) return { status: "blocked" };
         if (request.op === "send" || (request.op === "read" && request.includeSend)) checkAncestry();
         return chat.handle(request);
       });
@@ -163,6 +176,13 @@ export default function (pi: ExtensionAPI) {
         }
         return;
       }
+      // Pi's built-in selectors take focus without emitting ui_prompt events.
+      // A zero-line widget gives us the public TUI focus query without changing the editor.
+      ctx.ui.setWidget("glowkin-chat-focus", (tui) => {
+        editorFocused = () => (tui instanceof TuiMainScreen || tui instanceof TuiAltScreen) &&
+          tui.getFocusedComponent() instanceof CustomEditor && !tui.hasOverlay();
+        return { render: () => [], invalidate() {} };
+      }, { placement: "belowEditor" });
       invalidateDraft = chat.invalidate;
       resetHistory = () => {
         previousLeaf = ctx.sessionManager.getLeafId();

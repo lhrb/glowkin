@@ -34,6 +34,18 @@ The script also enables pane input, which commands require. Keep your existing b
 
 In an open chat, type `/` or tap **+ → Commands**. Select a prompt or skill, add optional arguments, and tap **Send**. This does not change the shared PC draft. See the [API contract](docs/pi-commands-api.md).
 
+## Start a fresh Pi session from chat
+
+Update the bridge and `pi-chat` extension, then start the bridge with:
+
+```sh
+./server/run-server.sh --enable-pi-new-session
+```
+
+Keep your existing bind and tmux socket arguments. The script also enables the required pane input. Enable this only on a trusted network: the bridge has no authentication.
+
+When Pi is idle and the shared draft is empty, tap **+ → New session**. This starts a fresh conversation in the same pane without deleting the old session. Tap **Reopen chat** to read the current session after Pi accepts the request. See the [API contract](docs/pi-new-session-api.md).
+
 ## Start Pi through the bridge
 
 Enable `--enable-start-agent` on the PC bridge to allow reachable peers to start Pi. It is off by default and independent of `--enable-pane-input`. Use only on a trusted network: the bridge has no authentication. To opt in without the pane-input flag that `run-server.sh` adds, run the bridge directly:

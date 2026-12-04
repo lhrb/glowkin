@@ -26,7 +26,7 @@ use crate::features::workspace::{
     CHAT_REQUEST_LIMIT, ChatSnapshot, DraftText, InputError, LiteralText, OpenError, PaneActivity,
     PaneInput, PaneInputCommand, PaneKey, PaneTarget, PiChatError, PiCommandInvocation,
     PiInstanceId, ReadError, Target, Tmux, UnreadToken, Workspace, edit_pi_draft, list_pi_commands,
-    read_pi_chat, run_pi_command, send_pi_draft, stream_pi_draft,
+    new_pi_session, read_pi_chat, run_pi_command, send_pi_draft, stream_pi_draft,
 };
 
 const SNAPSHOT_PATH: &str = "/v1/connection/snapshot";
@@ -41,6 +41,7 @@ const SEND_PI_DRAFT_PATH: &str = "/v1/workspace/send-pi-draft";
 const STREAM_PI_DRAFT_PATH: &str = "/v1/workspace/stream-pi-draft";
 const LIST_PI_COMMANDS_PATH: &str = "/v1/workspace/list-pi-commands";
 const RUN_PI_COMMAND_PATH: &str = "/v1/workspace/run-pi-command";
+const NEW_PI_SESSION_PATH: &str = "/v1/workspace/new-pi-session";
 const DRAFT_ACK: &str = "x-glowkin-draft-revision";
 const CHAT_DETAILS: &str = "x-glowkin-chat-details";
 const CHAT_UNREAD: &str = "x-glowkin-pi-unread";
@@ -55,6 +56,7 @@ struct BridgeState {
     tmux: Tmux,
     enable_pane_input: bool,
     enable_pi_commands: bool,
+    enable_pi_new_session: bool,
     enable_start_agent: bool,
     draft_slots: Arc<Semaphore>,
 }
@@ -77,6 +79,7 @@ fn router(state: BridgeState) -> Router {
         .route(STREAM_PI_DRAFT_PATH, post(draft_stream))
         .route(LIST_PI_COMMANDS_PATH, post(list_commands))
         .route(RUN_PI_COMMAND_PATH, post(run_command))
+        .route(NEW_PI_SESSION_PATH, post(new_session))
         .with_state(Arc::new(state))
 }
 
@@ -85,6 +88,7 @@ pub(super) async fn serve(
     snapshot: Snapshot,
     enable_pane_input: bool,
     enable_pi_commands: bool,
+    enable_pi_new_session: bool,
     enable_start_agent: bool,
     tmux: Tmux,
 ) -> io::Result<()> {
@@ -95,6 +99,7 @@ pub(super) async fn serve(
             tmux,
             enable_pane_input,
             enable_pi_commands,
+            enable_pi_new_session,
             enable_start_agent,
             draft_slots: Arc::new(Semaphore::new(8)),
         }));
@@ -137,6 +142,7 @@ async fn wire_contract(request: Request, next: Next) -> Response {
             | STREAM_PI_DRAFT_PATH
             | LIST_PI_COMMANDS_PATH
             | RUN_PI_COMMAND_PATH
+            | NEW_PI_SESSION_PATH
     );
     // Axum normally ignores queries for routing and accepts HEAD on GET routes.
     let mut response = if !matches!(
@@ -683,6 +689,28 @@ struct PiTargetRequest {
     bridge_revision: String,
 }
 
+impl PiTargetRequest {
+    async fn read(request: Request) -> Result<Self, StatusCode> {
+        let body = read_json_body(request, TARGET_BODY_LIMIT).await?;
+        parse_object(&body).ok_or(StatusCode::BAD_REQUEST)
+    }
+
+    fn resolve(&self, bridge_revision: &str) -> Result<(PaneTarget, PiInstanceId<'_>), StatusCode> {
+        let target = pane_target(
+            &self.session_id,
+            &self.generation,
+            &self.window_id,
+            &self.pane_id,
+        )
+        .ok_or(StatusCode::BAD_REQUEST)?;
+        let instance = PiInstanceId::new(&self.instance_id).ok_or(StatusCode::BAD_REQUEST)?;
+        if self.bridge_revision != bridge_revision {
+            return Err(StatusCode::CONFLICT);
+        }
+        Ok((target, instance))
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RunCommandRequest {
@@ -702,19 +730,8 @@ async fn list_commands(State(state): State<Arc<BridgeState>>, request: Request) 
         return StatusCode::FORBIDDEN.into_response();
     }
     let result = async {
-        let body = read_json_body(request, TARGET_BODY_LIMIT).await?;
-        let request: PiTargetRequest = parse_object(&body).ok_or(StatusCode::BAD_REQUEST)?;
-        let target = pane_target(
-            &request.session_id,
-            &request.generation,
-            &request.window_id,
-            &request.pane_id,
-        )
-        .ok_or(StatusCode::BAD_REQUEST)?;
-        let instance = PiInstanceId::new(&request.instance_id).ok_or(StatusCode::BAD_REQUEST)?;
-        if request.bridge_revision != state.snapshot.revision {
-            return Err(StatusCode::CONFLICT);
-        }
+        let request = PiTargetRequest::read(request).await?;
+        let (target, instance) = request.resolve(&state.snapshot.revision)?;
         list_pi_commands(&state.tmux, target, instance)
             .await
             .map_err(chat_error_status)
@@ -748,6 +765,21 @@ async fn run_command(State(state): State<Arc<BridgeState>>, request: Request) ->
             return Err(StatusCode::CONFLICT);
         }
         run_pi_command(&state.tmux, target, instance, invocation)
+            .await
+            .map_err(chat_error_status)
+    }
+    .await;
+    result.map_or_else(|status| status, |()| StatusCode::NO_CONTENT)
+}
+
+async fn new_session(State(state): State<Arc<BridgeState>>, request: Request) -> StatusCode {
+    if !(state.enable_pi_new_session && state.enable_pane_input) {
+        return StatusCode::FORBIDDEN;
+    }
+    let result = async {
+        let request = PiTargetRequest::read(request).await?;
+        let (target, instance) = request.resolve(&state.snapshot.revision)?;
+        new_pi_session(&state.tmux, target, instance)
             .await
             .map_err(chat_error_status)
     }
@@ -899,9 +931,10 @@ mod tests {
 
     const INSTANCE: &str = "0123456789abcdef0123456789abcdef";
 
-    fn command_router(
+    fn chat_router(
         enable_pane_input: bool,
         enable_pi_commands: bool,
+        enable_pi_new_session: bool,
     ) -> impl Service<Request, Response = Response, Error = Infallible> {
         ServiceBuilder::new()
             .layer(middleware::from_fn(wire_contract))
@@ -912,6 +945,7 @@ mod tests {
                 tmux: Tmux::new(None),
                 enable_pane_input,
                 enable_pi_commands,
+                enable_pi_new_session,
                 enable_start_agent: false,
                 draft_slots: Arc::new(Semaphore::new(8)),
             }))
@@ -927,8 +961,13 @@ mod tests {
 
     #[tokio::test]
     async fn both_command_routes_require_both_flags() {
-        for (pane_input, pi_commands) in [(false, false), (true, false), (false, true)] {
-            let mut app = command_router(pane_input, pi_commands);
+        for (pane_input, pi_commands, new_session) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (true, false, true),
+        ] {
+            let mut app = chat_router(pane_input, pi_commands, new_session);
             for path in [LIST_PI_COMMANDS_PATH, RUN_PI_COMMAND_PATH] {
                 let request = command_post(path, "{}", "application/json");
                 let response = app.call(request).await.unwrap();
@@ -940,7 +979,7 @@ mod tests {
 
     #[tokio::test]
     async fn validates_command_requests_before_accessing_the_target() {
-        let mut app = command_router(true, true);
+        let mut app = chat_router(true, true, false);
         let stale = format!(r#"{IDENTITY},"instanceId":"{INSTANCE}","bridgeRevision":"stale""#);
         let run = format!(r#"{stale},"commandRevision":"{INSTANCE}","name":"skill:Review""#);
         let json = "application/json";
@@ -1033,6 +1072,100 @@ mod tests {
             let request = command_post(path, &format!("{{{fields}}}"), media);
             assert_eq!(app.call(request).await.unwrap().status(), status, "{path}");
         }
+    }
+
+    #[tokio::test]
+    async fn routes_new_session_only_with_its_own_flag_and_pane_input() {
+        let body = format!(r#"{{{IDENTITY},"instanceId":"{INSTANCE}","bridgeRevision":"stale"}}"#);
+        for (pane_input, pi_commands, new_session, status) in [
+            (false, false, false, StatusCode::FORBIDDEN),
+            (true, false, false, StatusCode::FORBIDDEN),
+            (true, true, false, StatusCode::FORBIDDEN),
+            (false, true, true, StatusCode::FORBIDDEN),
+            (true, false, true, StatusCode::CONFLICT),
+            (true, true, true, StatusCode::CONFLICT),
+        ] {
+            let mut app = chat_router(pane_input, pi_commands, new_session);
+            let request = command_post(NEW_PI_SESSION_PATH, &body, "application/json");
+            let response = app.call(request).await.unwrap();
+            assert_eq!(response.status(), status);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        }
+
+        let mut app = chat_router(true, false, true);
+        let response = app
+            .call(
+                Request::get(NEW_PI_SESSION_PATH)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        let request = command_post(
+            &format!("{NEW_PI_SESSION_PATH}?x=1"),
+            &body,
+            "application/json",
+        );
+        assert_eq!(
+            app.call(request).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn new_session_preserves_strict_target_and_body_rules() {
+        let mut app = chat_router(true, false, true);
+        let body = format!(r#"{{{IDENTITY},"instanceId":"{INSTANCE}","bridgeRevision":"stale"}}"#);
+        for invalid in [
+            format!(r#"["$1","2-3","@4","%5","{INSTANCE}","stale"]"#),
+            format!("{body} {{}}"),
+            body.replace(r#","bridgeRevision":"stale""#, ""),
+            body.replace(r#""stale""#, "42"),
+            body.replace('}', r#","text":""}"#),
+            body.replace('}', r#","paneId":"%5"}"#),
+            body.replace("%5", "%05"),
+            body.replace(INSTANCE, &INSTANCE.to_uppercase()),
+        ] {
+            let request = command_post(NEW_PI_SESSION_PATH, &invalid, "application/json");
+            assert_eq!(
+                app.call(request).await.unwrap().status(),
+                StatusCode::BAD_REQUEST,
+                "{invalid}"
+            );
+        }
+
+        let exact_limit = format!("{body}{}", " ".repeat(TARGET_BODY_LIMIT - body.len()));
+        let over_limit = format!("{exact_limit} ");
+        for (payload, media, status) in [
+            (&exact_limit, "application/json", StatusCode::CONFLICT),
+            (
+                &over_limit,
+                "application/json",
+                StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+            (&body, "text/plain", StatusCode::UNSUPPORTED_MEDIA_TYPE),
+        ] {
+            let request = command_post(NEW_PI_SESSION_PATH, payload, media);
+            assert_eq!(app.call(request).await.unwrap().status(), status);
+        }
+
+        let mut request = command_post(NEW_PI_SESSION_PATH, &body, "application/json");
+        request.headers_mut().insert(
+            header::ORIGIN,
+            header::HeaderValue::from_static("https://example.test"),
+        );
+        assert_eq!(
+            app.call(request).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let mut request = command_post(NEW_PI_SESSION_PATH, &body, "application/json");
+        request.headers_mut().remove(header::CONTENT_LENGTH);
+        assert_eq!(
+            app.call(request).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
     }
 
     fn parse_input(input: &str) -> Option<PaneInputCommand> {

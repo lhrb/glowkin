@@ -190,6 +190,16 @@ pub(crate) async fn run_pi_command(
     pi_chat_socket::run_command(&target, instance, invocation).await
 }
 
+pub(crate) async fn new_pi_session(
+    tmux: &Tmux,
+    target: PaneTarget,
+    expected: PiInstanceId<'_>,
+) -> Result<(), PiChatError> {
+    let marker = tmux.pi_chat_marker(&target).await?;
+    let instance = active_instance(marker.as_deref(), Some(expected))?;
+    pi_chat_socket::new_session(&target, instance).await
+}
+
 fn active_instance<'a>(
     marker: Option<&'a str>,
     expected: Option<PiInstanceId<'_>>,

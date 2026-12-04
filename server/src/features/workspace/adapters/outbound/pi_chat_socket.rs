@@ -65,6 +65,8 @@ enum Operation<'a> {
         name: &'a str,
         arguments: &'a str,
     },
+    #[serde(rename = "newSession")]
+    NewSession,
 }
 
 #[derive(Deserialize)]
@@ -445,6 +447,15 @@ pub(super) async fn run_command(
     .into_result()
 }
 
+pub(super) async fn new_session(
+    target: &PaneTarget,
+    instance: PiInstanceId<'_>,
+) -> Result<(), PiChatError> {
+    exchange::<HandoffReply>(target, instance, Operation::NewSession)
+        .await?
+        .into_result()
+}
+
 async fn exchange<T: DeserializeOwned>(
     target: &PaneTarget,
     instance: PiInstanceId<'_>,
@@ -717,6 +728,63 @@ mod tests {
                 Some(PiChatError::Uncertain)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn exchanges_new_session_with_exact_identity_and_maps_handoff_replies() {
+        let target = PaneTarget {
+            session: crate::features::workspace::Target {
+                session_id: 1,
+                server_pid: 2,
+                server_start: 3,
+            },
+            window_id: 4,
+            pane_id: 5,
+        };
+        let request = super::request(
+            &target,
+            PiInstanceId::new(ID).unwrap(),
+            Operation::NewSession,
+        );
+        let expected = json!({
+            "op":"newSession", "sessionId":"$1", "generation":"2-3",
+            "windowId":"@4", "paneId":"%5", "instanceId":ID,
+        });
+        for (reply, result) in [
+            (b"{\"status\":\"ok\"}\n".as_slice(), Ok(())),
+            (b"{\"status\":\"conflict\"}\n", Err(PiChatError::Conflict)),
+            (b"{\"status\":\"blocked\"}\n", Err(PiChatError::Conflict)),
+            (
+                b"{\"status\":\"unavailable\"}\n",
+                Err(PiChatError::Unsupported),
+            ),
+            (b"", Err(PiChatError::Uncertain)),
+            (b"{\"status\":\"ok\"}", Err(PiChatError::Uncertain)),
+            (
+                b"{\"status\":\"ok\",\"extra\":true}\n",
+                Err(PiChatError::Uncertain),
+            ),
+        ] {
+            let fixture = Fixture::new();
+            let (response, seen) = timeout(DEADLINE, async {
+                tokio::join!(
+                    exchange_at::<HandoffReply>(&fixture.root, fixture.uid, &request),
+                    fake_pi(fixture.bind(), reply)
+                )
+            })
+            .await
+            .unwrap();
+            assert_eq!(seen, expected);
+            assert_eq!(response.and_then(HandoffReply::into_result), result);
+        }
+
+        let fixture = Fixture::new();
+        assert_eq!(
+            exchange_at::<HandoffReply>(&fixture.root, fixture.uid, &request)
+                .await
+                .err(),
+            Some(PiChatError::Uncertain)
+        );
     }
 
     #[tokio::test]

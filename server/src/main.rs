@@ -25,6 +25,9 @@ struct Args {
     /// Allow reachable peers to list and run Pi prompts and skills (requires pane input).
     #[arg(long)]
     enable_pi_commands: bool,
+    /// Allow reachable peers to start a fresh session in eligible Pi chats (requires pane input).
+    #[arg(long)]
+    enable_pi_new_session: bool,
     /// Allow reachable peers to start Pi in eligible project folders.
     #[arg(long)]
     enable_start_agent: bool,
@@ -50,6 +53,12 @@ async fn main() -> io::Result<()> {
             and skills in eligible Pi chats."
         );
     }
+    if args.enable_pane_input && args.enable_pi_new_session {
+        eprintln!(
+            "WARNING: Pi new session is enabled. Any reachable peer can start a fresh session \
+            in eligible Pi chats."
+        );
+    }
     if args.enable_start_agent {
         eprintln!(
             "WARNING: agent launch is enabled. Any reachable peer can start Pi as the tmux user \
@@ -60,7 +69,14 @@ async fn main() -> io::Result<()> {
     println!("Bridge listening on {}", listener.local_addr()?);
     tokio::select! {
         result = tokio::signal::ctrl_c() => result,
-        result = features::connection::serve(listener, args.enable_pane_input, args.enable_pi_commands, args.enable_start_agent, args.tmux_socket) => result,
+        result = features::connection::serve(
+            listener,
+            args.enable_pane_input,
+            args.enable_pi_commands,
+            args.enable_pi_new_session,
+            args.enable_start_agent,
+            args.tmux_socket,
+        ) => result,
     }
 }
 
@@ -77,5 +93,18 @@ mod tests {
         let commands_only = Args::try_parse_from(["bridge", "--enable-pi-commands"]).unwrap();
         assert!(commands_only.enable_pi_commands);
         assert!(!commands_only.enable_pane_input);
+    }
+
+    #[test]
+    fn pi_new_session_is_an_independent_opt_in() {
+        let other_flags =
+            Args::try_parse_from(["bridge", "--enable-pane-input", "--enable-pi-commands"])
+                .unwrap();
+        assert!(!other_flags.enable_pi_new_session);
+
+        let new_session_only = Args::try_parse_from(["bridge", "--enable-pi-new-session"]).unwrap();
+        assert!(new_session_only.enable_pi_new_session);
+        assert!(!new_session_only.enable_pane_input);
+        assert!(!new_session_only.enable_pi_commands);
     }
 }

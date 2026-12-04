@@ -216,6 +216,40 @@ class HttpSnapshotTransportTest {
         }
     }
 
+    @Test fun newSessionPostsOnlyTheExactTargetAndNeverFollowsRedirectsOrReplays() {
+        val requests = mutableListOf<String>()
+        serve(listOf(503 to "", 307 to "", 204 to ""), requests, extraHeaders = { index ->
+            when (index) {
+                0 -> "Retry-After: 0\r\n"
+                1 -> "Location: /wrong-target\r\n"
+                else -> ""
+            }
+        }) { endpoint ->
+            val transport = transport(timeoutMillis = 1500)
+            repeat(2) { assertEquals(PiNewSessionOutcome.UNCERTAIN, transport.newPiSession(endpoint, target, "bridge", "pi")) }
+            assertEquals(PiNewSessionOutcome.ACCEPTED, transport.newPiSession(endpoint, target, "bridge", "pi"))
+        }
+        assertEquals(3, requests.size)
+        for (request in requests) {
+            assertEquals("POST /v1/workspace/new-pi-session HTTP/1.1", request.lineSequence().first())
+            assertTrue(request.lineSequence().any { it.equals("Content-Type: application/json", ignoreCase = true) })
+            val fields = Json.parseToJsonElement(request.substringAfter("\r\n\r\n")).jsonObject
+            assertEquals(mapOf("sessionId" to target.session.id, "generation" to target.session.generation,
+                "windowId" to target.windowId, "paneId" to target.paneId, "instanceId" to "pi", "bridgeRevision" to "bridge"),
+                fields.mapValues { (_, value) -> value.jsonPrimitive.also { assertTrue(it.isString) }.content })
+        }
+    }
+
+    @Test fun newSessionResponseSeparatesAcceptanceDefinitiveRejectionsAndUncertainty() {
+        for ((code, outcome) in mapOf(
+            204 to PiNewSessionOutcome.ACCEPTED,
+            400 to PiNewSessionOutcome.INVALID, 413 to PiNewSessionOutcome.INVALID, 415 to PiNewSessionOutcome.INVALID,
+            403 to PiNewSessionOutcome.DISABLED, 404 to PiNewSessionOutcome.UNSUPPORTED,
+            409 to PiNewSessionOutcome.BLOCKED, 410 to PiNewSessionOutcome.EXITED,
+        )) assertEquals(outcome, piNewSessionOutcome(code))
+        for (code in listOf(null, 503, 502, 500, 200)) assertEquals(PiNewSessionOutcome.UNCERTAIN, piNewSessionOutcome(code))
+    }
+
     @Test fun startAgentSendsOnlyTheAnchorAndNeverReplaysAnUnconfirmedLaunch() {
         val requests = mutableListOf<String>()
         serve(listOf(503 to "", 204 to "", 409 to "", 403 to ""), requests,

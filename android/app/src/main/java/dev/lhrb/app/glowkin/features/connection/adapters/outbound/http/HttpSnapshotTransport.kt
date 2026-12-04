@@ -150,6 +150,11 @@ internal class HttpSnapshotTransport @Inject constructor(private val http: Bridg
         return piCommandRunOutcome(code)
     }
 
+    fun newPiSession(endpoint: Endpoint, target: PaneTarget, bridgeRevision: String, instanceId: String): PiNewSessionOutcome =
+        piNewSessionOutcome(mutate {
+            api.newPiSession(endpoint.workspaceUrl("new-pi-session"), target.request(instanceId).copy(bridgeRevision = bridgeRevision))
+        }?.code())
+
     fun startAgent(endpoint: Endpoint, target: PaneTarget): ChangeOutcome =
         when (mutate { api.startAgent(endpoint.workspaceUrl("start-agent"), target.request(null)) }?.code()) {
             204 -> ChangeOutcome.APPLIED
@@ -179,6 +184,16 @@ private fun <T> Response<T>.discardError(): Response<T> = apply { errorBody()?.c
 internal fun piCommandRunOutcome(code: Int?): PiCommandRun = when (code) {
     204 -> PiCommandRun.HandedToPi
     else -> commandFailure(code)?.let(PiCommandRun::Rejected) ?: PiCommandRun.Uncertain
+}
+
+internal fun piNewSessionOutcome(code: Int?): PiNewSessionOutcome = when (code) {
+    204 -> PiNewSessionOutcome.ACCEPTED
+    400, 413, 415 -> PiNewSessionOutcome.INVALID
+    403 -> PiNewSessionOutcome.DISABLED
+    404 -> PiNewSessionOutcome.UNSUPPORTED
+    409 -> PiNewSessionOutcome.BLOCKED
+    410 -> PiNewSessionOutcome.EXITED
+    else -> PiNewSessionOutcome.UNCERTAIN
 }
 
 private fun commandFailure(code: Int?): PiCommandFailure? = when (code) {

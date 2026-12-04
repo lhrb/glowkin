@@ -1,6 +1,6 @@
 # Pi prompt and skill commands
 
-Android discovers commands for the open Pi chat. Glowkin does not expose built-ins (`/new`, `/resume`, `/tree`) or extension commands through this API. Command input stays on the phone and never edits or clears the shared draft. Existing chat and literal Send APIs are unchanged.
+Android discovers commands for the open Pi chat. Glowkin does not expose built-ins (`/new`, `/resume`, `/tree`) or extension commands through this API. **New session** is a [separate chat action](pi-new-session-api.md). Command input stays on the phone and never edits or clears the shared draft. Existing chat and literal Send APIs are unchanged.
 
 ## HTTP (Android → Rust bridge)
 

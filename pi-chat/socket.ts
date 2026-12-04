@@ -53,7 +53,9 @@ export function activeEndpointGone(directory: string, marker: string): Promise<b
 export async function openEndpoint(
   directory: string,
   instanceId: string,
-  dispatch: (request: Request, connected: () => boolean) => Promise<Reply | DraftSubscription>,
+  dispatch: (
+    request: Request, connected: () => boolean, flushAcceptance: () => Promise<boolean>,
+  ) => Promise<Reply | DraftSubscription | undefined>,
 ): Promise<(() => void) | undefined> {
   const path = join(directory, `${instanceId}.sock`);
   const clients = new Set<Socket>();
@@ -100,11 +102,25 @@ export async function openEndpoint(
         socket.on("data", () => socket.destroy());
         socket.resume();
       }
-      // Recognized command ops reserve "unavailable" for unsupported peers.
-      // A send or command run can also have reached Pi before a failure.
-      const disconnectOnFailure = request.op === "send" || request.op === "listCommands" || request.op === "runCommand";
-      void dispatch(request, () => !socket.destroyed).then((reply) => {
-        if (socket.destroyed) return;
+      // Don't turn an uncertain outcome into a definite rejection or an unsupported peer.
+      const disconnectOnFailure = request.op === "send" || request.op === "listCommands" ||
+        request.op === "runCommand" || request.op === "newSession";
+      const flushAcceptance = () => new Promise<boolean>((resolve) => {
+        if (request.op !== "newSession" || socket.destroyed || socket.writableEnded) return resolve(false);
+        function finish(flushed: boolean) {
+          socket.off("finish", onFinish);
+          socket.off("close", onClose);
+          resolve(flushed);
+        }
+        const onFinish = () => finish(!socket.destroyed);
+        const onClose = () => finish(false);
+        // 'finish' means the reply reached the OS, not that the peer read it.
+        socket.once("finish", onFinish);
+        socket.once("close", onClose);
+        socket.end('{"status":"ok"}\n');
+      });
+      void dispatch(request, () => !socket.destroyed, flushAcceptance).then((reply) => {
+        if (!reply || socket.destroyed) return;
         if ("sample" in reply) {
           clearTimeout(timer);
           subscribe(socket, reply);

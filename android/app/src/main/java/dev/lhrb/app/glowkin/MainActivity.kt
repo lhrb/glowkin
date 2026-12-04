@@ -31,6 +31,7 @@ import dagger.hilt.android.AndroidEntryPoint
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ConnectionController
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ConnectionViewModel
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PanePreview
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PiChatReopen
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PiSendNotice
 import dev.lhrb.app.glowkin.features.connection.domain.*
 import dev.lhrb.app.glowkin.ui.theme.GlowkinTheme
@@ -194,6 +195,16 @@ class MainActivity : ComponentActivity() {
         val chat = pane.chat
         val snapshot = chat?.snapshot
         val chosen = pane.selection
+        val newSessionDraft = pane.newSessionDraft(state, mutating)
+        val sessionFeedback: @Composable () -> Unit = {
+            PiNewSessionFeedback(
+                pane.requestingSession, pane.newSessionOutcome,
+                reopening = pane.chatReopen == PiChatReopen.READING,
+                reopenFailed = pane.chatReopen == PiChatReopen.FAILED,
+                canReopen = !mutating && chosen?.reopenRevision(state) != null,
+                onReopen = { if (chosen != null) connection.reopenPiChat(chosen) },
+            )
+        }
         val recovery = pane.draft?.recovery
         val discardRecovery = { if (chosen != null) connection.discardDraftRecovery(chosen) }
         val reviewed = (pane.sendNotice as? PiSendNotice.Unconfirmed)?.attempt
@@ -260,9 +271,21 @@ class MainActivity : ComponentActivity() {
                     commandSendReady = chosen?.matches(state) == true && !state.needsReconciliation &&
                         !mutating && !pane.syncingDraft && liveSnapshot?.inputEnabled == true &&
                         liveSnapshot.activity == PiActivity.IDLE && !liveSnapshot.queued,
+                    showNewSession = liveSnapshot != null,
+                    onNewSession = if (chosen != null && newSessionDraft != null) {
+                        { connection.newPiSession(chosen, newSessionDraft) }
+                    } else null,
+                    sessionActionsLocked = pane.sessionActionsLocked,
+                    sessionFeedback = sessionFeedback,
                 )
             }
+        } else if (pane.sessionActionsLocked) {
+            Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                sessionFeedback()
+            }
         } else AgentEntryStatus(pane.route, state.error, modifier) {
+            sessionFeedback()
             if (recovery != null) PiDraftRecovery(recovery, discardRecovery)
             pane.commands?.let { commands ->
                 PiCommandFeedback(commands)

@@ -66,6 +66,7 @@ import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.core.view.SoftwareKeyboardControllerCompat
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PiSendNotice
 import dev.lhrb.app.glowkin.features.connection.domain.PiActivity
+import dev.lhrb.app.glowkin.features.connection.domain.PiNewSessionOutcome
 import dev.lhrb.app.glowkin.features.connection.domain.PiToolRun
 import dev.lhrb.app.glowkin.features.connection.domain.PiToolState
 import dev.lhrb.app.glowkin.features.connection.domain.isValidPiDraft
@@ -115,6 +116,10 @@ internal fun PiChatDetail(
     toolRuns: List<PiToolRun> = emptyList(),
     commands: PiComposerCommands? = null,
     commandSendReady: Boolean = true,
+    showNewSession: Boolean = false,
+    onNewSession: (() -> Boolean)? = null,
+    sessionActionsLocked: Boolean = false,
+    sessionFeedback: @Composable () -> Unit = {},
 ) {
     val quietSync = pendingDraft && notice == null && draftRecovery == null
     var showSyncHint by remember(quietSync) { mutableStateOf(false) }
@@ -246,10 +251,11 @@ internal fun PiChatDetail(
             if (queued) {
                 Text("Work queued on PC", style = MaterialTheme.typography.terminalMetadata)
             }
-            if (draftRecovery != null) PiDraftRecovery(draftRecovery, onDiscardDraftRecovery)
-            PiSendControls(sending, sendNotice, sendFeedback, sendDraft, sendAndFollow, onStopTrackingSend)
-            if (draft == null) Text("Draft unavailable. Send on PC.", style = MaterialTheme.typography.bodyMedium)
-            if (draft != null || commands != null) {
+            sessionFeedback()
+            if (!sessionActionsLocked && draftRecovery != null) PiDraftRecovery(draftRecovery, onDiscardDraftRecovery)
+            if (!sessionActionsLocked) PiSendControls(sending, sendNotice, sendFeedback, sendDraft, sendAndFollow, onStopTrackingSend)
+            if (!sessionActionsLocked && draft == null) Text("Draft unavailable. Send on PC.", style = MaterialTheme.typography.bodyMedium)
+            if (!sessionActionsLocked && (draft != null || commands != null)) {
                 if (!offersSend && sendFeedback == null && sendNotice == null) {
                     Text(if (canEdit) "Send on PC" else "Read-only draft. Send on PC.", style = MaterialTheme.typography.bodySmall)
                 }
@@ -264,6 +270,10 @@ internal fun PiChatDetail(
                     modelLabel = model,
                     commands = commands,
                     commandSendReady = commandSendReady,
+                    showNewSession = showNewSession,
+                    onNewSession = onNewSession?.let { start ->
+                        { if (start()) SoftwareKeyboardControllerCompat(view).hide() }
+                    },
                     onCommandStarted = {
                         SoftwareKeyboardControllerCompat(view).hide()
                         jumpToLatest()
@@ -289,6 +299,8 @@ internal fun PiComposer(
     commands: PiComposerCommands? = null,
     commandSendReady: Boolean = true,
     onCommandStarted: () -> Unit = {},
+    showNewSession: Boolean = false,
+    onNewSession: (() -> Unit)? = null,
 ) {
     var focused by remember { mutableStateOf(initiallyFocused) }
     var menuOpen by remember { mutableStateOf(false) }
@@ -398,8 +410,18 @@ internal fun PiComposer(
                                     commands.browse()
                                     focusRequest++
                                 })
-                            } else {
+                            } else if (!showNewSession) {
                                 PiComposerExampleAction { menuOpen = false }
+                            }
+                            if (showNewSession) {
+                                DropdownMenuItem(
+                                    text = { Text("New session") },
+                                    enabled = onNewSession != null,
+                                    onClick = {
+                                        menuOpen = false
+                                        onNewSession?.invoke()
+                                    },
+                                )
                             }
                         }
                     }
@@ -441,6 +463,39 @@ internal fun PiComposer(
 @Composable
 private fun PiComposerExampleAction(onClick: () -> Unit) {
     DropdownMenuItem(text = { Text("Example") }, onClick = onClick)
+}
+
+@Composable
+internal fun PiNewSessionFeedback(
+    requesting: Boolean,
+    outcome: PiNewSessionOutcome?,
+    reopening: Boolean,
+    reopenFailed: Boolean,
+    canReopen: Boolean,
+    onReopen: () -> Unit,
+) {
+    val message = if (requesting) "Requesting a new session…" else when (outcome) {
+        PiNewSessionOutcome.ACCEPTED -> "Pi accepted the request. It may still be switching or may cancel it. Reopen to read the current chat."
+        PiNewSessionOutcome.UNCERTAIN -> "Could not confirm whether Pi accepted the request. Reopen to read the current chat."
+        PiNewSessionOutcome.BLOCKED -> "New session not started. The bridge or Pi may be busy, the draft may not be empty, or the chat changed."
+        PiNewSessionOutcome.DISABLED -> "New session is disabled on the PC bridge."
+        PiNewSessionOutcome.UNSUPPORTED -> "New session is unsupported. Update the PC bridge and Pi extension."
+        PiNewSessionOutcome.EXITED -> "New session not started. This Pi instance exited."
+        PiNewSessionOutcome.INVALID -> "The bridge rejected the New session request."
+        null -> return
+    }
+    Text(message, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodyMedium)
+    if (outcome?.requiresReopen == true) {
+        val status = when {
+            reopening -> "Reading the current chat…"
+            !canReopen -> "Reopen is available when the same pane is reachable."
+            reopenFailed -> "Could not read the current chat. Try Reopen chat again."
+            else -> null
+        }
+        if (status != null) Text(status, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            style = MaterialTheme.typography.bodySmall)
+        TextButton(onClick = onReopen, enabled = canReopen && !reopening) { Text("Reopen chat") }
+    }
 }
 
 @Composable
