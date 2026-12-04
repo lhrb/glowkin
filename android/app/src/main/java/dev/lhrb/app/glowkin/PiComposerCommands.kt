@@ -4,8 +4,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
@@ -19,109 +17,88 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.DialogProperties
-import androidx.compose.ui.window.SecureFlagPolicy
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import dev.lhrb.app.glowkin.features.connection.domain.*
 
-internal data class PiSlashCommand(val invocation: String, val label: String, val description: String)
-
+// Compose observes a snapshot; the phone-only input and delivery policy stay JVM-testable.
 internal class PiComposerCommands(
-    private val catalog: List<PiSlashCommand>,
-    private val onPrompt: (invocation: String, arguments: String) -> Unit,
-    private val onNewChat: () -> Unit,
+    private val list: (PiComposerCommands, PiCommandComposer.Discovery) -> Unit,
+    private val run: (PiComposerCommands) -> Boolean,
+    private val onReviewed: () -> Unit = {},
 ) {
-    private sealed interface Input {
-        val text: String
-
-        data class Search(override val text: String) : Input
-        data class Arguments(override val text: String, val prompt: PiSlashCommand?) : Input
-    }
-
-    // Command edits never enter the shared draft, even after the chip is removed.
-    private var input by mutableStateOf<Input?>(null)
-    private var browsing by mutableStateOf(false)
-    var confirmingNewChat by mutableStateOf(false)
+    private val composer = PiCommandComposer()
+    var view by mutableStateOf(composer.view)
         private set
 
-    val text: String? get() = input?.text
-    val prompt: PiSlashCommand? get() = (input as? Input.Arguments)?.prompt
-    val hasDetachedArguments: Boolean get() = input is Input.Arguments && prompt == null
-    val pickerOpen: Boolean get() = !confirmingNewChat && (browsing || input is Input.Search)
-    val blocksChatSend: Boolean get() = input != null || browsing || confirmingNewChat
-
-    val matches: List<PiSlashCommand>
-        get() {
-            val search = (input as? Input.Search)?.text.orEmpty()
-            val query = if (browsing) "" else search.removePrefix("/").takeWhile { !it.isWhitespace() }
-            return catalog.filter {
-                it.invocation.contains(query, ignoreCase = true) || it.label.contains(query, ignoreCase = true)
-            }
-        }
-
-    fun edit(text: String): Boolean {
-        val current = input
-        input = when {
-            current is Input.Arguments -> if (text.isEmpty() && current.prompt == null) null else current.copy(text = text)
-            text.startsWith('/') -> {
-                browsing = false
-                Input.Search(text)
-            }
-            current is Input.Search -> text.takeIf { it.isNotEmpty() }?.let { Input.Arguments(it, null) }
-            else -> return false
-        }
-        return true
+    fun edit(before: String, text: String, wasLocal: Boolean = view.blocksChatSend): Boolean {
+        val wasOpen = view.pickerOpen
+        val handled = update { edit(before, text, wasLocal) }
+        if (!wasOpen && view.pickerOpen) refresh()
+        return handled
     }
 
     fun browse() {
-        browsing = true
+        update { browse() }
+        refresh()
     }
 
-    fun closePicker() {
-        browsing = false
-        if (input is Input.Search) input = null
+    fun refresh() { update { discover() }?.let { list(this, it) } }
+    fun closePicker() = update { closePicker() }
+    fun select(command: PiCommand) = update { select(command) }
+    fun removeCommand() = update { removeCommand() }
+    fun send() = run(this)
+    fun begin() = update { begin() }
+    fun listed(request: PiCommandComposer.Discovery, result: PiCommandList) = update { listed(request, result) }
+    fun finished(attempt: PiCommandComposer.Attempt, result: PiCommandRun) = update { finished(attempt, result) }
+    fun restoreUncertainty() = update { restoreUncertainty() }
+    fun reviewedChat() {
+        if (view.outcome != PiCommandRun.Uncertain) return
+        onReviewed()
+        update { reviewedChat() }
+        if (view.pickerOpen) refresh()
     }
+    fun invalidateRoute() = update { invalidateRoute() }
 
-    fun select(command: PiSlashCommand) {
-        if (command.invocation == "/new") {
-            confirmingNewChat = true
-            return
+    private inline fun <T> update(action: PiCommandComposer.() -> T): T = composer.action().also { view = composer.view }
+}
+
+internal val PiCommandFailure.message: String get() = when (this) {
+    PiCommandFailure.DISABLED -> "Pi commands are disabled on the bridge."
+    PiCommandFailure.UNSUPPORTED -> "Pi commands are unsupported. Update the PC bridge and Pi extension."
+    PiCommandFailure.STALE -> "Pi changed, is busy, or the command is no longer available."
+    PiCommandFailure.EXITED -> "This Pi instance has exited."
+    PiCommandFailure.UNAVAILABLE -> "Could not reach this Pi chat."
+    PiCommandFailure.INVALID -> "The bridge rejected the command request."
+    PiCommandFailure.BUSY -> "Bridge is busy."
+}
+
+@Composable
+internal fun PiCommandFeedback(commands: PiComposerCommands) {
+    val state = commands.view
+    val message = when {
+        state.running -> "Sending command…"
+        else -> when (val outcome = state.outcome) {
+            PiCommandRun.HandedToPi -> "Command handed to Pi. Check the chat for its response."
+            PiCommandRun.Uncertain -> "Command delivery is uncertain. Check the chat before trying again."
+            is PiCommandRun.Rejected -> "Command not sent. ${outcome.failure.message}" +
+                if (outcome.failure == PiCommandFailure.EXITED) "" else " Open Commands to select again."
+            null -> null
         }
-        val arguments = when (val current = input) {
-            is Input.Search -> current.text.dropWhile { !it.isWhitespace() }.trimStart()
-            is Input.Arguments -> current.text
-            null -> ""
-        }
-        input = Input.Arguments(arguments, command)
-        browsing = false
     }
-
-    fun removePrompt() {
-        input = text?.takeIf { it.isNotEmpty() }?.let { Input.Arguments(it, null) }
-    }
-
-    fun sendPrompt() {
-        if (pickerOpen || confirmingNewChat) return
-        val arguments = input as? Input.Arguments ?: return
-        val selected = arguments.prompt ?: return
-        input = null
-        onPrompt(selected.invocation, arguments.text)
-    }
-
-    fun dismissNewChat() {
-        confirmingNewChat = false
-    }
-
-    fun confirmNewChat() {
-        if (!confirmingNewChat) return
-        confirmingNewChat = false
-        closePicker()
-        onNewChat()
+    if (message != null) Text(message, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+        style = MaterialTheme.typography.bodyMedium)
+    if (state.outcome == PiCommandRun.Uncertain) {
+        TextButton(onClick = commands::reviewedChat) { Text("I checked the chat") }
     }
 }
 
 @Composable
 internal fun PiCommandPicker(
-    matches: List<PiSlashCommand>,
-    onSelect: (PiSlashCommand) -> Unit,
+    state: PiCommandComposer.View,
+    onSelect: (PiCommand) -> Unit,
+    onRefresh: () -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -138,29 +115,29 @@ internal fun PiCommandPicker(
                 Text("Commands", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
                 TextButton(onClick = onClose) { Text("Close") }
             }
-            if (matches.isEmpty()) {
-                Text("No matching commands", Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp))
+            val message = when {
+                state.outcome == PiCommandRun.Uncertain -> "Check the chat before choosing another command."
+                state.loading -> "Loading commands…"
+                state.listFailure != null -> state.listFailure.message
+                state.emptyCatalog -> "No prompts or skills available on Pi."
+                state.matches.isEmpty() -> "No matching commands"
+                else -> null
             }
-            matches.forEach { command ->
+            if (message != null) {
+                Text(message, Modifier.padding(start = 16.dp, end = 16.dp, bottom = 8.dp)
+                    .semantics { liveRegion = LiveRegionMode.Polite })
+            }
+            if (state.listFailure != null && state.outcome != PiCommandRun.Uncertain) {
+                TextButton(onClick = onRefresh, modifier = Modifier.padding(start = 8.dp)) { Text("Refresh commands") }
+            }
+            state.matches.forEach { command ->
                 ListItem(
-                    headlineContent = { Text(command.label) },
-                    supportingContent = { Text(command.description) },
+                    headlineContent = { Text(command.invocation) },
+                    supportingContent = if (command.description.isEmpty()) null else ({ Text(command.description) }),
                     modifier = Modifier.clickable { onSelect(command) },
                     colors = ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
                 )
             }
         }
     }
-}
-
-@Composable
-internal fun PiNewChatConfirmation(onConfirm: () -> Unit, onDismiss: () -> Unit) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
-        title = { Text("Start a new chat?") },
-        text = { Text("Pi will open a new conversation.") },
-        confirmButton = { Button(onClick = onConfirm) { Text("New chat") } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
-    )
 }

@@ -2,9 +2,7 @@ package dev.lhrb.app.glowkin
 
 import android.content.res.Configuration
 import androidx.compose.foundation.layout.*
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -14,11 +12,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import dev.lhrb.app.glowkin.features.connection.domain.*
 import dev.lhrb.app.glowkin.ui.theme.GlowkinTheme
 
-private val previewImplement = PiSlashCommand("/implement", "/implement", "Implement an approved change.")
-private val previewPlan = PiSlashCommand("/skill:plan-feature", "Plan feature", "Plan the next reviewable change.")
-private val previewNew = PiSlashCommand("/new", "New chat", "Start a new Pi conversation.")
+private val previewImplement = PiCommand("implement", PiCommandKind.PROMPT, "Implement an approved change.")
+private val previewPlan = PiCommand("skill:plan-feature", PiCommandKind.SKILL, "Plan the next reviewable change.")
 
 @Preview(name = "Commands · closed (interactive)", widthDp = 400, heightDp = 420)
 @Composable
@@ -31,51 +29,44 @@ private fun PiCommandsBrowsePreview() = PiCommandsPreview { browse() }
 
 @Preview(name = "Commands · filtered by skill slug", widthDp = 400, heightDp = 420)
 @Composable
-private fun PiCommandsFilteredPreview() = PiCommandsPreview { edit("/plan-feature") }
+private fun PiCommandsFilteredPreview() = PiCommandsPreview {
+    edit("", "/")
+    edit("/", "/plan-feature")
+}
 
 @Preview(name = "Commands · selected skill and arguments", widthDp = 400, heightDp = 420)
 @Composable
 private fun PiCommandsChipPreview() = PiCommandsPreview {
+    browse()
     select(previewPlan)
-    edit("Improve the daily export")
-}
-
-@Preview(name = "Commands · new chat confirmation", widthDp = 400, heightDp = 420)
-@Composable
-private fun PiNewChatConfirmationPreview() = PiCommandsPreview {
-    edit("/new")
-    select(previewNew)
+    edit("", "Improve the daily export")
 }
 
 @Composable
 private fun PiCommandsPreview(start: PiComposerCommands.() -> Unit = {}) {
     var draft by remember { mutableStateOf("") }
-    var feedback by remember { mutableStateOf("") }
     val commands = remember {
         PiComposerCommands(
-            catalog = listOf(previewImplement, previewPlan, previewNew),
-            onPrompt = { invocation, _ -> feedback = "Preview: sent $invocation" },
-            onNewChat = { feedback = "Preview: New chat confirmed" },
+            list = { preview, request ->
+                preview.listed(request, PiCommandList.Available(PiCommandCatalog("preview", listOf(previewImplement, previewPlan))))
+            },
+            run = { preview ->
+                preview.begin()?.let { preview.finished(it, PiCommandRun.HandedToPi) } != null
+            },
         ).apply(start)
     }
     GlowkinTheme(dynamicColor = false) {
         Surface(Modifier.fillMaxSize()) {
             Box(Modifier.imePadding().padding(16.dp), contentAlignment = Alignment.BottomCenter) {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    if (feedback.isNotEmpty()) Text(feedback, style = MaterialTheme.typography.bodySmall)
-                    PiComposer(
-                        draft = draft,
-                        canEdit = true,
-                        syncing = false,
-                        onDraftChange = { _, text -> draft = text },
-                        showSend = draft.isNotBlank(),
-                        onSend = {
-                            draft = ""
-                            feedback = "Preview: sent message"
-                        },
-                        commands = commands,
-                    )
-                }
+                PiComposer(
+                    draft = draft,
+                    canEdit = true,
+                    syncing = false,
+                    onDraftChange = { _, text -> draft = text },
+                    showSend = draft.isNotBlank(),
+                    onSend = { draft = "" },
+                    commands = commands,
+                )
             }
         }
     }

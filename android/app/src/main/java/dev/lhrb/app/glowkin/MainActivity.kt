@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -255,10 +256,21 @@ class MainActivity : ComponentActivity() {
                         (snapshot.activity == PiActivity.WORKING || snapshot.queued)) "Send available when Pi is idle." else null,
                     onSend = onSend,
                     onStopTrackingSend = stopTracking,
+                    commands = pane.commands,
+                    commandSendReady = chosen?.matches(state) == true && !state.needsReconciliation &&
+                        !mutating && !pane.syncingDraft && liveSnapshot?.inputEnabled == true &&
+                        liveSnapshot.activity == PiActivity.IDLE && !liveSnapshot.queued,
                 )
             }
         } else AgentEntryStatus(pane.route, state.error, modifier) {
             if (recovery != null) PiDraftRecovery(recovery, discardRecovery)
+            pane.commands?.let { commands ->
+                PiCommandFeedback(commands)
+                commands.view.text?.takeIf { it.isNotEmpty() }?.let {
+                    Text("Phone-only command input", style = MaterialTheme.typography.bodySmall)
+                    SelectionContainer(Modifier.heightIn(max = 96.dp).verticalScroll(rememberScrollState())) { Text(it) }
+                }
+            }
             PiSendControls(
                 sending = pane.sending,
                 notice = pane.sendNotice,

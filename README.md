@@ -22,6 +22,18 @@ Run the bridge from inside that sandbox:
 Replace the bind address with your PC's address on a trusted network. Omit
 `--tmux-socket` to use the default tmux socket.
 
+## Run Pi prompts and skills from Android
+
+Use the updated `pi-chat` extension and start the bridge with:
+
+```sh
+./server/run-server.sh --enable-pi-commands
+```
+
+The script also enables pane input, which commands require. Keep your existing bind and tmux socket arguments. Enable this only on a trusted network: the bridge has no authentication.
+
+In an open chat, type `/` or tap **+ → Commands**. Select a prompt or skill, add optional arguments, and tap **Send**. This does not change the shared PC draft. See the [API contract](docs/pi-commands-api.md).
+
 ## Start Pi through the bridge
 
 Enable `--enable-start-agent` on the PC bridge to allow reachable peers to start Pi. It is off by default and independent of `--enable-pane-input`. Use only on a trusted network: the bridge has no authentication. To opt in without the pane-input flag that `run-server.sh` adds, run the bridge directly:

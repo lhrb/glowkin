@@ -8,14 +8,16 @@ use std::{
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
     time::timeout,
 };
 
 use super::{
     PaneTarget,
-    pi_chat::{DraftText, PiChatError, PiInstanceId},
+    pi_chat::{
+        DraftText, PiChatError, PiCommandInvocation, PiInstanceId, is_hex_token, valid_command_name,
+    },
 };
 
 pub(crate) const REQUEST_LIMIT: usize = 128 * 1024;
@@ -54,6 +56,14 @@ enum Operation<'a> {
     Send {
         draft_revision: &'a str,
         text: &'a str,
+    },
+    #[serde(rename = "listCommands")]
+    ListCommands,
+    #[serde(rename = "runCommand")]
+    RunCommand {
+        command_revision: &'a str,
+        name: &'a str,
+        arguments: &'a str,
     },
 }
 
@@ -227,11 +237,82 @@ pub(super) async fn subscribe(
 
 #[derive(Deserialize)]
 #[serde(tag = "status", rename_all = "lowercase", deny_unknown_fields)]
-enum DraftReply {
+enum HandoffReply {
     Ok {},
     Conflict {},
     Blocked {},
     Unavailable {},
+}
+
+impl HandoffReply {
+    fn into_result(self) -> Result<(), PiChatError> {
+        match self {
+            Self::Ok {} => Ok(()),
+            Self::Conflict {} | Self::Blocked {} => Err(PiChatError::Conflict),
+            // Older extensions reject unknown operations before dispatch. A lost
+            // or invalid reply is uncertain, not evidence that dispatch failed.
+            Self::Unavailable {} => Err(PiChatError::Unsupported),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "lowercase", deny_unknown_fields)]
+enum CommandListReply {
+    Ok(CommandList),
+    Conflict {},
+    Blocked {},
+    Unavailable {},
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct CommandList {
+    command_revision: String,
+    commands: Vec<CommandMetadata>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CommandMetadata {
+    name: String,
+    kind: CommandKind,
+    description: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum CommandKind {
+    Prompt,
+    Skill,
+}
+
+impl CommandMetadata {
+    fn is_valid(&self) -> bool {
+        valid_command_name(&self.name)
+            && self.description.len() <= 512
+            && !self
+                .description
+                .chars()
+                .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
+    }
+}
+
+impl CommandListReply {
+    fn into_result(self) -> Result<CommandList, PiChatError> {
+        match self {
+            Self::Ok(list)
+                if is_hex_token(&list.command_revision)
+                    && list.commands.len() <= 128
+                    && list.commands.iter().all(CommandMetadata::is_valid) =>
+            {
+                Ok(list)
+            }
+            Self::Ok(_) => Err(PiChatError::Uncertain),
+            Self::Conflict {} | Self::Blocked {} => Err(PiChatError::Conflict),
+            Self::Unavailable {} => Err(PiChatError::Unsupported),
+        }
+    }
 }
 
 pub(super) async fn read(
@@ -325,7 +406,7 @@ pub(super) async fn send(
     draft_revision: &str,
     text: DraftText<'_>,
 ) -> Result<(), PiChatError> {
-    match exchange(
+    exchange::<HandoffReply>(
         target,
         instance,
         Operation::Send {
@@ -334,13 +415,34 @@ pub(super) async fn send(
         },
     )
     .await?
-    {
-        DraftReply::Ok {} => Ok(()),
-        DraftReply::Conflict {} | DraftReply::Blocked {} => Err(PiChatError::Conflict),
-        // A legacy extension rejects unknown operations before dispatch. New
-        // extensions close without this reply when the outcome is uncertain.
-        DraftReply::Unavailable {} => Err(PiChatError::Unsupported),
-    }
+    .into_result()
+}
+
+pub(super) async fn list_commands(
+    target: &PaneTarget,
+    instance: PiInstanceId<'_>,
+) -> Result<CommandList, PiChatError> {
+    exchange::<CommandListReply>(target, instance, Operation::ListCommands)
+        .await?
+        .into_result()
+}
+
+pub(super) async fn run_command(
+    target: &PaneTarget,
+    instance: PiInstanceId<'_>,
+    invocation: PiCommandInvocation<'_>,
+) -> Result<(), PiChatError> {
+    exchange::<HandoffReply>(
+        target,
+        instance,
+        Operation::RunCommand {
+            command_revision: invocation.revision,
+            name: invocation.name,
+            arguments: invocation.arguments.as_str(),
+        },
+    )
+    .await?
+    .into_result()
 }
 
 async fn exchange<T: DeserializeOwned>(
@@ -408,7 +510,7 @@ async fn connect_and_request(
 }
 
 async fn read_frame<T: DeserializeOwned>(
-    stream: &mut BufReader<UnixStream>,
+    stream: &mut (impl AsyncBufRead + Unpin),
 ) -> Result<T, PiChatError> {
     let mut bytes = Vec::new();
     stream
@@ -518,6 +620,105 @@ mod tests {
         serde_json::from_slice(&request).unwrap()
     }
 
+    #[test]
+    fn encodes_command_operations_without_draft_fields() {
+        let identity = json!({
+            "sessionId": "$1", "generation": "2-3", "windowId": "@4", "paneId": "%5",
+            "instanceId": ID,
+        });
+        let mut list = identity.clone();
+        list["op"] = json!("listCommands");
+        assert_eq!(
+            serde_json::to_value(request(Operation::ListCommands)).unwrap(),
+            list
+        );
+
+        let mut run = identity;
+        run["op"] = json!("runCommand");
+        run["commandRevision"] = json!(ID);
+        run["name"] = json!("skill:Review");
+        run["arguments"] = json!(" π\n\t ");
+        let operation = Operation::RunCommand {
+            command_revision: ID,
+            name: "skill:Review",
+            arguments: " π\n\t ",
+        };
+        assert_eq!(serde_json::to_value(request(operation)).unwrap(), run);
+    }
+
+    async fn command_list_reply(value: Value) -> Result<CommandList, PiChatError> {
+        let wire = format!("{value}\n");
+        read_frame::<CommandListReply>(&mut wire.as_bytes())
+            .await?
+            .into_result()
+    }
+
+    #[tokio::test]
+    async fn forwards_only_catalog_metadata_and_accepts_empty_lists() {
+        for commands in [
+            json!([]),
+            json!([
+                {"name":"Review","kind":"prompt","description":""},
+                {"name":"skill:test-v1","kind":"skill","description":"π".repeat(256)},
+            ]),
+        ] {
+            let expected = json!({"commandRevision": ID, "commands": commands});
+            let mut reply = expected.clone();
+            reply["status"] = json!("ok");
+            let actual = command_list_reply(reply).await.unwrap();
+            assert_eq!(serde_json::to_value(actual).unwrap(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_catalogs_as_unavailable() {
+        let metadata = json!({"name":"review","kind":"prompt","description":""});
+        let list = |commands| json!({"status":"ok","commandRevision":ID,"commands":commands});
+        for reply in [
+            json!({"status":"ok","commands":[]}),
+            json!({"status":"ok","commandRevision":ID.to_uppercase(),"commands":[]}),
+            list(json!(vec![metadata.clone(); 129])),
+            list(json!([{"name":"/review","kind":"prompt","description":""}])),
+            list(json!([{"name":"review","kind":"extension","description":""}])),
+            list(json!([{"name":"review","kind":"prompt"}])),
+            list(json!([{"name":"review","kind":"prompt","description":"","path":"/tmp/foo"}])),
+            list(json!([{"name":"review","kind":"prompt","description":"π".repeat(257)}])),
+            list(json!([{"name":"review","kind":"prompt","description":"first\nsecond"}])),
+            list(json!([{"name":"review","kind":"prompt","description":"first\u{2028}second"}])),
+        ] {
+            assert_eq!(
+                command_list_reply(reply).await.err(),
+                Some(PiChatError::Uncertain)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn maps_command_rejections_and_treats_lost_handoff_ack_as_uncertain() {
+        for (status, error) in [
+            ("conflict", PiChatError::Conflict),
+            ("blocked", PiChatError::Conflict),
+            ("unavailable", PiChatError::Unsupported),
+        ] {
+            let reply = json!({"status": status});
+            let run = serde_json::from_value::<HandoffReply>(reply.clone()).unwrap();
+            assert_eq!(run.into_result().err().as_ref(), Some(&error));
+            assert_eq!(command_list_reply(reply).await.err(), Some(error));
+        }
+        let run = read_frame::<HandoffReply>(&mut b"{\"status\":\"ok\"}\n".as_slice()).await;
+        assert_eq!(run.unwrap().into_result(), Ok(()));
+        for mut wire in [
+            b"".as_slice(),
+            b"{\"status\":\"ok\"}",
+            b"{\"status\":\"unknown\"}\n",
+        ] {
+            assert_eq!(
+                read_frame::<HandoffReply>(&mut wire).await.err(),
+                Some(PiChatError::Uncertain)
+            );
+        }
+    }
+
     #[tokio::test]
     async fn exchanges_one_edit_with_exact_identity_and_literal_draft() {
         let fixture = Fixture::new();
@@ -528,13 +729,13 @@ mod tests {
         });
         let (result, seen) = timeout(DEADLINE, async {
             tokio::join!(
-                exchange_at::<DraftReply>(&fixture.root, fixture.uid, &request),
+                exchange_at::<HandoffReply>(&fixture.root, fixture.uid, &request),
                 fake_pi(fixture.bind(), b"{\"status\":\"ok\"}\n")
             )
         })
         .await
         .unwrap();
-        assert!(matches!(result, Ok(DraftReply::Ok {})));
+        assert!(matches!(result, Ok(HandoffReply::Ok {})));
         assert_eq!(
             seen,
             json!({
@@ -625,7 +826,7 @@ mod tests {
             });
             let (result, _) = timeout(DEADLINE, async {
                 tokio::join!(
-                    exchange_at::<DraftReply>(&fixture.root, fixture.uid, &request),
+                    exchange_at::<HandoffReply>(&fixture.root, fixture.uid, &request),
                     fake_pi(fixture.bind(), reply)
                 )
             })

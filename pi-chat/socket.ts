@@ -100,6 +100,9 @@ export async function openEndpoint(
         socket.on("data", () => socket.destroy());
         socket.resume();
       }
+      // Recognized command ops reserve "unavailable" for unsupported peers.
+      // A send or command run can also have reached Pi before a failure.
+      const disconnectOnFailure = request.op === "send" || request.op === "listCommands" || request.op === "runCommand";
       void dispatch(request, () => !socket.destroyed).then((reply) => {
         if (socket.destroyed) return;
         if ("sample" in reply) {
@@ -109,12 +112,10 @@ export async function openEndpoint(
         }
         const line = `${JSON.stringify(reply)}\n`;
         if (Buffer.byteLength(line) <= RESPONSE_LIMIT) socket.end(line);
-        else if (request.op === "send") socket.destroy();
+        else if (disconnectOnFailure) socket.destroy();
         else socket.end(UNAVAILABLE);
       }).catch(() => {
-        // A send may already have reached Pi. Do not return the legacy
-        // pre-dispatch rejection used by extensions that don't recognize send.
-        if (request.op === "send") socket.destroy();
+        if (disconnectOnFailure) socket.destroy();
         else if (!socket.destroyed) socket.end(UNAVAILABLE);
       });
     }

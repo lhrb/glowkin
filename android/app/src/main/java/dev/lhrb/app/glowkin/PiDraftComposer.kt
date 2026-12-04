@@ -36,6 +36,7 @@ internal fun PiDraftComposer(
     modifier: Modifier,
     focusRequest: Int = 0,
     argumentInput: Boolean = false,
+    commandSearch: Boolean = false,
 ) {
     val colors = MaterialTheme.colorScheme
     val typography = MaterialTheme.typography
@@ -55,7 +56,11 @@ internal fun PiDraftComposer(
             }
         },
         update = { editor ->
-            editor.argumentInput = argumentInput
+            editor.inputHint = when {
+                argumentInput -> "Arguments (optional)"
+                commandSearch -> "Search commands"
+                else -> "Message Pi"
+            }
             editor.setOnFocusChangeListener { _, hasFocus -> onFocusChange(hasFocus) }
             editor.onDraftChange = null
             renderDraft(editor)
@@ -81,11 +86,11 @@ private class DraftEditor(context: Context) : EditText(context) {
         keyListener
     }
     var onDraftChange: ((String, String) -> Unit)? = null
-    var argumentInput = false
+    var inputHint = "Message Pi"
         set(value) {
             if (field == value) return
             field = value
-            hint = if (value) "Arguments (optional)" else "Message Pi"
+            hint = value
         }
     private var lastFocusRequest = 0
     private var previousText = ""
@@ -191,7 +196,7 @@ private class DraftEditor(context: Context) : EditText(context) {
 
     override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
         super.onInitializeAccessibilityNodeInfo(info)
-        info.hintText = if (argumentInput) hint else "Draft"
+        info.hintText = if (inputHint == "Message Pi") "Draft" else hint
         if (syncing) {
             info.isEditable = false
             info.removeAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_TEXT)

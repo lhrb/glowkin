@@ -22,6 +22,9 @@ struct Args {
     /// Allow reachable peers to type into eligible panes.
     #[arg(long)]
     enable_pane_input: bool,
+    /// Allow reachable peers to list and run Pi prompts and skills (requires pane input).
+    #[arg(long)]
+    enable_pi_commands: bool,
     /// Allow reachable peers to start Pi in eligible project folders.
     #[arg(long)]
     enable_start_agent: bool,
@@ -41,6 +44,12 @@ async fn main() -> io::Result<()> {
             and potentially execute commands as the pane's user."
         );
     }
+    if args.enable_pane_input && args.enable_pi_commands {
+        eprintln!(
+            "WARNING: Pi commands are enabled. Any reachable peer can list and invoke prompts \
+            and skills in eligible Pi chats."
+        );
+    }
     if args.enable_start_agent {
         eprintln!(
             "WARNING: agent launch is enabled. Any reachable peer can start Pi as the tmux user \
@@ -51,6 +60,22 @@ async fn main() -> io::Result<()> {
     println!("Bridge listening on {}", listener.local_addr()?);
     tokio::select! {
         result = tokio::signal::ctrl_c() => result,
-        result = features::connection::serve(listener, args.enable_pane_input, args.enable_start_agent, args.tmux_socket) => result,
+        result = features::connection::serve(listener, args.enable_pane_input, args.enable_pi_commands, args.enable_start_agent, args.tmux_socket) => result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pi_commands_are_an_independent_opt_in() {
+        let input_only = Args::try_parse_from(["bridge", "--enable-pane-input"]).unwrap();
+        assert!(input_only.enable_pane_input);
+        assert!(!input_only.enable_pi_commands);
+
+        let commands_only = Args::try_parse_from(["bridge", "--enable-pi-commands"]).unwrap();
+        assert!(commands_only.enable_pi_commands);
+        assert!(!commands_only.enable_pane_input);
     }
 }

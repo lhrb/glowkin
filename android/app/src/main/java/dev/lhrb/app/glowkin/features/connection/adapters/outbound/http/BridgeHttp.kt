@@ -39,6 +39,7 @@ private const val NdjsonType = "application/x-ndjson"
 private enum class Reply(val mediaType: String, val shape: WireShape? = null, val limit: Long = 0) {
     SNAPSHOT(JsonType, WireShape.SNAPSHOT, 64 * 1024),
     CHAT(JsonType, WireShape.CHAT, 256 * 1024),
+    COMMANDS(JsonType, WireShape.COMMANDS, 512 * 1024),
     FEED(NdjsonType),
 }
 
@@ -59,6 +60,13 @@ internal interface BridgeApi {
 
     @POST
     suspend fun sendDraft(@Url url: HttpUrl, @Body body: PaneRequest): Response<Unit>
+
+    @POST @ReadReply(Reply.COMMANDS)
+    @Headers("Accept: application/json", "Cache-Control: no-cache, no-store")
+    suspend fun listPiCommands(@Url url: HttpUrl, @Body body: PaneRequest): Response<PiCommandCatalogDto>
+
+    @POST
+    suspend fun runPiCommand(@Url url: HttpUrl, @Body body: PaneRequest): Response<Unit>
 
     @POST
     suspend fun startAgent(@Url url: HttpUrl, @Body body: PaneRequest): Response<Unit>

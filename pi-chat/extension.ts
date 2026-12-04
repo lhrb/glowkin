@@ -79,6 +79,11 @@ export default function (pi: ExtensionAPI) {
           ctx.ui.setStatus("glowkin-chat", undefined);
         },
         send: (text) => pi.sendUserMessage(text, { expandPromptTemplates: false }),
+        commands: {
+          getCommands: () => pi.getCommands(),
+          editorBlocked: () => !!ctx.ui.getEditorComponent(),
+          sendUserMessage: (text, options) => pi.sendUserMessage(text, options),
+        },
         activity,
         queued: () => ctx.hasPendingMessages(),
         history: (includeSend, includeDetails) => history(ctx.sessionManager, includeSend, includeDetails),
@@ -116,10 +121,13 @@ export default function (pi: ExtensionAPI) {
         previousLeaf = leaf;
       }
       const close = await openEndpoint(directory, instanceId, async (request, connected) => {
-        const rejected = { status: request.op === "send" || request.op === "subscribe" ? "conflict" : "unavailable" } as const;
+        const command = request.op === "listCommands" || request.op === "runCommand";
+        const rejected = {
+          status: command || request.op === "send" || request.op === "subscribe" ? "conflict" : "unavailable",
+        } as const;
         if (request.instanceId !== instanceId || !sameTarget(request, target) || shutdown || fromSignal) return rejected;
         const valid = await pane.validate(target, marker);
-        if (request.op === "send" && valid === undefined) throw new Error("Cannot verify Pi pane");
+        if ((command || request.op === "send") && valid === undefined) throw new Error("Cannot verify Pi pane");
         if (!valid || !connected() || shutdown || fromSignal ||
           ctx.sessionManager.getSessionId() !== sessionId || !pane.foreground(target)) return rejected;
         if (request.op === "subscribe") {

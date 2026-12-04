@@ -125,6 +125,31 @@ internal class HttpSnapshotTransport @Inject constructor(private val http: Bridg
             else -> PiSendOutcome.UNCERTAIN
         }
 
+    fun listPiCommands(endpoint: Endpoint, target: PaneTarget, bridgeRevision: String, instanceId: String): PiCommandList = try {
+        runBlocking {
+            val response = api.listPiCommands(endpoint.workspaceUrl("list-pi-commands"),
+                target.request(instanceId).copy(bridgeRevision = bridgeRevision)).discardError()
+            if (response.code() == 200) PiCommandList.Available(response.body()?.toDomain() ?: invalidProtocol())
+            else PiCommandList.Failed(commandFailure(response.code()) ?: PiCommandFailure.UNAVAILABLE)
+        }
+    } catch (_: IOException) {
+        PiCommandList.Failed(PiCommandFailure.UNAVAILABLE)
+    } catch (_: SerializationException) {
+        PiCommandList.Failed(PiCommandFailure.UNAVAILABLE)
+    }
+
+    fun runPiCommand(endpoint: Endpoint, target: PaneTarget, bridgeRevision: String, instanceId: String,
+        attempt: PiCommandComposer.Attempt): PiCommandRun {
+        if (!isValidPiDraft(attempt.arguments)) return PiCommandRun.Rejected(PiCommandFailure.INVALID)
+        val code = mutate {
+            api.runPiCommand(endpoint.workspaceUrl("run-pi-command"), target.request(instanceId).copy(
+                bridgeRevision = bridgeRevision, commandRevision = attempt.revision,
+                name = attempt.command.name, arguments = attempt.arguments,
+            ))
+        }?.code()
+        return piCommandRunOutcome(code)
+    }
+
     fun startAgent(endpoint: Endpoint, target: PaneTarget): ChangeOutcome =
         when (mutate { api.startAgent(endpoint.workspaceUrl("start-agent"), target.request(null)) }?.code()) {
             204 -> ChangeOutcome.APPLIED
@@ -150,3 +175,17 @@ private fun PaneTarget.draftRequest(bridgeRevision: String, basis: PiDraftBasis,
     request(basis.instanceId).copy(bridgeRevision = bridgeRevision, draftRevision = basis.revision, text = text)
 
 private fun <T> Response<T>.discardError(): Response<T> = apply { errorBody()?.close() }
+
+internal fun piCommandRunOutcome(code: Int?): PiCommandRun = when (code) {
+    204 -> PiCommandRun.HandedToPi
+    else -> commandFailure(code)?.let(PiCommandRun::Rejected) ?: PiCommandRun.Uncertain
+}
+
+private fun commandFailure(code: Int?): PiCommandFailure? = when (code) {
+    400, 413, 415 -> PiCommandFailure.INVALID
+    403 -> PiCommandFailure.DISABLED
+    404 -> PiCommandFailure.UNSUPPORTED
+    409 -> PiCommandFailure.STALE
+    410 -> PiCommandFailure.EXITED
+    else -> null
+}

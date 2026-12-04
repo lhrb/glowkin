@@ -23,6 +23,9 @@ internal data class PaneRequest(
     val draftRevision: String? = null,
     val text: String? = null,
     val token: String? = null,
+    val commandRevision: String? = null,
+    val name: String? = null,
+    val arguments: String? = null,
 )
 
 @Serializable
@@ -204,3 +207,39 @@ private fun JsonElement.booleanOrNull(): Boolean? = when ((this as? JsonPrimitiv
     else -> null
 }
 private fun JsonElement.strictBoolean() = booleanOrNull() ?: invalidProtocol()
+
+@Serializable
+@JsonIgnoreUnknownKeys
+internal data class PiCommandCatalogDto(val commandRevision: String, val commands: List<PiCommandDto>) {
+    fun toDomain(): PiCommandCatalog {
+        if (!CommandRevision.matches(commandRevision) || commands.size > 128) invalidProtocol()
+        val names = HashSet<String>()
+        val catalog = commands.map { command ->
+            if (!names.add(command.name)) invalidProtocol()
+            command.toDomain()
+        }
+        return PiCommandCatalog(commandRevision, catalog)
+    }
+}
+
+@Serializable
+@JsonIgnoreUnknownKeys
+internal data class PiCommandDto(val name: String, val kind: String, val description: String) {
+    fun toDomain(): PiCommand {
+        val commandKind = when (kind) {
+            "prompt" -> PiCommandKind.PROMPT
+            "skill" -> PiCommandKind.SKILL
+            else -> invalidProtocol()
+        }
+        if (!CommandName.matches(name) || name in BuiltInCommands ||
+            description.any { it.isISOControl() || it == '\u2028' || it == '\u2029' } ||
+            !Charsets.UTF_8.newEncoder().canEncode(description) || description.toByteArray(Charsets.UTF_8).size > 512) {
+            invalidProtocol()
+        }
+        return PiCommand(name, commandKind, description)
+    }
+}
+
+private val CommandRevision = Regex("[0-9a-f]{32}")
+private val CommandName = Regex("[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
+private val BuiltInCommands = setOf("new", "resume", "tree")

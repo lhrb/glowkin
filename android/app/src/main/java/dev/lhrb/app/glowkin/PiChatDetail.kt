@@ -67,6 +67,7 @@ import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PiSendN
 import dev.lhrb.app.glowkin.features.connection.domain.PiActivity
 import dev.lhrb.app.glowkin.features.connection.domain.PiToolRun
 import dev.lhrb.app.glowkin.features.connection.domain.PiToolState
+import dev.lhrb.app.glowkin.features.connection.domain.isValidPiDraft
 import dev.lhrb.app.glowkin.ui.theme.GlowkinTheme
 import dev.lhrb.app.glowkin.ui.theme.Ink
 import dev.lhrb.app.glowkin.ui.theme.Phosphor
@@ -111,6 +112,8 @@ internal fun PiChatDetail(
     activity: PiActivity? = null,
     model: String? = null,
     toolRuns: List<PiToolRun> = emptyList(),
+    commands: PiComposerCommands? = null,
+    commandSendReady: Boolean = true,
 ) {
     val quietSync = pendingDraft && notice == null && draftRecovery == null
     var showSyncHint by remember(quietSync) { mutableStateOf(false) }
@@ -244,21 +247,26 @@ internal fun PiChatDetail(
             }
             if (draftRecovery != null) PiDraftRecovery(draftRecovery, onDiscardDraftRecovery)
             PiSendControls(sending, sendNotice, sendFeedback, sendDraft, sendAndFollow, onStopTrackingSend)
-            if (draft == null) {
-                Text("Draft unavailable. Send on PC.", style = MaterialTheme.typography.bodyMedium)
-            } else {
+            if (draft == null) Text("Draft unavailable. Send on PC.", style = MaterialTheme.typography.bodyMedium)
+            if (draft != null || commands != null) {
                 if (!offersSend && sendFeedback == null && sendNotice == null) {
                     Text(if (canEdit) "Send on PC" else "Read-only draft. Send on PC.", style = MaterialTheme.typography.bodySmall)
                 }
                 PiComposer(
-                    draft = draft,
-                    canEdit = canEdit,
+                    draft = draft.orEmpty(),
+                    canEdit = canEdit && draft != null,
                     syncing = syncingDraft || sending,
                     onDraftChange = onDraftChange,
-                    showSend = (draft.isNotBlank() || onSend != null) && offersSend &&
+                    showSend = (!draft.isNullOrBlank() || onSend != null) && offersSend &&
                         (sendDraft != null || waitingToSend) && (sending || sendNotice !is PiSendNotice.Unconfirmed),
                     onSend = composerSend,
                     modelLabel = model,
+                    commands = commands,
+                    commandSendReady = commandSendReady,
+                    onCommandStarted = {
+                        SoftwareKeyboardControllerCompat(view).hide()
+                        jumpToLatest()
+                    },
                 )
             }
         }
@@ -278,32 +286,36 @@ internal fun PiComposer(
     initiallyFocused: Boolean = false,
     modelLabel: String? = null,
     commands: PiComposerCommands? = null,
+    commandSendReady: Boolean = true,
+    onCommandStarted: () -> Unit = {},
 ) {
     var focused by remember { mutableStateOf(initiallyFocused) }
     var menuOpen by remember { mutableStateOf(false) }
     var focusRequest by remember { mutableIntStateOf(0) }
-    val offerCommands = commands != null && canEdit && !syncing
-    val input = commands?.text ?: draft
-    val prompt = commands?.prompt
+    val commandState = commands?.view
+    val localInput = commandState?.blocksChatSend == true
+    val input = commandState?.editorText(draft) ?: draft
+    val prompt = commandState?.command
     val expanded = focused || input.isNotEmpty() || prompt != null
     val colors = MaterialTheme.colorScheme
-    val send = when {
-        commands == null -> onSend
-        offerCommands && prompt != null && !commands.pickerOpen && !commands.confirmingNewChat -> commands::sendPrompt
-        !commands.blocksChatSend -> onSend?.let { sendChat ->
-            { if (!commands.blocksChatSend) sendChat() }
+    fun sendCommand() {
+        if (commands?.send() == true) onCommandStarted()
+    }
+    val send: (() -> Unit)? = when {
+        commandState?.canRun == true && commandSendReady -> ::sendCommand
+        !localInput -> onSend?.let { sendChat ->
+            { if (commands?.view?.blocksChatSend != true) sendChat() }
         }
         else -> null
     }
     Column {
-        if (offerCommands && commands.pickerOpen) {
+        if (commands != null) PiCommandFeedback(commands)
+        if (commands != null && commandState?.pickerOpen == true) {
             PiCommandPicker(
-                matches = commands.matches,
-                onSelect = {
-                    commands.select(it)
-                    if (!commands.confirmingNewChat) focusRequest++
-                },
+                state = commandState,
+                onSelect = { if (commands.select(it)) focusRequest++ },
                 onClose = commands::closePicker,
+                onRefresh = commands::refresh,
                 modifier = Modifier.weight(1f, fill = false),
             )
         }
@@ -319,17 +331,17 @@ internal fun PiComposer(
                         InputChip(
                             selected = true,
                             onClick = {
-                                commands?.removePrompt()
+                                commands?.removeCommand()
                                 focusRequest++
                             },
-                            label = { Text(prompt.label) },
+                            label = { Text(prompt.invocation) },
                             trailingIcon = { Text("×", Modifier.clearAndSetSemantics {}) },
                             modifier = Modifier.padding(start = 16.dp).semantics {
-                                onClick(label = "Remove ${prompt.label}", action = null)
+                                onClick(label = "Remove ${prompt.invocation}", action = null)
                             },
-                            enabled = offerCommands,
+                            enabled = commandState?.running != true,
                         )
-                    } else if (commands?.hasDetachedArguments == true) {
+                    } else if (commandState?.detachedArguments == true) {
                         Text(
                             "Choose a command to use these arguments, or clear them to return to the draft.",
                             modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp),
@@ -337,16 +349,32 @@ internal fun PiComposer(
                             color = colors.onSurfaceVariant,
                         )
                     }
+                    val commandNotice = when {
+                        prompt == null || commandState?.pickerOpen == true || commandState?.running == true -> null
+                        !isValidPiDraft(input) -> "Arguments must be valid draft text and at most 16 KiB."
+                        commandState?.needsSelection == true && commandState.outcome == null -> "Open Commands to select again."
+                        commandState?.canRun == true && !commandSendReady -> "Command Send is available when this Pi chat is live and idle."
+                        else -> null
+                    }
+                    if (commandNotice != null) Text(commandNotice, Modifier.padding(horizontal = 16.dp),
+                        style = MaterialTheme.typography.bodySmall)
                     PiDraftComposer(
-                        input, canEdit, syncing, expanded,
-                        { before, text -> if (commands?.edit(text) != true) onDraftChange(before, text) },
+                        input, if (localInput) commandState?.running != true else canEdit,
+                        if (localInput) commandState?.running == true else syncing, expanded,
+                        { before, text ->
+                            // An old native editor callback must never promote local arguments to the PC draft.
+                            if (commands?.edit(before, text, wasLocal = localInput) != true && !localInput) {
+                                onDraftChange(before, text)
+                            }
+                        },
                         { focused = it },
                         Modifier.fillMaxWidth().then(
                             if (expanded) Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 48.dp)
                             else Modifier.padding(horizontal = 52.dp).heightIn(min = 48.dp),
                         ),
                         focusRequest = focusRequest,
-                        argumentInput = prompt != null || commands?.hasDetachedArguments == true,
+                        argumentInput = prompt != null || commandState?.detachedArguments == true,
+                        commandSearch = commandState?.pickerOpen == true && prompt == null && commandState.detachedArguments.not(),
                     )
                 }
                 Row(
@@ -354,7 +382,7 @@ internal fun PiComposer(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Box {
-                        IconButton(onClick = { menuOpen = true }) {
+                        IconButton(onClick = { menuOpen = true }, enabled = commandState?.running != true) {
                             Icon(painterResource(R.drawable.ic_add), contentDescription = "More actions")
                         }
                         DropdownMenu(
@@ -363,7 +391,7 @@ internal fun PiComposer(
                             shape = composerMenuShape,
                             containerColor = colors.surfaceContainerHigh,
                         ) {
-                            if (offerCommands) {
+                            if (commands != null) {
                                 DropdownMenuItem(text = { Text("Commands") }, onClick = {
                                     menuOpen = false
                                     commands.browse()
@@ -386,7 +414,7 @@ internal fun PiComposer(
                     } else {
                         Spacer(Modifier.weight(1f))
                     }
-                    if ((showSend && commands?.blocksChatSend != true) || prompt != null) {
+                    if ((showSend && !localInput) || prompt != null) {
                         IconButton(onClick = { send?.invoke() }, enabled = send != null) {
                             Box(
                                 Modifier.size(36.dp).background(
@@ -406,12 +434,6 @@ internal fun PiComposer(
                 }
             }
         }
-    }
-    if (offerCommands && commands.confirmingNewChat) {
-        PiNewChatConfirmation(commands::confirmNewChat, onDismiss = {
-            commands.dismissNewChat()
-            focusRequest++
-        })
     }
 }
 

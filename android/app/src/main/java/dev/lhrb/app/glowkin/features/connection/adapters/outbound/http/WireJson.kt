@@ -8,7 +8,7 @@ internal class WireProtocolException : IOException("Invalid bridge response")
 internal fun invalidProtocol(): Nothing = throw WireProtocolException()
 
 internal enum class WireShape {
-    SNAPSHOT, WORKSPACE, SESSION, WINDOWS, WINDOW, FOLDER, CHAT, MESSAGES, MESSAGE, TOOL_RUNS, TOOL_RUN, DRAFT, OTHER;
+    SNAPSHOT, WORKSPACE, SESSION, WINDOWS, WINDOW, FOLDER, CHAT, MESSAGES, MESSAGE, TOOL_RUNS, TOOL_RUN, DRAFT, COMMANDS, COMMAND_ITEMS, COMMAND, OTHER;
 
     fun child(field: String): WireShape = when {
         this == SNAPSHOT && field == "workspace" -> WORKSPACE
@@ -17,6 +17,7 @@ internal enum class WireShape {
         this == WINDOW && field == "folder" -> FOLDER
         this == CHAT && field == "messages" -> MESSAGES
         this == CHAT && field == "toolRuns" -> TOOL_RUNS
+        this == COMMANDS && field == "commands" -> COMMAND_ITEMS
         else -> OTHER
     }
 
@@ -24,6 +25,7 @@ internal enum class WireShape {
         WINDOWS -> WINDOW
         MESSAGES -> MESSAGE
         TOOL_RUNS -> TOOL_RUN
+        COMMAND_ITEMS -> COMMAND
         else -> OTHER
     }
 

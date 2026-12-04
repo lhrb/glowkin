@@ -12,6 +12,7 @@ mod http;
 pub(crate) async fn serve(
     listener: TcpListener,
     enable_pane_input: bool,
+    enable_pi_commands: bool,
     enable_start_agent: bool,
     tmux_socket: Option<PathBuf>,
 ) -> io::Result<()> {
@@ -22,6 +23,7 @@ pub(crate) async fn serve(
         listener,
         snapshot,
         enable_pane_input,
+        enable_pi_commands,
         enable_start_agent,
         Tmux::new(tmux_socket),
     )

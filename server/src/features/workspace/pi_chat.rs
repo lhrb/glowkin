@@ -1,6 +1,6 @@
 use super::{
     PaneTarget, Tmux,
-    pi_chat_socket::{self, ChatSnapshot, DraftStream},
+    pi_chat_socket::{self, ChatSnapshot, CommandList, DraftStream},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -8,16 +8,19 @@ pub(crate) struct PiInstanceId<'a>(&'a str);
 
 impl<'a> PiInstanceId<'a> {
     pub(crate) fn new(id: &'a str) -> Option<Self> {
-        (id.len() == 32
-            && id
-                .bytes()
-                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
-        .then_some(Self(id))
+        is_hex_token(id).then_some(Self(id))
     }
 
     pub(super) fn as_str(self) -> &'a str {
         self.0
     }
+}
+
+pub(super) fn is_hex_token(value: &str) -> bool {
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 pub(crate) struct UnreadToken<'a>(&'a str);
@@ -62,6 +65,36 @@ impl<'a> DraftText<'a> {
     }
 }
 
+pub(crate) struct PiCommandInvocation<'a> {
+    pub(super) revision: &'a str,
+    pub(super) name: &'a str,
+    pub(super) arguments: DraftText<'a>,
+}
+
+impl<'a> PiCommandInvocation<'a> {
+    pub(crate) fn new(revision: &'a str, name: &'a str, arguments: &'a str) -> Option<Self> {
+        if !is_hex_token(revision) || !valid_command_name(name) {
+            return None;
+        }
+        Some(Self {
+            revision,
+            name,
+            arguments: DraftText::new(arguments)?,
+        })
+    }
+}
+
+pub(super) fn valid_command_name(name: &str) -> bool {
+    name.len() <= 128
+        && name
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b':' | b'-'))
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum PiChatError {
     Unsupported,
@@ -86,7 +119,8 @@ pub(crate) async fn read_pi_chat(
     };
     let marker = marker?;
     let instance = active_instance(marker.as_deref(), expected)?;
-    let snapshot = pi_chat_socket::read(&target, instance, include_details, unread.is_some()).await?;
+    let snapshot =
+        pi_chat_socket::read(&target, instance, include_details, unread.is_some()).await?;
     let unread = unread.filter(|token| {
         UnreadToken::new(token)
             .is_some_and(|token| snapshot.signal_source.as_deref() == Some(token.source()))
@@ -133,6 +167,27 @@ pub(crate) async fn send_pi_draft(
         }
     })?;
     pi_chat_socket::send(&target, instance, draft_revision, text).await
+}
+
+pub(crate) async fn list_pi_commands(
+    tmux: &Tmux,
+    target: PaneTarget,
+    expected: PiInstanceId<'_>,
+) -> Result<CommandList, PiChatError> {
+    let marker = tmux.pi_chat_marker(&target).await?;
+    let instance = active_instance(marker.as_deref(), Some(expected))?;
+    pi_chat_socket::list_commands(&target, instance).await
+}
+
+pub(crate) async fn run_pi_command(
+    tmux: &Tmux,
+    target: PaneTarget,
+    expected: PiInstanceId<'_>,
+    invocation: PiCommandInvocation<'_>,
+) -> Result<(), PiChatError> {
+    let marker = tmux.pi_chat_marker(&target).await?;
+    let instance = active_instance(marker.as_deref(), Some(expected))?;
+    pi_chat_socket::run_command(&target, instance, invocation).await
 }
 
 fn active_instance<'a>(

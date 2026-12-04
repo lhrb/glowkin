@@ -19,9 +19,14 @@ export type Request = Target & { instanceId: string } & (
   | { op: "subscribe" }
   | ({ op: "edit"; includeRevision?: true } & DraftMutation)
   | ({ op: "send" } & DraftMutation)
+  | { op: "listCommands" }
+  | { op: "runCommand"; commandRevision: string; name: string; arguments: string }
 );
 
 type DraftMutation = { draftRevision: string; text: string };
+type CommandKind = "prompt" | "skill";
+type CommandInfo = { name: string; kind: CommandKind; description: string };
+type CatalogCommand = { name: string; source: CommandKind | "extension"; description?: string };
 
 export interface Message {
   id: string;
@@ -49,7 +54,8 @@ export interface DraftFrame {
   draft?: string | null;
 }
 
-export type Reply = { status: "ok"; draftRevision: string } | { status: "ok" | "conflict" | "blocked" | "unavailable" } | {
+export type Reply = { status: "ok"; draftRevision: string } | { status: "ok" | "conflict" | "blocked" | "unavailable" } |
+  { status: "ok"; commandRevision: string; commands: CommandInfo[] } | {
   status: "ok";
   instanceId: string;
   draftRevision: string;
@@ -69,6 +75,14 @@ export const SESSION_ID = /^\$[0-9]{1,10}$/;
 export const WINDOW_ID = /^@[0-9]{1,10}$/;
 export const PANE_ID = /^%[0-9]{1,10}$/;
 export const GENERATION = /^[1-9][0-9]{0,9}-[1-9][0-9]{0,19}$/;
+const COMMAND_NAME = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
+// Pi 1.7's built-in TUI names (including hidden ones). getCommands() does not
+// expose these, but a prompt template can otherwise reuse one of their names.
+const BUILTIN_COMMANDS = new Set([
+  "settings", "model", "tree", "thinking", "scoped-models", "export", "import", "share", "bug", "copy",
+  "name", "session", "changelog", "hotkeys", "fork", "clone", "trust", "login", "logout", "new", "compact",
+  "resume", "reload", "quit", "debug", "arminsayshi", "dementedelves",
+]);
 
 function matches(value: unknown, re: RegExp): value is string {
   return typeof value === "string" && re.test(value);
@@ -98,6 +112,11 @@ export function parseRequest(line: Uint8Array): Request | undefined {
       };
     }
     if (value.op === "subscribe") return { ...target, op: "subscribe" };
+    if (value.op === "listCommands") return { ...target, op: "listCommands" };
+    if (value.op === "runCommand" && matches(value.commandRevision, INSTANCE_ID) &&
+      matches(value.name, COMMAND_NAME) && supportsDraft(value.arguments)) {
+      return { ...target, op: "runCommand", commandRevision: value.commandRevision, name: value.name, arguments: value.arguments };
+    }
     if ((value.op === "edit" || value.op === "send") &&
       matches(value.draftRevision, INSTANCE_ID) && supportsDraft(value.text)) {
       const mutation = { ...target, draftRevision: value.draftRevision, text: value.text };
@@ -128,10 +147,43 @@ export interface ChatPort {
   subagents(): string[] | null;
   details?(): { model?: string; toolRuns?: ToolRun[] };
   signalSource?(): string | undefined;
+  commands?: {
+    getCommands(): CatalogCommand[];
+    editorBlocked(): boolean;
+    sendUserMessage(text: string, options: { expandPromptTemplates: true }): void;
+  };
+}
+
+function availableCommands(catalog: CatalogCommand[]) {
+  const shadowed = new Set(catalog.filter(({ source }) => source === "extension").map(({ name }) => name));
+  const available = new Map<string, CatalogCommand & { source: CommandKind }>();
+  for (const { name, source, description } of catalog) {
+    if ((source !== "prompt" && source !== "skill") || !COMMAND_NAME.test(name) ||
+      shadowed.has(name) || BUILTIN_COMMANDS.has(name)) continue;
+    // Pi tries skills before templates with the same invocation name.
+    const previous = available.get(name);
+    if (!previous || (source === "skill" && previous.source === "prompt")) {
+      available.set(name, { name, source, description });
+    }
+  }
+  return available;
+}
+
+function commandDescription(description = ""): string {
+  const cleaned = description.replace(/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]+/gu, " ").trim();
+  let result = "";
+  let bytes = 0;
+  for (const character of cleaned) {
+    bytes += Buffer.byteLength(character);
+    if (bytes > 512) break;
+    result += character;
+  }
+  return result;
 }
 
 export function createChat(instanceId: string, target: Target, pi: ChatPort) {
   let draftRevision = nonce();
+  let commandRevision = nonce();
   let sendEpoch = nonce();
   let lastDraft: string | null | undefined;
   function invalidate() {
@@ -163,8 +215,27 @@ export function createChat(instanceId: string, target: Target, pi: ChatPort) {
   }
 
   function handle(request: Exclude<Request, { op: "subscribe" }>): Reply {
+    const command = request.op === "listCommands" || request.op === "runCommand";
     if (request.instanceId !== instanceId || !sameTarget(target, request)) {
-      return { status: request.op === "send" ? "conflict" : "unavailable" };
+      return { status: command || request.op === "send" ? "conflict" : "unavailable" };
+    }
+    if (command) {
+      const port = pi.commands;
+      if (!port) return { status: "unavailable" };
+      if (request.op === "listCommands") {
+        const commands = Array.from(availableCommands(port.getCommands()).values()).slice(0, 128)
+          .map(({ name, source, description }) => ({ name, kind: source, description: commandDescription(description) }));
+        return { status: "ok", commandRevision, commands };
+      }
+      if (request.commandRevision !== commandRevision) return { status: "conflict" };
+      if (pi.activity() !== "idle" || pi.queued() || port.editorBlocked()) return { status: "blocked" };
+      if (!availableCommands(port.getCommands()).has(request.name)) return { status: "conflict" };
+      // Consume before calling Pi. No draft access or queue delivery, and no
+      // retry: the void API does not acknowledge asynchronous preflight.
+      commandRevision = nonce();
+      const suffix = request.arguments ? ` ${request.arguments}` : "";
+      port.sendUserMessage(`/${request.name}${suffix}`, { expandPromptTemplates: true });
+      return { status: "ok" };
     }
     const activity = pi.activity();
     const draft = readDraft();

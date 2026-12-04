@@ -5,6 +5,7 @@ import android.os.Looper
 import android.os.SystemClock
 import dagger.Lazy
 import dagger.hilt.android.scopes.ViewModelScoped
+import dev.lhrb.app.glowkin.PiComposerCommands
 import dev.lhrb.app.glowkin.features.connection.adapters.outbound.http.HttpSnapshotTransport
 import dev.lhrb.app.glowkin.features.connection.domain.*
 import java.util.concurrent.Executors
@@ -28,6 +29,12 @@ internal class PaneSelection(
 
     fun matches(state: ConnectionState): Boolean =
         state.endpoint == endpoint && state.snapshot?.revision == revision && state.canRead(target)
+
+    fun confirmsCommandRoute(state: ConnectionState, instance: String): Boolean {
+        val chat = route as? PiPaneRoute.Chat ?: return false
+        return matches(state) && !state.needsReconciliation && chat.pause == null &&
+            chat.instanceId == instance && chat.snapshot?.instanceId == instance
+    }
 }
 
 internal data class PanePreview(
@@ -38,6 +45,7 @@ internal data class PanePreview(
     val sendNotice: PiSendNotice? = null,
     val sendFeedback: String? = null,
     val unsupportedSendEpoch: String? = null,
+    val commands: PiComposerCommands? = null,
 ) {
     val chat: PiPaneRoute.Chat? get() = route as? PiPaneRoute.Chat
 
@@ -99,6 +107,9 @@ internal class ConnectionController @Inject constructor(
     // Memory only. A return to the same chat cannot bypass review by reopening the pane.
     private val pendingSends = mutableMapOf<PiConversation, PendingSend>()
     private var seenSend: SeenSend? = null
+    // Keep only one phone composer. Other chats retain an unresolved notice, never their input or catalog.
+    private var commandInput: Pair<PiConversation, PiComposerCommands>? = null
+    private val uncertainCommands = mutableSetOf<PiConversation>()
 
     init {
         // Constructing the use case loads the saved endpoint; keep that I/O on the worker.
@@ -191,6 +202,7 @@ internal class ConnectionController @Inject constructor(
         val current = useCase?.state ?: return false
         if (!foreground || !wanted || !chosen.matches(shown) || !chosen.matches(current)) return false
         val token = epoch
+        preview.commands?.invalidateRoute()
         stopDraftFeed()
         selection = chosen
         preview = PanePreview(chosen, chosen.route)
@@ -204,6 +216,7 @@ internal class ConnectionController @Inject constructor(
     }
 
     fun clearPane() {
+        preview.commands?.invalidateRoute()
         stopDraftFeed()
         selection = null
         preview = PanePreview()
@@ -393,6 +406,79 @@ internal class ConnectionController @Inject constructor(
         return true
     }
 
+    private fun commandRoute(conversation: PiConversation): PaneSelection? {
+        val chosen = selection ?: return null
+        if (!foreground || !wanted || !isCommandRoute(chosen, conversation)) return null
+        return chosen
+    }
+
+    private fun isCommandRoute(chosen: PaneSelection, conversation: PiConversation): Boolean {
+        val state = useCase?.state ?: return false
+        return selection === chosen && chosen.endpoint == conversation.endpoint && chosen.target == conversation.target &&
+            chosen.confirmsCommandRoute(state, conversation.instanceId)
+    }
+
+    private fun listPiCommands(conversation: PiConversation, commands: PiComposerCommands, request: PiCommandComposer.Discovery) {
+        if (commandInput?.second !== commands) return
+        val chosen = commandRoute(conversation)
+        if (chosen == null) {
+            commands.listed(request, PiCommandList.Failed(PiCommandFailure.UNAVAILABLE))
+            return
+        }
+        val token = epoch
+        worker.execute {
+            // Queue behind a poll, then recheck the same instance and route before sending.
+            var result: PiCommandList = PiCommandList.Failed(PiCommandFailure.BUSY)
+            readWhenIdle {
+                if (token == epoch && isCommandRoute(chosen, conversation)) {
+                    result = transport.listPiCommands(chosen.endpoint, chosen.target, chosen.revision, conversation.instanceId)
+                }
+            }
+            main.post {
+                if (token == epoch && selection === chosen) {
+                    commands.listed(request, if (isCommandRoute(chosen, conversation)) result
+                        else PiCommandList.Failed(PiCommandFailure.STALE))
+                }
+            }
+        }
+    }
+
+    private fun runPiCommand(conversation: PiConversation, commands: PiComposerCommands): Boolean {
+        if (commandInput?.second !== commands || mutating || !commands.view.canRun) return false
+        val attempt = commands.begin() ?: return false
+        val chosen = commandRoute(conversation)
+        if (chosen == null || chosen.sync.view.pending != null || !network.tryAcquire()) {
+            commands.finished(attempt, PiCommandRun.Rejected(
+                if (chosen == null) PiCommandFailure.STALE else PiCommandFailure.BUSY))
+            return false
+        }
+        val token = epoch
+        mutating = true
+        display(useCase!!.state)
+        worker.execute {
+            val result = try {
+                if (token == epoch && isCommandRoute(chosen, conversation)) {
+                    transport.runPiCommand(chosen.endpoint, chosen.target, chosen.revision, conversation.instanceId, attempt)
+                } else PiCommandRun.Rejected(PiCommandFailure.STALE)
+            } finally {
+                network.release()
+            }
+            main.post {
+                // Record delivery even if the screen closed or the foreground epoch changed.
+                commands.finished(attempt, result)
+                if (result == PiCommandRun.Uncertain) {
+                    uncertainCommands.add(conversation)
+                    commandInput?.takeIf { it.first == conversation && it.second !== commands }
+                        ?.second?.restoreUncertainty()
+                }
+                mutating = false
+                if (foreground) display(useCase!!.state)
+                if (token == epoch && selection === chosen) worker.execute { refresh(token) }
+            }
+        }
+        return true
+    }
+
     fun stopTrackingSend(chosen: PaneSelection, attempt: PiSendAttempt) {
         val state = useCase?.state ?: return
         val endpoint = state.endpoint ?: return
@@ -404,6 +490,7 @@ internal class ConnectionController @Inject constructor(
     }
 
     private fun invalidate(forgetPane: Boolean = false) {
+        preview.commands?.invalidateRoute()
         epoch++
         polling?.cancel(false)
         polling = null
@@ -417,7 +504,7 @@ internal class ConnectionController @Inject constructor(
                 }
                 PaneSelection(it.endpoint, it.target, it.revision, route, it.sync)
             }
-            preview = PanePreview(selection, selection?.route, selection?.sync?.view)
+            preview = PanePreview(selection, selection?.route, selection?.sync?.view, commands = preview.commands)
         }
         useCase?.let {
             it.disconnect() // No I/O; invalidates even a currently blocked HTTP response.
@@ -480,6 +567,9 @@ internal class ConnectionController @Inject constructor(
         chosen.route = next
         main.post {
             if (token != epoch || !foreground || selection !== chosen || chosen.route !== next) return@post
+            if (next == PiPaneRoute.Exited && route.instanceId != null) {
+                uncertainCommands.remove(PiConversation(chosen.endpoint, chosen.target, route.instanceId))
+            }
             val chat = next as? PiPaneRoute.Chat
             val available = chat?.snapshot
             // Only a later read bound to this exact instance is evidence of appearance.
@@ -528,6 +618,20 @@ internal class ConnectionController @Inject constructor(
         }
     }
 
+    private fun commandComposer(conversation: PiConversation): PiComposerCommands {
+        commandInput?.let { if (it.first == conversation) return it.second }
+        uncertainCommands.removeAll { it.endpoint == conversation.endpoint && it.target == conversation.target &&
+            it.instanceId != conversation.instanceId }
+        return PiComposerCommands(
+            list = { commands, request -> listPiCommands(conversation, commands, request) },
+            run = { commands -> runPiCommand(conversation, commands) },
+            onReviewed = { uncertainCommands.remove(conversation) },
+        ).also {
+            if (conversation in uncertainCommands) it.restoreUncertainty()
+            commandInput = conversation to it
+        }
+    }
+
     private fun render(state: ConnectionState, error: String?, busy: Boolean, pane: PanePreview) {
         val conversation = pane.chat?.instanceId?.let { instance ->
             pane.selection?.let { chosen -> PiConversation(chosen.endpoint, chosen.target, instance) }
@@ -535,7 +639,9 @@ internal class ConnectionController @Inject constructor(
         val sendNotice = pendingSends[conversation]?.notice() ?: PiSendNotice.SeenInChat.takeIf {
             conversation != null && seenSend?.conversation == conversation && seenSend?.epoch == pane.chat?.snapshot?.sendEpoch
         }
-        listener?.invoke(state, error, busy, pane.copy(sending = pane.selection != null && pane.selection === sendingPane,
+        val commands = conversation?.let(::commandComposer) ?: pane.commands.takeIf { pane.route == PiPaneRoute.Exited }
+        if (pane.commands !== commands) preview = pane.copy(commands = commands)
+        listener?.invoke(state, error, busy, pane.copy(commands = commands, sending = pane.selection != null && pane.selection === sendingPane,
             sendNotice = sendNotice))
     }
 
@@ -544,6 +650,7 @@ internal class ConnectionController @Inject constructor(
         if (chosen != null) {
             val chat = preview.chat
             val unavailable = !chosen.matches(state) || state.needsReconciliation
+            if (unavailable || chat?.pause != null || chat?.snapshot == null) preview.commands?.invalidateRoute()
             if (!foreground || !wanted || unavailable || chat?.instanceId == null) {
                 if (draftFeed != null || draftRetry != null) {
                     stopDraftFeed()
