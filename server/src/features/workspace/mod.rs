@@ -10,9 +10,9 @@ mod pi_chat_socket;
 mod tmux;
 
 pub(crate) use pi_chat::{
-    DraftText, PiChatError, PiCommandInvocation, PiInstanceId, StopRevision, UnreadToken,
-    edit_pi_draft, list_pi_commands, new_pi_session, read_pi_chat, run_pi_command, send_pi_draft,
-    stop_pi_run, stream_pi_draft,
+    DraftText, PiChatError, PiCommandInvocation, PiHistoryNavigation, PiInstanceId, StopRevision,
+    UnreadToken, edit_pi_draft, list_pi_commands, list_pi_history, navigate_pi_history,
+    new_pi_session, read_pi_chat, run_pi_command, send_pi_draft, stop_pi_run, stream_pi_draft,
 };
 pub(crate) use pi_chat_socket::{ChatSnapshot, REQUEST_LIMIT as CHAT_REQUEST_LIMIT};
 pub(crate) use tmux::Tmux;

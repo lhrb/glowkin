@@ -194,59 +194,79 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun PaneTabs(pane: PanePreview, modifier: Modifier) {
-        val target = pane.liveChangesTarget(state)
+        val target = pane.liveWorkspaceTarget(state)
         val changes = pane.changes
+        val history = pane.history
         val view = LocalView.current
-        key(pane.selection, pane.chat?.instanceId) {
-            var showChanges by remember { mutableStateOf(false) }
+        val chosen = pane.selection
+        // Keep History selected through a disconnect or exit; the controller still invalidates its reads.
+        key(chosen?.endpoint, chosen?.target, chosen?.revision) {
+            var tab by remember { mutableStateOf(PiPaneTab.CHAT) }
             var selectedPath by remember(changes?.snapshot, target) { mutableStateOf<String?>(null) }
-            val chatState = rememberSaveableStateHolder()
+            val chatState = key(chosen, pane.chat?.instanceId) { rememberSaveableStateHolder() }
             val needsRead = changes == null || (changes.committed && changes.snapshot == null &&
                 changes.request == null && changes.readFailure == null)
-            LaunchedEffect(showChanges, target, needsRead) {
-                if (showChanges && target != null && needsRead) connection.refreshGitChanges(target)
+            LaunchedEffect(tab, target, needsRead) {
+                if (tab == PiPaneTab.CHANGES && target != null && needsRead) connection.refreshGitChanges(target)
             }
-            fun showChat() {
-                SoftwareKeyboardControllerCompat(view).hide()
+            LaunchedEffect(tab, target, chosen) {
+                if (tab == PiPaneTab.HISTORY && chosen != null && target != null) connection.refreshPiHistory(chosen, target)
+            }
+            fun selectTab(next: PiPaneTab) {
+                if (tab != next) SoftwareKeyboardControllerCompat(view).hide()
                 selectedPath = null
-                showChanges = false
+                tab = next
             }
-            BackHandler(enabled = showChanges) {
-                if (selectedPath != null) selectedPath = null else showChat()
+            LaunchedEffect(history?.notice) {
+                if (history?.notice == PiHistoryNotice.SUCCEEDED && tab == PiPaneTab.HISTORY) selectTab(PiPaneTab.CHAT)
+            }
+            BackHandler(enabled = tab != PiPaneTab.CHAT) {
+                if (tab == PiPaneTab.CHANGES && selectedPath != null) selectedPath = null else selectTab(PiPaneTab.CHAT)
             }
             Column(modifier.fillMaxSize()) {
-                if (target != null || showChanges) {
-                    PiChangesTabs(showChanges, changes?.snapshot?.files?.size?.takeIf { target != null }, ::showChat) {
-                        if (showChanges) {
-                            selectedPath = null
-                        } else if (target != null) {
-                            SoftwareKeyboardControllerCompat(view).hide()
-                            showChanges = true
-                        }
-                    }
+                if (target != null || tab != PiPaneTab.CHAT) {
+                    PiPaneTabs(tab, changes?.snapshot?.files?.size?.takeIf { target != null },
+                        canOpenChanges = target != null || tab == PiPaneTab.CHANGES,
+                        canOpenHistory = target != null || tab == PiPaneTab.HISTORY,
+                        onSelect = ::selectTab)
                 }
-                if (!showChanges) {
-                    chatState.SaveableStateProvider("chat") { PaneContent(pane, Modifier.weight(1f)) }
-                } else {
-                    val snapshot = changes?.snapshot
-                    LivePiChanges(
-                        changes = changes,
+                when (tab) {
+                    PiPaneTab.CHAT -> chatState.SaveableStateProvider("chat") { PaneContent(pane, Modifier.weight(1f)) }
+                    PiPaneTab.HISTORY -> LivePiHistory(
+                        history = history,
                         live = target != null,
-                        selectedPath = selectedPath,
-                        onSelectFile = { selectedPath = it },
-                        onSelectPaths = { paths ->
-                            if (target != null && snapshot != null) connection.selectGitPaths(target, snapshot, paths)
+                        exited = pane.route == PiPaneRoute.Exited,
+                        inputEnabled = pane.chat?.snapshot?.inputEnabled == true,
+                        canContinue = pane.historyDraft(state, mutating) != null,
+                        onRefresh = {
+                            if (chosen != null && target != null) connection.refreshPiHistory(chosen, target, checkAgain = true)
                         },
-                        onMessage = { if (target != null) connection.editGitMessage(target, it) },
-                        onRefresh = { if (target != null) connection.refreshGitChanges(target) },
-                        onCommit = {
-                            if (target != null && snapshot != null) {
-                                SoftwareKeyboardControllerCompat(view).hide()
-                                connection.commitGitChanges(target, snapshot)
-                            }
+                        onContinue = { snapshot, id, summarize ->
+                            if (chosen != null && target != null) connection.navigatePiHistory(chosen, target, snapshot, id, summarize)
                         },
                         modifier = Modifier.weight(1f),
                     )
+                    PiPaneTab.CHANGES -> {
+                        val snapshot = changes?.snapshot
+                        LivePiChanges(
+                            changes = changes,
+                            live = target != null,
+                            selectedPath = selectedPath,
+                            onSelectFile = { selectedPath = it },
+                            onSelectPaths = { paths ->
+                                if (target != null && snapshot != null) connection.selectGitPaths(target, snapshot, paths)
+                            },
+                            onMessage = { if (target != null) connection.editGitMessage(target, it) },
+                            onRefresh = { if (target != null) connection.refreshGitChanges(target) },
+                            onCommit = {
+                                if (target != null && snapshot != null) {
+                                    SoftwareKeyboardControllerCompat(view).hide()
+                                    connection.commitGitChanges(target, snapshot)
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
                 }
             }
         }

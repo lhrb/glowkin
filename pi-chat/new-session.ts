@@ -8,6 +8,7 @@ interface SessionGuard {
   validate(): Promise<boolean | undefined>;
   live(ctx: ExtensionContext): boolean;
   uiBlocked(): boolean;
+  mutationBlocked?(): boolean;
 }
 
 export function registerNewSession(pi: Pick<ExtensionAPI, "registerCommand" | "getCommands" | "sendUserMessage">) {
@@ -34,7 +35,7 @@ export function registerNewSession(pi: Pick<ExtensionAPI, "registerCommand" | "g
     if (request.instanceId !== session.instanceId || !sameTarget(request, session.target) || !session.live(session.context)) {
       return { status: "conflict" };
     }
-    if (pending) return { status: "blocked" };
+    if (pending || session.mutationBlocked?.()) return { status: "blocked" };
     pending = "checking";
     try {
       const valid = await session.validate();
@@ -72,6 +73,7 @@ export function registerNewSession(pi: Pick<ExtensionAPI, "registerCommand" | "g
 
   return {
     request,
+    isPending: () => pending !== undefined,
     blocksMutation: ({ op }: Request) => pending === "admitted" && (op === "edit" || op === "send" || op === "runCommand"),
   };
 }

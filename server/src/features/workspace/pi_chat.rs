@@ -1,6 +1,6 @@
 use super::{
     PaneTarget, Tmux,
-    pi_chat_socket::{self, ChatSnapshot, CommandList, DraftStream},
+    pi_chat_socket::{self, ChatSnapshot, CommandList, DraftStream, HistorySnapshot},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -105,6 +105,37 @@ pub(super) fn valid_command_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b':' | b'-'))
+}
+
+pub(crate) struct PiHistoryNavigation<'a> {
+    pub(super) revision: &'a str,
+    pub(super) node_id: &'a str,
+    pub(super) summarize: bool,
+    pub(super) operation_id: &'a str,
+}
+
+impl<'a> PiHistoryNavigation<'a> {
+    pub(crate) fn new(
+        revision: &'a str,
+        node_id: &'a str,
+        summarize: bool,
+        operation_id: &'a str,
+    ) -> Option<Self> {
+        (is_hex_token(revision) && valid_history_id(node_id) && is_hex_token(operation_id))
+            .then_some(Self {
+                revision,
+                node_id,
+                summarize,
+                operation_id,
+            })
+    }
+}
+
+pub(super) fn valid_history_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -220,6 +251,27 @@ pub(crate) async fn run_pi_command(
     let marker = tmux.pi_chat_marker(&target).await?;
     let instance = active_instance(marker.as_deref(), Some(expected))?;
     pi_chat_socket::run_command(&target, instance, invocation).await
+}
+
+pub(crate) async fn list_pi_history(
+    tmux: &Tmux,
+    target: PaneTarget,
+    expected: PiInstanceId<'_>,
+) -> Result<HistorySnapshot, PiChatError> {
+    let marker = tmux.pi_chat_marker(&target).await?;
+    let instance = active_instance(marker.as_deref(), Some(expected))?;
+    pi_chat_socket::list_history(&target, instance).await
+}
+
+pub(crate) async fn navigate_pi_history(
+    tmux: &Tmux,
+    target: PaneTarget,
+    expected: PiInstanceId<'_>,
+    navigation: PiHistoryNavigation<'_>,
+) -> Result<(), PiChatError> {
+    let marker = tmux.pi_chat_marker(&target).await?;
+    let instance = active_instance(marker.as_deref(), Some(expected))?;
+    pi_chat_socket::navigate_history(&target, instance, navigation).await
 }
 
 pub(crate) async fn new_pi_session(

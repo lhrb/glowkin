@@ -29,7 +29,7 @@ function fixture() {
   const state = {
     draft: "" as string | null, idle: true, queued: false, custom: false, uiBlocked: false, live: true,
     validate: async (): Promise<boolean | undefined> => true,
-    onSwitch: async () => ({ cancelled: true }), defer: false,
+    onSwitch: async () => ({ cancelled: true }), defer: false, historyPending: false,
   };
   const ctx = {
     isIdle: () => state.idle,
@@ -62,7 +62,7 @@ function fixture() {
   });
   const guard = {
     target, instanceId, context: ctx, live: () => state.live, uiBlocked: () => state.uiBlocked,
-    validate: () => state.validate(),
+    validate: () => state.validate(), mutationBlocked: () => state.historyPending,
   };
   return {
     state, catalog, name, session, guard,
@@ -92,7 +92,7 @@ test("admission rejects stale targets and unsafe editor or session states withou
   await assert.rejects(f.run(rejectFlush), /Cannot verify Pi pane/);
   f.state.validate = async () => true;
   const initial = { ...f.state };
-  for (const change of blockers) {
+  for (const change of [...blockers, { historyPending: true }]) {
     Object.assign(f.state, initial, change);
     assert.deepEqual(await f.run(rejectFlush), { status: "blocked" });
     assert.deepEqual(f.state, { ...initial, ...change });
@@ -141,6 +141,7 @@ test("holds one reservation through validation, acceptance and Pi's switch hook"
   f.state.validate = () => validation.promise;
   f.state.onSwitch = () => { inHook.resolve(); return hook.promise; };
   const switching = f.run(() => { flushStarted.resolve(); return flushing.promise; });
+  assert.ok(f.session.isPending());
   assert.deepEqual(await f.run(rejectFlush), { status: "blocked" });
   validation.resolve(true);
   await flushStarted.promise;
@@ -158,6 +159,7 @@ test("holds one reservation through validation, acceptance and Pi's switch hook"
   assert.deepEqual(await f.run(rejectFlush), { status: "blocked" });
   hook.resolve({ cancelled: true });
   await switching;
+  assert.ok(!f.session.isPending());
   assert.ok(!f.session.blocksMutation(edit));
   assert.equal(f.calls(), 1);
   assert.equal(f.switches(), 1);

@@ -30,6 +30,9 @@ internal data class PaneRequest(
     val revision: String? = null,
     val paths: List<String>? = null,
     val message: String? = null,
+    val nodeId: String? = null,
+    val summarize: Boolean? = null,
+    val operationId: String? = null,
 )
 
 @Serializable

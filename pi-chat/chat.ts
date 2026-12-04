@@ -25,6 +25,8 @@ export type Request = Target & { instanceId: string } & (
   | { op: "listCommands" }
   | { op: "runCommand"; commandRevision: string; name: string; arguments: string }
   | { op: "newSession" }
+  | { op: "listHistory" }
+  | { op: "navigateHistory"; revision: string; nodeId: string; summarize: boolean; operationId: string }
   | { op: "stopRun"; stopRevision: string }
 );
 
@@ -60,7 +62,15 @@ export interface DraftFrame {
   draft?: string | null;
 }
 
-export type Reply = { status: "ok"; draftRevision: string } | { status: "ok" | "conflict" | "blocked" | "unavailable" } |
+export interface HistorySnapshot {
+  status: "ok";
+  revision: string;
+  currentId: string | null;
+  nodes: { id: string; parentId: string | null; label: string }[];
+  navigation?: { id: string; state: "pending" | "succeeded" | "cancelled" | "uncertain" };
+}
+
+export type Reply = HistorySnapshot | { status: "ok"; draftRevision: string } | { status: "ok" | "conflict" | "blocked" | "unavailable" } |
   { status: "ok"; commandRevision: string; commands: CommandInfo[] } | {
   status: "ok";
   instanceId: string;
@@ -79,6 +89,7 @@ export type Reply = { status: "ok"; draftRevision: string } | { status: "ok" | "
 };
 
 export const INSTANCE_ID = /^[a-f0-9]{32}$/;
+export const ENTRY_ID = /^[A-Za-z0-9_-]{1,64}$/;
 export const SESSION_ID = /^\$[0-9]{1,10}$/;
 export const WINDOW_ID = /^@[0-9]{1,10}$/;
 export const PANE_ID = /^%[0-9]{1,10}$/;
@@ -125,6 +136,12 @@ export function parseRequest(line: Uint8Array): Request | undefined {
     if (value.op === "subscribe") return { ...target, op: "subscribe" };
     if (value.op === "listCommands") return { ...target, op: "listCommands" };
     if (value.op === "newSession" && Object.keys(value).length === 6) return { ...target, op: "newSession" };
+    if (value.op === "listHistory" && Object.keys(value).length === 6) return { ...target, op: "listHistory" };
+    if (value.op === "navigateHistory" && Object.keys(value).length === 10 && matches(value.revision, INSTANCE_ID) &&
+      matches(value.nodeId, ENTRY_ID) && typeof value.summarize === "boolean" && matches(value.operationId, INSTANCE_ID)) {
+      return { ...target, op: "navigateHistory", revision: value.revision, nodeId: value.nodeId,
+        summarize: value.summarize, operationId: value.operationId };
+    }
     if (value.op === "stopRun" && Object.keys(value).length === 7 && matches(value.stopRevision, INSTANCE_ID)) {
       return { ...target, op: "stopRun", stopRevision: value.stopRevision };
     }
@@ -232,7 +249,7 @@ export function createChat(instanceId: string, target: Target, pi: ChatPort) {
     };
   }
 
-  function handle(request: Exclude<Request, { op: "subscribe" | "newSession" }>): Reply {
+  function handle(request: Exclude<Request, { op: "subscribe" | "newSession" | "listHistory" | "navigateHistory" }>): Reply {
     const command = request.op === "listCommands" || request.op === "runCommand";
     if (request.instanceId !== instanceId || !sameTarget(target, request)) {
       return { status: command || request.op === "send" || request.op === "stopRun" ? "conflict" : "unavailable" };

@@ -1,5 +1,12 @@
 package dev.lhrb.app.glowkin.features.connection.domain
 
+internal data class PiWorkspaceTarget(
+    val endpoint: Endpoint,
+    val pane: PaneTarget,
+    val bridgeRevision: String,
+    val instanceId: String,
+)
+
 internal enum class ChatRole { USER, ASSISTANT, TOOL }
 internal enum class PiActivity { IDLE, WORKING, COMPACTING, RESPOND_ON_PC }
 internal enum class PiToolState { RUNNING, FINISHED, FAILED }

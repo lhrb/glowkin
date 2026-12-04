@@ -5,6 +5,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -17,17 +19,15 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -40,56 +40,40 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import dev.lhrb.app.glowkin.features.connection.domain.PiHistoryNode
 import dev.lhrb.app.glowkin.ui.theme.GlowkinTheme
 import dev.lhrb.app.glowkin.ui.theme.PlexMono
 
-internal data class PiTreeNode(val id: String, val parentId: String?, val label: String)
-
 /** Nodes are ordered oldest first among siblings; the newest child continues its parent's lane. */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun PiTree(
-    nodes: List<PiTreeNode>,
+    nodes: List<PiHistoryNode>,
     currentId: String?,
-    onBack: () -> Unit,
-    onBranch: (nodeId: String, summarize: Boolean) -> Unit,
+    onContinue: ((nodeId: String, summarize: Boolean) -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
     val rows = remember(nodes, currentId) { treeRows(nodes, currentId) }
     val nodesById = remember(nodes) { nodes.associateBy { it.id } }
     var selectedId by rememberSaveable(currentId) { mutableStateOf(currentId) }
-    var branchTargetId by rememberSaveable(currentId) { mutableStateOf<String?>(null) }
+    var continueTargetId by rememberSaveable(currentId) { mutableStateOf<String?>(null) }
     val selectedNode = nodesById[selectedId]
     val maxLane = remember(rows) { rows.maxOfOrNull { it.lane } ?: 0 }
 
     Scaffold(
         modifier = modifier,
-        topBar = {
-            TopAppBar(
-                title = { Text("/tree", fontFamily = PlexMono) },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(painterResource(R.drawable.ic_back), contentDescription = "Back")
-                    }
-                },
-            )
-        },
         bottomBar = {
             Button(
-                onClick = { branchTargetId = selectedNode?.id },
-                enabled = selectedNode != null,
+                onClick = { continueTargetId = selectedNode?.id },
+                enabled = selectedNode != null && selectedNode.id != currentId && onContinue != null,
                 modifier = Modifier.fillMaxWidth().navigationBarsPadding().padding(16.dp)
                     .heightIn(min = 48.dp),
             ) {
-                Text("Branch from here")
+                Text("Continue from here")
             }
         },
     ) { padding ->
@@ -114,17 +98,33 @@ internal fun PiTree(
         }
     }
 
-    nodesById[branchTargetId]?.let { target ->
-        fun branch(summarize: Boolean) {
-            branchTargetId = null
-            onBranch(target.id, summarize)
-        }
+    nodesById[continueTargetId]?.let { target ->
+        var summarize by rememberSaveable(target.id) { mutableStateOf(false) }
         AlertDialog(
-            onDismissRequest = { branchTargetId = null },
-            title = { Text("Branch from here?") },
-            text = { Text(target.displayLabel(), maxLines = 5, overflow = TextOverflow.Ellipsis) },
-            confirmButton = { TextButton(onClick = { branch(true) }) { Text("Summarize") } },
-            dismissButton = { TextButton(onClick = { branch(false) }) { Text("No summarize") } },
+            onDismissRequest = { continueTargetId = null },
+            title = { Text("Continue from here?") },
+            text = {
+                Column {
+                    Text(target.displayLabel(), maxLines = 3, overflow = TextOverflow.Ellipsis)
+                    Text("Files won’t be reverted. Pi may restore the selected user message to the editor.",
+                        Modifier.padding(top = 8.dp))
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                            .toggleable(summarize, role = Role.Checkbox, onValueChange = { summarize = it }),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Checkbox(summarize, onCheckedChange = null, modifier = Modifier.padding(end = 8.dp))
+                        Text("Summarize the branch I’m leaving")
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = onContinue != null && target.id != currentId, onClick = {
+                    continueTargetId = null
+                    onContinue?.invoke(target.id, summarize)
+                }) { Text("Continue") }
+            },
+            dismissButton = { TextButton(onClick = { continueTargetId = null }) { Text("Cancel") } },
         )
     }
 }
@@ -135,8 +135,7 @@ private fun PiTreeRow(row: TreeRow, laneStep: Dp, selected: Boolean, current: Bo
     val shape = RoundedCornerShape(8.dp)
     Box(
         Modifier.fillMaxWidth().heightIn(min = 60.dp).clip(shape)
-            .selectable(selected = selected, onClick = onSelect, role = Role.RadioButton)
-            .then(if (current) Modifier.semantics { stateDescription = "Current point" } else Modifier),
+            .selectable(selected = selected, onClick = onSelect, role = Role.RadioButton),
         contentAlignment = Alignment.CenterStart,
     ) {
         if (selected) {
@@ -164,24 +163,26 @@ private fun PiTreeRow(row: TreeRow, laneStep: Dp, selected: Boolean, current: Bo
             drawCircle(railColor(row.onCurrentPath || selected), radius, center, style = Stroke(stroke))
             if (current) drawCircle(colors.primary, 3.dp.toPx(), center)
         }
-        Text(
-            row.node.displayLabel(),
-            Modifier.padding(start = 36.dp + laneStep * row.lane, end = 12.dp, top = 12.dp, bottom = 12.dp),
-            color = if (selected) colors.onPrimaryContainer else colors.onSurface,
-            style = if (selected) MaterialTheme.typography.titleSmall else MaterialTheme.typography.bodyMedium,
-            fontFamily = PlexMono,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-        )
+        Column(Modifier.padding(start = 36.dp + laneStep * row.lane, end = 12.dp, top = 12.dp, bottom = 12.dp)) {
+            Text(
+                row.node.displayLabel(),
+                color = if (selected) colors.onPrimaryContainer else colors.onSurface,
+                style = if (selected) MaterialTheme.typography.titleSmall else MaterialTheme.typography.bodyMedium,
+                fontFamily = PlexMono,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (current) Text("Current point", style = MaterialTheme.typography.bodySmall)
+        }
     }
 }
 
 private val treeWhitespace = Regex("\\s+")
 
-private fun PiTreeNode.displayLabel() = label.replace(treeWhitespace, " ").trim().ifEmpty { "Untitled entry" }
+private fun PiHistoryNode.displayLabel() = label.replace(treeWhitespace, " ").trim().ifEmpty { "Untitled entry" }
 
 private data class TreeRow(
-    val node: PiTreeNode,
+    val node: PiHistoryNode,
     val lane: Int,
     val branchFrom: Int?,
     val incoming: Map<Int, Boolean>,
@@ -189,8 +190,8 @@ private data class TreeRow(
     val onCurrentPath: Boolean,
 )
 
-private fun treeRows(nodes: List<PiTreeNode>, currentId: String?): List<TreeRow> {
-    data class Pending(val node: PiTreeNode, val lane: Int, val parentLane: Int?, val lastChild: Boolean)
+private fun treeRows(nodes: List<PiHistoryNode>, currentId: String?): List<TreeRow> {
+    data class Pending(val node: PiHistoryNode, val lane: Int, val parentLane: Int?, val lastChild: Boolean)
 
     val byId = nodes.associateBy { it.id }
     val children = nodes.groupBy { it.parentId }
@@ -227,16 +228,16 @@ private fun treeRows(nodes: List<PiTreeNode>, currentId: String?): List<TreeRow>
 private fun PiTreePreview() {
     var currentId by remember { mutableStateOf("refactor") }
     GlowkinTheme {
-        PiTree(previewTreeNodes, currentId, onBack = {}, onBranch = { id, _ -> currentId = id })
+        PiTree(previewTreeNodes, currentId, onContinue = { id, _ -> currentId = id })
     }
 }
 
 private val previewTreeNodes = listOf(
-    PiTreeNode("start", null, "Start"),
-    PiTreeNode("export", "start", "Prepare export"),
-    PiTreeNode("fix", "export", "Fix edge cases"),
-    PiTreeNode("refactor", "fix", "Refactor options"),
-    PiTreeNode("validation", "refactor", "Add validation"),
-    PiTreeNode("alternative", "validation", "Try alternative\nExplore a separate export pipeline that validates options before reading the worktree."),
-    PiTreeNode("finalize", "refactor", "Finalize"),
+    PiHistoryNode("start", null, "Start"),
+    PiHistoryNode("export", "start", "Prepare export"),
+    PiHistoryNode("fix", "export", "Fix edge cases"),
+    PiHistoryNode("refactor", "fix", "Refactor options"),
+    PiHistoryNode("validation", "refactor", "Add validation"),
+    PiHistoryNode("alternative", "validation", "Try alternative\nExplore a separate export pipeline that validates options before reading the worktree."),
+    PiHistoryNode("finalize", "refactor", "Finalize"),
 )

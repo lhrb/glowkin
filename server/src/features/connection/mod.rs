@@ -9,26 +9,24 @@ mod domain;
 #[path = "adapters/inbound/http.rs"]
 mod http;
 
+#[derive(Default)]
+pub(crate) struct Capabilities {
+    pub(crate) pane_input: bool,
+    pub(crate) pi_commands: bool,
+    pub(crate) pi_history: bool,
+    pub(crate) pi_new_session: bool,
+    pub(crate) start_agent: bool,
+    pub(crate) git_changes: bool,
+}
+
 pub(crate) async fn serve(
     listener: TcpListener,
-    enable_pane_input: bool,
-    enable_pi_commands: bool,
-    enable_pi_new_session: bool,
-    enable_start_agent: bool,
-    enable_git_changes: bool,
+    capabilities: Capabilities,
     tmux_socket: Option<PathBuf>,
 ) -> io::Result<()> {
     let snapshot = domain::Snapshot {
         revision: Uuid::new_v4().simple().to_string(),
     };
-    let state = http::BridgeState::new(
-        snapshot,
-        Tmux::new(tmux_socket),
-        enable_pane_input,
-        enable_pi_commands,
-        enable_pi_new_session,
-        enable_start_agent,
-        enable_git_changes,
-    );
+    let state = http::BridgeState::new(snapshot, Tmux::new(tmux_socket), capabilities);
     http::serve(listener, state).await
 }

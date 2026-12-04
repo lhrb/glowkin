@@ -40,6 +40,7 @@ private enum class Reply(val mediaType: String, val shape: WireShape? = null, va
     SNAPSHOT(JsonType, WireShape.SNAPSHOT, 64 * 1024),
     CHAT(JsonType, WireShape.CHAT, 256 * 1024),
     COMMANDS(JsonType, WireShape.COMMANDS, 512 * 1024),
+    HISTORY(JsonType, WireShape.HISTORY, 1024 * 1024),
     GIT_CHANGES(JsonType, WireShape.GIT_CHANGES, 2 * 1024 * 1024),
     FEED(NdjsonType),
 }
@@ -71,6 +72,13 @@ internal interface BridgeApi {
     @POST @ReadReply(Reply.COMMANDS)
     @Headers("Accept: application/json", "Cache-Control: no-cache, no-store")
     suspend fun listPiCommands(@Url url: HttpUrl, @Body body: PaneRequest): Response<PiCommandCatalogDto>
+
+    @POST @ReadReply(Reply.HISTORY)
+    @Headers("Accept: application/json", "Cache-Control: no-cache, no-store")
+    suspend fun listPiHistory(@Url url: HttpUrl, @Body body: PaneRequest): Response<PiHistoryDto>
+
+    @POST
+    suspend fun navigatePiHistory(@Url url: HttpUrl, @Body body: PaneRequest): Response<Unit>
 
     @POST
     suspend fun runPiCommand(@Url url: HttpUrl, @Body body: PaneRequest): Response<Unit>

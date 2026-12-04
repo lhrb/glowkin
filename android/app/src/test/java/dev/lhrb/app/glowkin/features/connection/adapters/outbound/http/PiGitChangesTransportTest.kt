@@ -12,7 +12,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PiGitChangesTransportTest {
-    private val target = PiChangesTarget(Endpoint.parse("bridge.test", 8080),
+    private val target = PiWorkspaceTarget(Endpoint.parse("bridge.test", 8080),
         PaneTarget(SessionTarget("\$1", "generation"), "@2", "%3"), "bridge", "pi")
     private val revision = "a".repeat(64)
     private val identity = """{"sessionId":"${'$'}1","generation":"generation","windowId":"@2","paneId":"%3","instanceId":"pi","bridgeRevision":"bridge"}"""

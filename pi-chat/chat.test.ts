@@ -283,7 +283,9 @@ test("real Unix subscription sends only changed editor text and leaves revision 
   let samples = 0;
   let exactTarget = true;
   const close = await openEndpoint(directory, instanceId, async (request) => {
-    if (request.op === "newSession") return { status: "unavailable" };
+    if (request.op === "newSession" || request.op === "listHistory" || request.op === "navigateHistory") {
+      return { status: "unavailable" };
+    }
     if (request.op !== "subscribe") return f.chat.handle(request);
     if (request.instanceId !== instanceId || request.paneId !== target.paneId) return { status: "conflict" };
     return {

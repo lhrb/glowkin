@@ -8,6 +8,7 @@ import dagger.hilt.android.scopes.ViewModelScoped
 import dev.lhrb.app.glowkin.PiComposerCommands
 import dev.lhrb.app.glowkin.features.connection.adapters.outbound.http.HttpSnapshotTransport
 import dev.lhrb.app.glowkin.features.connection.domain.*
+import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.FutureTask
 import java.util.concurrent.ScheduledFuture
@@ -81,6 +82,7 @@ internal data class PanePreview(
     val newSessionOutcome: PiNewSessionOutcome? = null,
     val stop: PiStopView = PiStopView(),
     val changes: PiGitChanges? = null,
+    val history: PiHistory? = null,
 ) {
     val sessionActionsLocked: Boolean get() = requestingSession || newSessionOutcome?.requiresReopen == true
 
@@ -92,13 +94,13 @@ internal data class PanePreview(
 
     val offersSend: Boolean get() = supportsLiveSend && chat?.pause == null
 
-    fun liveChangesTarget(state: ConnectionState): PiChangesTarget? {
+    fun liveWorkspaceTarget(state: ConnectionState): PiWorkspaceTarget? {
         val chosen = selection ?: return null
         val chat = chat ?: return null
         val instance = chat.instanceId ?: return null
         if (sessionActionsLocked || chat.pause != null || chat.snapshot?.instanceId != instance ||
             !chosen.confirmsCommandRoute(state, instance)) return null
-        return PiChangesTarget(chosen.endpoint, chosen.target, chosen.revision, instance)
+        return PiWorkspaceTarget(chosen.endpoint, chosen.target, chosen.revision, instance)
     }
 
     fun sendablePiDraft(state: ConnectionState): PiSendDraft? {
@@ -114,6 +116,9 @@ internal data class PanePreview(
             commands?.view?.let { it.blocksChatSend || it.loading || it.running || it.outcome == PiCommandRun.Uncertain } == true) return null
         return selection?.newSessionDraft(state, draft)
     }
+
+    fun historyDraft(state: ConnectionState, busy: Boolean): PiDraftBasis? =
+        if (stop.pending || changes?.request == GitChangesRequest.COMMIT) null else newSessionDraft(state, busy)
 }
 
 internal sealed interface PiSendNotice {
@@ -151,6 +156,11 @@ internal class ConnectionController @Inject constructor(
     @Volatile private var selection: PaneSelection? = null
     @Volatile private var preview = PanePreview() // Worker only reads the immutable draft view for New session.
     private var gitChanges: PiGitChanges? = null
+    private var history: PiHistory? = null
+    // Remember unresolved delivery, not labels, if the user leaves this exact route.
+    private val historyOperations = mutableMapOf<PiWorkspaceTarget, String>()
+    private val checkingNavigation: Boolean get() = history?.reading == true && history?.operationId != null
+    private val inputBusy: Boolean get() = mutating || checkingNavigation
     private var newSessionRequest: PiNewSessionTransition? = null
     private val feedWorker = Executors.newSingleThreadExecutor()
     private val editWorker = Executors.newSingleThreadExecutor()
@@ -274,6 +284,7 @@ internal class ConnectionController @Inject constructor(
             chosen.sessionChange.reopenStatus = PiChatReopen.READING
         }
         gitChanges = null
+        history = null
         selection = chosen
         preview = PanePreview(chosen, chosen.route)
         render(shown, null, mutating, preview)
@@ -295,6 +306,7 @@ internal class ConnectionController @Inject constructor(
         preview.commands?.invalidateRoute()
         stopDraftFeed()
         gitChanges = null
+        history = null
         selection = null
         preview = PanePreview()
     }
@@ -354,7 +366,7 @@ internal class ConnectionController @Inject constructor(
 
     fun editPiDraft(chosen: PaneSelection, before: String, text: String) {
         val state = useCase?.state ?: return
-        if (!foreground || !wanted || mutating || selection !== chosen || sessionActionsLocked(chosen)) return
+        if (!foreground || !wanted || inputBusy || selection !== chosen || sessionActionsLocked(chosen)) return
         if (!chosen.matches(state)) display(state)
         chosen.sync.edit(before, text)
         preview = preview.copy(sendFeedback = null)
@@ -370,7 +382,7 @@ internal class ConnectionController @Inject constructor(
 
     private fun dispatchDraft(chosen: PaneSelection) {
         val feed = draftFeed ?: return
-        if (selection !== chosen || mutating || sessionActionsLocked(chosen) || !chosen.matches(useCase!!.state)) return
+        if (selection !== chosen || inputBusy || sessionActionsLocked(chosen) || !chosen.matches(useCase!!.state)) return
         val edit = chosen.sync.begin(SystemClock.elapsedRealtime()) ?: return
         draftTimeout?.let(main::removeCallbacks)
         val timeout = Runnable {
@@ -404,7 +416,7 @@ internal class ConnectionController @Inject constructor(
         val endpoint = state.endpoint ?: return false
         val conversation = PiConversation(endpoint, chosen.target, shown.basis.instanceId)
         val feed = draftFeed ?: return false
-        if (!foreground || !wanted || mutating || selection !== chosen || sessionActionsLocked(chosen) ||
+        if (!foreground || !wanted || inputBusy || selection !== chosen || sessionActionsLocked(chosen) ||
             preview.sendablePiDraft(state) != shown) return false
         when (val notice = pendingSends[conversation]?.notice()) {
             PiSendNotice.HandedToPi -> return false
@@ -484,7 +496,7 @@ internal class ConnectionController @Inject constructor(
         return true
     }
 
-    fun refreshGitChanges(target: PiChangesTarget) {
+    fun refreshGitChanges(target: PiWorkspaceTarget) {
         val chosen = liveChangesRoute(target) ?: return
         val current = gitChanges ?: PiGitChanges(target)
         if (current.target != target || current.request != null) return
@@ -496,21 +508,21 @@ internal class ConnectionController @Inject constructor(
         }
     }
 
-    fun selectGitPaths(target: PiChangesTarget, shown: GitChangesSnapshot, paths: Set<String>) {
+    fun selectGitPaths(target: PiWorkspaceTarget, shown: GitChangesSnapshot, paths: Set<String>) {
         if (liveChangesRoute(target) == null) return
         val current = gitChanges?.takeIf { it.target == target } ?: return
         gitChanges = current.select(shown, paths)
         display(useCase!!.state)
     }
 
-    fun editGitMessage(target: PiChangesTarget, message: String) {
+    fun editGitMessage(target: PiWorkspaceTarget, message: String) {
         val current = gitChanges?.takeIf { it.target == target && it.request == null } ?: return
         if (liveChangesRoute(target) == null) return
         gitChanges = current.copy(message = message)
         display(useCase!!.state)
     }
 
-    fun commitGitChanges(target: PiChangesTarget, shown: GitChangesSnapshot) {
+    fun commitGitChanges(target: PiWorkspaceTarget, shown: GitChangesSnapshot) {
         val chosen = liveChangesRoute(target) ?: return
         val commit = gitChanges?.takeIf { it.target == target }?.commit(shown) ?: return
         val pending = gitChanges!!.committing()
@@ -521,10 +533,10 @@ internal class ConnectionController @Inject constructor(
         }
     }
 
-    private fun liveChangesRoute(target: PiChangesTarget): PaneSelection? {
+    private fun liveChangesRoute(target: PiWorkspaceTarget): PaneSelection? {
         val current = useCase?.state ?: return null
         val chosen = selection ?: return null
-        if (!foreground || !wanted || sessionActionsLocked(chosen) || preview.liveChangesTarget(current) != target) return null
+        if (!foreground || !wanted || sessionActionsLocked(chosen) || preview.liveWorkspaceTarget(current) != target) return null
         return chosen
     }
 
@@ -548,6 +560,128 @@ internal class ConnectionController @Inject constructor(
                 if (result.committed && pending.request == GitChangesRequest.COMMIT) refreshGitChanges(target)
             }
         }
+    }
+
+    fun refreshPiHistory(chosen: PaneSelection, target: PiWorkspaceTarget, checkAgain: Boolean = false) {
+        val state = useCase?.state ?: return
+        if (!isLiveHistoryRoute(chosen, target, state)) return
+        if (history?.reading == true) return
+        val operation = historyOperations[target]
+        if (operation != null && !checkAgain) {
+            // A new selection cannot automatically act on a previous selection's delivery.
+            if (history == null) {
+                history = PiHistory(operationId = operation, notice = PiHistoryNotice.UNCERTAIN)
+                display(state)
+            }
+            return
+        }
+        val pending = PiHistory(operationId = operation, reading = true)
+        history = pending
+        display(state)
+        checkPiHistory(epoch, chosen, target, pending, reviewed = checkAgain)
+    }
+
+    fun navigatePiHistory(
+        chosen: PaneSelection,
+        target: PiWorkspaceTarget,
+        shown: PiHistorySnapshot,
+        nodeId: String,
+        summarize: Boolean,
+    ) {
+        val state = useCase?.state ?: return
+        if (!isLiveHistoryRoute(chosen, target, state)) return
+        val conversation = PiConversation(target.endpoint, target.pane, target.instanceId)
+        val feed = draftFeed ?: return
+        val draft = preview.historyDraft(state, inputBusy)?.takeIf {
+            !stopRequests.view(chosen, state, preview.chat, locked = false).pending &&
+                gitChanges?.request != GitChangesRequest.COMMIT && conversation !in pendingSends
+        } ?: return
+        if (target in historyOperations) return
+        val move = history?.move(shown, nodeId, summarize, UUID.randomUUID().toString().replace("-", "")) ?: return
+        if (!network.tryAcquire()) {
+            history = history?.copy(notice = PiHistoryNotice.BUSY)
+            display(state)
+            return
+        }
+        val token = epoch
+        val pending = PiHistory(snapshot = shown, operationId = move.operationId, reading = true)
+        history = pending
+        historyOperations[target] = move.operationId
+        mutating = true
+        display(state)
+        worker.execute {
+            val rejected = try {
+                if (token == epoch && selection === chosen && draftFeed === feed &&
+                    chosen.newSessionDraft(useCase!!.state, preview.draft) == draft) {
+                    transport.navigatePiHistory(target, move)
+                } else PiHistoryNotice.CONFLICT
+            } finally {
+                network.release()
+            }
+            main.post {
+                mutating = false
+                val shouldCheck = rejected == null || rejected == PiHistoryNotice.UNCERTAIN
+                if (!shouldCheck) historyOperations.remove(target)
+                if (token == epoch && selection === chosen && history === pending) {
+                    if (shouldCheck) {
+                        checkPiHistory(token, chosen, target, pending,
+                            polling = PiHistoryPolling(SystemClock.elapsedRealtime() + 75_000))
+                    } else history = PiHistory(notice = rejected)
+                }
+                if (foreground) display(useCase!!.state)
+            }
+        }
+    }
+
+    private fun isLiveHistoryRoute(chosen: PaneSelection, target: PiWorkspaceTarget, state: ConnectionState): Boolean =
+        foreground && wanted && selection === chosen && !sessionActionsLocked(chosen) && preview.liveWorkspaceTarget(state) == target
+
+    private fun checkPiHistory(
+        token: Long,
+        chosen: PaneSelection,
+        target: PiWorkspaceTarget,
+        pending: PiHistory,
+        polling: PiHistoryPolling? = null,
+        reviewed: Boolean = false,
+        delay: Long = 0,
+    ) {
+        worker.schedule({
+            // Even polling is bound to the displayed selection, bridge, pane, and Pi instance.
+            fun current() = token == epoch && selection === chosen
+            fun live() = current() && chosen.confirmsCommandRoute(useCase!!.state, target.instanceId)
+            if (!current()) return@schedule
+            var read: PiHistoryRead = PiHistoryRead.Failed(PiHistoryNotice.UNAVAILABLE)
+            readWhenIdle { if (live()) read = transport.listPiHistory(target) }
+            val nextPoll = polling?.after(read, pending.operationId, SystemClock.elapsedRealtime())
+            val result = pending.afterRead(read, moreChecks = nextPoll != null, reviewed = reviewed)
+            var refreshed: PiChatSnapshot? = null
+            if (result.notice == PiHistoryNotice.SUCCEEDED) {
+                readWhenIdle {
+                    if (live()) {
+                        val chat = readPreview(token, useCase!!.state, chosen) as? PiChatRead.Available
+                        refreshed = chat?.snapshot?.takeIf { it.instanceId == target.instanceId }
+                    }
+                }
+            }
+            main.post {
+                if (!current() || !foreground || history !== pending) return@post
+                val state = useCase!!.state
+                val next = when {
+                    chosen.route == PiPaneRoute.Exited || result.notice == PiHistoryNotice.EXITED ->
+                        PiHistory(notice = PiHistoryNotice.EXITED)
+                    result.notice == PiHistoryNotice.SUCCEEDED &&
+                        (refreshed == null || preview.chat?.snapshot !== refreshed || !live()) ->
+                        PiHistory(operationId = pending.operationId, notice = PiHistoryNotice.CHAT_UNAVAILABLE)
+                    !live() -> PiHistory(operationId = pending.operationId, notice = if (pending.operationId == null)
+                        PiHistoryNotice.UNAVAILABLE else PiHistoryNotice.UNCERTAIN)
+                    else -> result
+                }
+                history = next
+                if (next.operationId == null) historyOperations.remove(target)
+                display(state)
+                if (next.reading && nextPoll != null) checkPiHistory(token, chosen, target, next, polling = nextPoll, delay = 1_500)
+            }
+        }, delay, TimeUnit.MILLISECONDS)
     }
 
     fun stopPiRun(chosen: PaneSelection, shown: PiStopRun) {
@@ -579,7 +713,7 @@ internal class ConnectionController @Inject constructor(
         val feed = draftFeed ?: return false
         val conversation = PiConversation(chosen.endpoint, chosen.target, shown.instanceId)
         if (!foreground || !wanted || selection !== chosen || sessionActionsLocked(chosen) ||
-            preview.newSessionDraft(state, mutating) != shown || conversation in pendingSends) return false
+            preview.newSessionDraft(state, inputBusy) != shown || conversation in pendingSends) return false
         val change = chosen.sessionChange
         if (!network.tryAcquire()) {
             change.outcome = PiNewSessionOutcome.BLOCKED
@@ -658,7 +792,7 @@ internal class ConnectionController @Inject constructor(
     }
 
     private fun runPiCommand(conversation: PiConversation, commands: PiComposerCommands): Boolean {
-        if (commandInput?.second !== commands || mutating || !commands.view.canRun ||
+        if (commandInput?.second !== commands || inputBusy || !commands.view.canRun ||
             selection?.let(::sessionActionsLocked) == true) return false
         val attempt = commands.begin() ?: return false
         val chosen = commandRoute(conversation)
@@ -707,6 +841,7 @@ internal class ConnectionController @Inject constructor(
     private fun invalidate(forgetPane: Boolean = false) {
         preview.commands?.invalidateRoute()
         epoch++
+        history = null
         polling?.cancel(false)
         polling = null
         if (forgetPane) clearPane() else {
@@ -759,17 +894,18 @@ internal class ConnectionController @Inject constructor(
         selection?.let { readPreview(token, connection.state, it) }
     }
 
-    private fun readPreview(token: Long, state: ConnectionState, chosen: PaneSelection, explicitReopen: Boolean = false) {
-        if (token != epoch || selection !== chosen) return
-        val route = chosen.chatReadRoute(explicitReopen) ?: return
+    private fun readPreview(token: Long, state: ConnectionState, chosen: PaneSelection, explicitReopen: Boolean = false): PiChatRead? {
+        if (token != epoch || selection !== chosen) return null
+        val route = chosen.chatReadRoute(explicitReopen) ?: return null
         if (!chosen.matches(state) || (explicitReopen && state.needsReconciliation)) {
             chosen.route = route.unavailable()
-            return
+            return null
         }
         chosen.readStarted = true
         val result = transport.readPiChat(chosen.endpoint, chosen.target, route.instanceId,
             opening = chosen.opening && route.instanceId == null)
         applyChatRead(token, state, chosen, route, result)
+        return result
     }
 
     private fun applyChatRead(
@@ -849,7 +985,7 @@ internal class ConnectionController @Inject constructor(
             list = { commands, request -> listPiCommands(conversation, commands, request) },
             run = { commands -> runPiCommand(conversation, commands) },
             onReviewed = { uncertainCommands.remove(conversation) },
-            canInteract = { commands -> commandInput?.second === commands && selection?.let(::sessionActionsLocked) != true },
+            canInteract = { commands -> commandInput?.second === commands && !checkingNavigation && selection?.let(::sessionActionsLocked) != true },
         ).also {
             if (conversation in uncertainCommands) it.restoreUncertainty()
             commandInput = conversation to it
@@ -874,9 +1010,9 @@ internal class ConnectionController @Inject constructor(
         }
         gitChanges = changes
         val stop = pane.selection?.let { stopRequests.view(it, state, pane.chat, sessionActionsLocked(it)) }
-        listener?.invoke(state, error, busy, pane.copy(commands = commands, sending = pane.selection != null && pane.selection === sendingPane,
+        listener?.invoke(state, error, busy || inputBusy, pane.copy(commands = commands, sending = pane.selection != null && pane.selection === sendingPane,
             sendNotice = sendNotice, requestingSession = change != null && change === newSessionRequest,
-            chatReopen = change?.reopenStatus, newSessionOutcome = change?.outcome, stop = stop ?: PiStopView(), changes = changes))
+            chatReopen = change?.reopenStatus, newSessionOutcome = change?.outcome, stop = stop ?: PiStopView(), changes = changes, history = history))
     }
 
     private fun display(state: ConnectionState, error: String? = null) {

@@ -138,6 +138,28 @@ internal class HttpSnapshotTransport @Inject constructor(private val http: Bridg
         PiCommandList.Failed(PiCommandFailure.UNAVAILABLE)
     }
 
+    fun listPiHistory(target: PiWorkspaceTarget): PiHistoryRead = try {
+        runBlocking {
+            val response = api.listPiHistory(target.endpoint.workspaceUrl("list-pi-history"), target.request()).discardError()
+            if (response.code() == 200) PiHistoryRead.Available(response.body()?.toDomain() ?: invalidProtocol())
+            else PiHistoryRead.Failed(historyFailure(response.code()) ?: PiHistoryNotice.UNAVAILABLE)
+        }
+    } catch (_: IOException) {
+        PiHistoryRead.Failed(PiHistoryNotice.UNAVAILABLE)
+    } catch (_: SerializationException) {
+        PiHistoryRead.Failed(PiHistoryNotice.UNAVAILABLE)
+    }
+
+    /** Null means admitted, not completed. A missing reply may also have been admitted. */
+    fun navigatePiHistory(target: PiWorkspaceTarget, move: PiHistoryMove): PiHistoryNotice? {
+        val code = mutate {
+            api.navigatePiHistory(target.endpoint.workspaceUrl("navigate-pi-history"), target.request().copy(
+                revision = move.revision, nodeId = move.nodeId, summarize = move.summarize, operationId = move.operationId,
+            ))
+        }?.code()
+        return if (code == 204) null else historyFailure(code) ?: PiHistoryNotice.UNCERTAIN
+    }
+
     fun runPiCommand(endpoint: Endpoint, target: PaneTarget, bridgeRevision: String, instanceId: String,
         attempt: PiCommandComposer.Attempt): PiCommandRun {
         if (!isValidPiDraft(attempt.arguments)) return PiCommandRun.Rejected(PiCommandFailure.INVALID)
@@ -164,7 +186,7 @@ internal class HttpSnapshotTransport @Inject constructor(private val http: Bridg
             else -> PiStopOutcome.UNCERTAIN
         }
 
-    fun readGitChanges(target: PiChangesTarget): GitChangesRead = try {
+    fun readGitChanges(target: PiWorkspaceTarget): GitChangesRead = try {
         runBlocking {
             val response = api.readGitChanges(target.endpoint.workspaceUrl("read-git-changes"), target.request()).discardError()
             if (response.code() == 200) GitChangesRead.Available(response.body()?.toDomain() ?: invalidProtocol())
@@ -176,7 +198,7 @@ internal class HttpSnapshotTransport @Inject constructor(private val http: Bridg
         GitChangesRead.Failed(GitChangesFailure.UNAVAILABLE)
     }
 
-    fun commitGitChanges(target: PiChangesTarget, commit: GitCommit): GitChangesFailure? {
+    fun commitGitChanges(target: PiWorkspaceTarget, commit: GitCommit): GitChangesFailure? {
         val code = mutate {
             api.commitGitChanges(target.endpoint.workspaceUrl("commit-git-changes"), target.request().copy(
                 revision = commit.revision, paths = commit.paths, message = commit.message,
@@ -209,7 +231,7 @@ private fun Endpoint.workspaceUrl(action: String) = url("v1/workspace/$action")
 private fun Endpoint.url(path: String): HttpUrl = HttpUrl.Builder()
     .scheme("http").host(host).port(port).addPathSegments(path).build()
 
-private fun PiChangesTarget.request() = pane.request(instanceId).copy(bridgeRevision = bridgeRevision)
+private fun PiWorkspaceTarget.request() = pane.request(instanceId).copy(bridgeRevision = bridgeRevision)
 
 private fun gitChangesFailure(code: Int?): GitChangesFailure = when (code) {
     404 -> GitChangesFailure.UNSUPPORTED
@@ -247,5 +269,14 @@ private fun commandFailure(code: Int?): PiCommandFailure? = when (code) {
     404 -> PiCommandFailure.UNSUPPORTED
     409 -> PiCommandFailure.STALE
     410 -> PiCommandFailure.EXITED
+    else -> null
+}
+
+private fun historyFailure(code: Int?) = when (code) {
+    400, 413, 415 -> PiHistoryNotice.INVALID
+    403 -> PiHistoryNotice.DISABLED
+    404 -> PiHistoryNotice.UNSUPPORTED
+    409 -> PiHistoryNotice.CONFLICT
+    410 -> PiHistoryNotice.EXITED
     else -> null
 }

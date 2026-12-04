@@ -56,6 +56,18 @@ Keep your existing bind and tmux socket arguments. The script also enables the r
 
 When Pi is idle and the shared draft is empty, tap **+ → New session**. This starts a fresh conversation in the same pane without deleting the old session. Tap **Reopen chat** to read the current session after Pi accepts the request. See the [API contract](docs/pi-new-session-api.md).
 
+## Browse and continue Pi conversation history
+
+Update Android, the bridge, and the `pi-chat` extension. Restart Pi with the updated extension and start the bridge with:
+
+```sh
+./server/run-server.sh --enable-pi-history
+```
+
+Keep your existing bind and tmux socket arguments. Enable this only on a trusted network: the unauthenticated bridge exposes inactive conversation branches as well as the current one. Continuing from a point also requires pane input, which the script enables.
+
+Open a live chat and tap **History**. Select a point and tap **Continue from here**, with or without a summary. Pi must be idle and the shared draft empty. This changes the conversation, not your files. See the [API contract](docs/pi-history-api.md).
+
 ## Review and commit Git changes from Android
 
 Update Android and the bridge. Start the bridge with `--enable-git-changes`, keeping your existing bind and tmux socket arguments. The flag is off by default and independent of pane input. It lets reachable peers read diffs and create local commits, so enable it only on a trusted network. No Pi extension update is needed.

@@ -2,6 +2,7 @@ import { CustomEditor, type ExtensionAPI, type ExtensionContext } from "@earendi
 import { TuiAltScreen, TuiMainScreen } from "@earendil-works/pi-tui";
 import { activityLabel, fileToolTarget, readSubagents, type SubagentsService } from "./activity.ts";
 import { createChat, nonce, sameTarget, toMessage, toolOutcome, type Activity, type Message, type ToolRun } from "./chat.ts";
+import { registerHistory } from "./history.ts";
 import { registerNewSession } from "./new-session.ts";
 import { tmuxPane } from "./pane.ts";
 import { activeEndpointGone, openEndpoint, prepareSocketDirectory } from "./socket.ts";
@@ -21,6 +22,7 @@ export default function (pi: ExtensionAPI) {
   const pane = tmuxPane(process.env);
   if (!pane) return;
   const newSession = registerNewSession(pi);
+  const piHistory = registerHistory(pi);
 
   let shutdown = false;
   let fromSignal = false;
@@ -115,7 +117,11 @@ export default function (pi: ExtensionAPI) {
       function checkAncestry() {
         const session = ctx.sessionManager;
         const leaf = session.getLeafId();
-        if (previousLeaf !== null && leaf !== previousLeaf) {
+        if (leaf !== previousLeaf && piHistory.isPending()) {
+          // Navigation can also move forward or away from an empty branch.
+          toolRuns.clear();
+          chat.resetHistory();
+        } else if (previousLeaf !== null && leaf !== previousLeaf) {
           let entry = session.getLeafEntry();
           // A preceding session_tree handler can await after Pi changes the
           // branch. Do not expose that branch under an already observed epoch.
@@ -132,16 +138,18 @@ export default function (pi: ExtensionAPI) {
       const liveTarget = (context: ExtensionContext) =>
         !shutdown && !fromSignal && context.mode === "tui" && context.hasUI &&
         context.sessionManager.getSessionId() === sessionId && pane.foreground(target);
+      const validate = async () => !shutdown && !fromSignal && await pane.validate(target, marker);
       const close = await openEndpoint(directory, instanceId, async (request, connected, flushAcceptance) => {
         if (request.op === "newSession") {
           return newSession.request(request, {
             target, instanceId, context: ctx, live: liveTarget,
-            validate: async () => !shutdown && !fromSignal && await pane.validate(target, marker),
+            validate,
             uiBlocked: () => compacting || prompting || !focusedEditor(),
+            mutationBlocked: piHistory.isPending,
           }, flushAcceptance);
         }
         const strictTarget = request.op === "listCommands" || request.op === "runCommand" ||
-          request.op === "send" || request.op === "stopRun";
+          request.op === "listHistory" || request.op === "navigateHistory" || request.op === "send" || request.op === "stopRun";
         const rejected = { status: strictTarget || request.op === "subscribe" ? "conflict" : "unavailable" } as const;
         if (request.instanceId !== instanceId || !sameTarget(request, target) || shutdown || fromSignal) return rejected;
         const valid = await pane.validate(target, marker);
@@ -149,11 +157,26 @@ export default function (pi: ExtensionAPI) {
         if (!valid || !connected() || !liveTarget(ctx)) return rejected;
         if (request.op === "subscribe") {
           return {
-            sample: () => liveTarget(ctx) ? chat.draftFrame() : undefined,
+            sample: () => {
+              if (!liveTarget(ctx)) return;
+              const frame = chat.draftFrame();
+              return piHistory.isPending() ? { ...frame, editable: false, sendable: false } : frame;
+            },
             validate: async () => await pane.validate(target, marker) === true && liveTarget(ctx),
           };
         }
-        if (newSession.blocksMutation(request)) return { status: "blocked" };
+        if (request.op === "listHistory") return piHistory.list(ctx.sessionManager);
+        if (request.op === "navigateHistory") {
+          return piHistory.navigate(request, {
+            context: ctx, validate, live: liveTarget,
+            uiBlocked: () => {
+              const editor = focusedEditor();
+              return compacting || prompting || !editor || editor.isShowingAutocomplete();
+            },
+            newSessionPending: newSession.isPending,
+          }, flushAcceptance);
+        }
+        if (newSession.blocksMutation(request) || piHistory.blocksMutation(request)) return { status: "blocked" };
         if (request.op === "send" || (request.op === "read" && request.includeSend)) checkAncestry();
         return chat.handle(request);
       });
@@ -214,6 +237,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("ui_prompt_start", ({ title }) => { prompting = true; promptTitle = activityLabel(title); invalidateDraft?.(); });
   pi.on("ui_prompt_end", () => { prompting = false; promptTitle = undefined; invalidateDraft?.(); });
   pi.on("session_tree", () => {
+    piHistory.invalidate();
     live = undefined;
     liveId = undefined;
     toolRuns.clear();

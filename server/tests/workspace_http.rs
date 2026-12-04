@@ -303,6 +303,167 @@ fn send_pi_draft_requires_input_and_exact_target_and_distinguishes_socket_outcom
 }
 
 #[test]
+fn pi_history_forwards_exact_target_and_validates_socket_replies() {
+    const LIST: &str = "/v1/workspace/list-pi-history";
+    const NAVIGATE: &str = "/v1/workspace/navigate-pi-history";
+    const HISTORY: &str = "--enable-pi-history";
+    let tmux = Tmux::new();
+    tmux.run(&[
+        "new-session",
+        "-d",
+        "-s",
+        "work",
+        "-n",
+        "pi",
+        "/bin/sleep 300",
+    ]);
+    let reader = Bridge::start_with_input_args(&tmux, &[HISTORY]);
+    let writer = Bridge::start_with_input_args(&tmux, &[HISTORY, ENABLE_PANE_INPUT]);
+    let instance = uuid::Uuid::new_v4().simple().to_string();
+    let revision = "a".repeat(32);
+    let operation = "b".repeat(32);
+    let snapshot = |bridge: &Bridge| -> Value {
+        serde_json::from_str(&bridge.request("GET", SNAPSHOT, "", "").1).unwrap()
+    };
+    let read_snapshot = snapshot(&reader);
+    let mut target = pane_target(&read_snapshot["workspace"], "pi");
+    target["instanceId"] = json!(instance);
+    let mut list = target.clone();
+    list["bridgeRevision"] = read_snapshot["revision"].clone();
+    let mut navigate = target.clone();
+    navigate["bridgeRevision"] = snapshot(&writer)["revision"].clone();
+    navigate["revision"] = json!(revision);
+    navigate["nodeId"] = json!("root_1");
+    navigate["summarize"] = json!(true);
+    navigate["operationId"] = json!(operation);
+
+    let pane = target["paneId"].as_str().unwrap();
+    let marker = |state| {
+        tmux.run(&[
+            "set-option",
+            "-p",
+            "-t",
+            pane,
+            "@glowkin-chat",
+            &format!("{state}:{instance}"),
+        ]);
+    };
+    assert_eq!(reader.post_json(LIST, &list).0, 409);
+    marker("exited");
+    assert_eq!(reader.post_json(LIST, &list).0, 410);
+    marker("active");
+    assert_eq!(writer.post_json(NAVIGATE, &navigate).0, 503);
+
+    let socket = PiSocket::bind(&instance);
+    let send = |bridge: &Bridge, path, body: &Value, reply, status| {
+        thread::scope(|scope| {
+            let pi = scope.spawn(|| socket.reply_once(reply));
+            let (actual, headers, response) = bridge.post_json(path, body);
+            assert_eq!(actual, status, "{path}: {response}");
+            assert!(headers.contains("cache-control: no-store\r\n"));
+            let mut expected = body.clone();
+            expected.as_object_mut().unwrap().remove("bridgeRevision");
+            expected["op"] = json!(if path == LIST {
+                "listHistory"
+            } else {
+                "navigateHistory"
+            });
+            assert_eq!(pi.join().unwrap(), expected);
+            assert_eq!(
+                socket.listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            if status != 200 {
+                assert!(response.is_empty());
+            }
+            if status == 204 {
+                assert!(!headers.contains("content-length:"));
+            }
+            response
+        })
+    };
+    let empty = json!({"status":"ok", "revision":revision, "currentId":null, "nodes":[]});
+    let pending = json!({
+        "status":"ok", "revision":revision, "currentId":"side-2",
+        "nodes":[
+            {"id":"root_1", "parentId":null, "label":"π"},
+            {"id":"side-2", "parentId":"root_1", "label":"Earlier question"}
+        ],
+        "navigation":{"id":operation, "state":"pending"}
+    });
+    for (reply, status) in [
+        (None, 503),
+        (Some(json!({"status":"unavailable"})), 404),
+        (Some(json!({"status":"conflict"})), 409),
+        (Some(json!({"status":"blocked"})), 409),
+        (Some(json!({"status":"ok", "extra":1})), 503),
+        (Some(json!({"status":"ok"})), 204),
+    ] {
+        send(&writer, NAVIGATE, &navigate, reply, status);
+    }
+    for reply in [&empty, &pending] {
+        let response = send(&reader, LIST, &list, Some(reply.clone()), 200);
+        let mut expected = reply.clone();
+        expected.as_object_mut().unwrap().remove("status");
+        assert_eq!(serde_json::from_str::<Value>(&response).unwrap(), expected);
+    }
+    for (reply, status) in [
+        (json!({"status":"unavailable"}), 404),
+        (json!({"status":"conflict"}), 409),
+        (json!({"status":"blocked"}), 409),
+    ] {
+        send(&reader, LIST, &list, Some(reply), status);
+    }
+    let node = |id, parent, label: &str| json!({"id":id, "parentId":parent, "label":label});
+    for nodes in [
+        vec![node("root_1", Some("missing"), "label")],
+        vec![node("root_1", Some("root_1"), "label")],
+        vec![
+            node("side-2", Some("root_1"), "label"),
+            node("root_1", None, "label"),
+        ],
+        vec![
+            node("root_1", None, "label"),
+            node("root_1", None, "duplicate"),
+        ],
+        vec![node("root.1", None, "label")],
+        vec![node("root_1", None, "")],
+        vec![node("root_1", None, &"π".repeat(129))],
+        vec![node("root_1", None, "control\ncharacter")],
+        vec![node("root_1", None, "format\u{200d}character")],
+        vec![node("root_1", None, "line\u{2028}separator")],
+        (0..513)
+            .map(|id| json!({"id":id.to_string(), "parentId":null, "label":"label"}))
+            .collect(),
+    ] {
+        let mut invalid = empty.clone();
+        invalid["nodes"] = json!(nodes);
+        send(&reader, LIST, &list, Some(invalid), 503);
+    }
+    for (path, value) in [
+        ("/revision", json!("A".repeat(32))),
+        ("/currentId", json!("missing")),
+        ("/navigation/id", json!("short")),
+        ("/navigation/state", json!("done")),
+        ("/navigation", Value::Null),
+    ] {
+        let mut invalid = pending.clone();
+        *invalid.pointer_mut(path).unwrap() = value;
+        send(&reader, LIST, &list, Some(invalid), 503);
+    }
+    for (path, key) in [("", "currentId"), ("/nodes/0", "parentId")] {
+        let mut invalid = pending.clone();
+        invalid
+            .pointer_mut(path)
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove(key);
+        send(&reader, LIST, &list, Some(invalid), 503);
+    }
+}
+
+#[test]
 fn opening_pi_chat_can_clear_only_the_observed_unread_event() {
     let tmux = Tmux::new();
     start_activity_session(&tmux);

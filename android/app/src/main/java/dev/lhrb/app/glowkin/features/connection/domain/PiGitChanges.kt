@@ -1,12 +1,5 @@
 package dev.lhrb.app.glowkin.features.connection.domain
 
-internal data class PiChangesTarget(
-    val endpoint: Endpoint,
-    val pane: PaneTarget,
-    val bridgeRevision: String,
-    val instanceId: String,
-)
-
 internal data class GitChangedFile(val path: String, val diffLines: List<String>)
 
 internal data class GitChangesSnapshot(val worktree: String, val branch: String, val revision: String, val files: List<GitChangedFile>)
@@ -24,7 +17,7 @@ internal enum class GitChangesRequest { REFRESH, COMMIT }
 
 /** A commit always consumes the reviewed snapshot. Only a fresh read can authorize another. */
 internal data class PiGitChanges(
-    val target: PiChangesTarget,
+    val target: PiWorkspaceTarget,
     val snapshot: GitChangesSnapshot? = null,
     val paths: Set<String> = emptySet(),
     val message: String = "",

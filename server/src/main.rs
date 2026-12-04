@@ -3,6 +3,8 @@ use std::{io, num::NonZeroU16, path::PathBuf};
 use clap::Parser;
 use tokio::net::TcpListener;
 
+use features::connection::Capabilities;
+
 mod features {
     pub mod connection;
     pub mod workspace;
@@ -25,6 +27,9 @@ struct Args {
     /// Allow reachable peers to list and run Pi prompts and skills (requires pane input).
     #[arg(long)]
     enable_pi_commands: bool,
+    /// Allow reachable peers to read Pi history, including inactive branches, and navigate with pane input.
+    #[arg(long)]
+    enable_pi_history: bool,
     /// Allow reachable peers to start a fresh session in eligible Pi chats (requires pane input).
     #[arg(long)]
     enable_pi_new_session: bool,
@@ -56,6 +61,12 @@ async fn main() -> io::Result<()> {
             and skills in eligible Pi chats."
         );
     }
+    if args.enable_pi_history {
+        eprintln!(
+            "WARNING: Pi history is enabled. Any reachable peer can read inactive branches \
+            in eligible Pi chats and navigate if pane input is enabled."
+        );
+    }
     if args.enable_pane_input && args.enable_pi_new_session {
         eprintln!(
             "WARNING: Pi new session is enabled. Any reachable peer can start a fresh session \
@@ -79,11 +90,14 @@ async fn main() -> io::Result<()> {
         result = tokio::signal::ctrl_c() => result,
         result = features::connection::serve(
             listener,
-            args.enable_pane_input,
-            args.enable_pi_commands,
-            args.enable_pi_new_session,
-            args.enable_start_agent,
-            args.enable_git_changes,
+            Capabilities {
+                pane_input: args.enable_pane_input,
+                pi_commands: args.enable_pi_commands,
+                pi_history: args.enable_pi_history,
+                pi_new_session: args.enable_pi_new_session,
+                start_agent: args.enable_start_agent,
+                git_changes: args.enable_git_changes,
+            },
             args.tmux_socket,
         ) => result,
     }

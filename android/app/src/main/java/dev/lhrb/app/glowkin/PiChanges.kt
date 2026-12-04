@@ -10,14 +10,11 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TriStateCheckbox
@@ -49,15 +46,6 @@ private data class WorktreeChangedFile(val path: String, val diffLines: List<Str
     private val hunks = diffLines.asSequence().dropWhile { !it.startsWith("@@") }
     val additions = hunks.count { it.startsWith('+') }
     val deletions = hunks.count { it.startsWith('-') }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-internal fun PiChangesTabs(showChanges: Boolean, count: Int?, onChat: (() -> Unit)?, onChanges: () -> Unit) {
-    PrimaryTabRow(selectedTabIndex = if (showChanges) 1 else 0) {
-        Tab(selected = !showChanges, onClick = { onChat?.invoke() }, enabled = onChat != null, text = { Text("Chat") })
-        Tab(selected = showChanges, onClick = onChanges, text = { Text(count?.let { "Changes · $it" } ?: "Changes") })
-    }
 }
 
 @Composable
@@ -326,7 +314,7 @@ private fun PiChangesPreview(initialFile: WorktreeChangedFile? = null) {
         var selectedPaths by remember { mutableStateOf(previewFiles.map { it.path }.toSet()) }
         var message by remember { mutableStateOf("") }
         Column(Modifier.statusBarsPadding().imePadding()) {
-            PiChangesTabs(showChanges = true, count = previewFiles.size, onChat = null, onChanges = { selectedFile = null })
+            PiPaneTabs(PiPaneTab.CHANGES, previewFiles.size, onSelect = { selectedFile = null })
             PiChanges("field-notes", "feature/csv-export", previewFiles, selectedFile, { selectedFile = it },
                 selectedPaths, { selectedPaths = it }, message, { message = it }, Modifier.weight(1f))
         }

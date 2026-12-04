@@ -21,13 +21,13 @@ use tokio::{
 };
 use tower::{Service, ServiceBuilder};
 
-use super::domain::Snapshot;
+use super::{Capabilities, domain::Snapshot};
 use crate::features::workspace::{
     CHAT_REQUEST_LIMIT, ChatSnapshot, DraftText, GitError, GitTarget, InputError, LiteralText,
     OpenError, PaneActivity, PaneInput, PaneInputCommand, PaneKey, PaneTarget, PiChatError,
-    PiCommandInvocation, PiInstanceId, ReadError, StopRevision, Target, Tmux, UnreadToken,
-    Workspace, edit_pi_draft, list_pi_commands, new_pi_session, read_pi_chat, run_pi_command,
-    send_pi_draft, stop_pi_run, stream_pi_draft,
+    PiCommandInvocation, PiHistoryNavigation, PiInstanceId, ReadError, StopRevision, Target, Tmux,
+    UnreadToken, Workspace, edit_pi_draft, list_pi_commands, list_pi_history, navigate_pi_history,
+    new_pi_session, read_pi_chat, run_pi_command, send_pi_draft, stop_pi_run, stream_pi_draft,
 };
 
 const SNAPSHOT_PATH: &str = "/v1/connection/snapshot";
@@ -43,6 +43,8 @@ const STOP_PI_RUN_PATH: &str = "/v1/workspace/stop-pi-run";
 const STREAM_PI_DRAFT_PATH: &str = "/v1/workspace/stream-pi-draft";
 const LIST_PI_COMMANDS_PATH: &str = "/v1/workspace/list-pi-commands";
 const RUN_PI_COMMAND_PATH: &str = "/v1/workspace/run-pi-command";
+const LIST_PI_HISTORY_PATH: &str = "/v1/workspace/list-pi-history";
+const NAVIGATE_PI_HISTORY_PATH: &str = "/v1/workspace/navigate-pi-history";
 const NEW_PI_SESSION_PATH: &str = "/v1/workspace/new-pi-session";
 const READ_GIT_CHANGES_PATH: &str = "/v1/workspace/read-git-changes";
 const COMMIT_GIT_CHANGES_PATH: &str = "/v1/workspace/commit-git-changes";
@@ -61,33 +63,22 @@ const STOP_BODY_LIMIT: usize = 512;
 pub(super) struct BridgeState {
     snapshot: Snapshot,
     tmux: Tmux,
-    enable_pane_input: bool,
-    enable_pi_commands: bool,
-    enable_pi_new_session: bool,
-    enable_start_agent: bool,
+    capabilities: Capabilities,
     draft_slots: Arc<Semaphore>,
     git_slot: Option<Arc<Semaphore>>,
 }
 
 impl BridgeState {
-    pub(super) fn new(
-        snapshot: Snapshot,
-        tmux: Tmux,
-        enable_pane_input: bool,
-        enable_pi_commands: bool,
-        enable_pi_new_session: bool,
-        enable_start_agent: bool,
-        enable_git_changes: bool,
-    ) -> Self {
+    pub(super) fn new(snapshot: Snapshot, tmux: Tmux, capabilities: Capabilities) -> Self {
+        let git_slot = capabilities
+            .git_changes
+            .then(|| Arc::new(Semaphore::new(1)));
         Self {
             snapshot,
             tmux,
-            enable_pane_input,
-            enable_pi_commands,
-            enable_pi_new_session,
-            enable_start_agent,
+            capabilities,
             draft_slots: Arc::new(Semaphore::new(8)),
-            git_slot: enable_git_changes.then(|| Arc::new(Semaphore::new(1))),
+            git_slot,
         }
     }
 }
@@ -111,6 +102,8 @@ fn router(state: BridgeState) -> Router {
         .route(STREAM_PI_DRAFT_PATH, post(draft_stream))
         .route(LIST_PI_COMMANDS_PATH, post(list_commands))
         .route(RUN_PI_COMMAND_PATH, post(run_command))
+        .route(LIST_PI_HISTORY_PATH, post(list_history))
+        .route(NAVIGATE_PI_HISTORY_PATH, post(navigate_history))
         .route(NEW_PI_SESSION_PATH, post(new_session))
         .route(READ_GIT_CHANGES_PATH, post(read_git_changes))
         .route(COMMIT_GIT_CHANGES_PATH, post(commit_git_changes))
@@ -161,6 +154,8 @@ async fn wire_contract(request: Request, next: Next) -> Response {
             | STREAM_PI_DRAFT_PATH
             | LIST_PI_COMMANDS_PATH
             | RUN_PI_COMMAND_PATH
+            | LIST_PI_HISTORY_PATH
+            | NAVIGATE_PI_HISTORY_PATH
             | NEW_PI_SESSION_PATH
             | READ_GIT_CHANGES_PATH
             | COMMIT_GIT_CHANGES_PATH
@@ -193,7 +188,7 @@ async fn snapshot_response(State(state): State<Arc<BridgeState>>) -> Response {
     let mut body = json!({
         "protocolVersion": 1,
         "revision": state.snapshot.revision,
-        "startAgentEnabled": state.enable_start_agent,
+        "startAgentEnabled": state.capabilities.start_agent,
         "workspace": workspace_json(&workspace, true),
     });
     let mut encoded = body.to_string();
@@ -206,7 +201,7 @@ async fn snapshot_response(State(state): State<Arc<BridgeState>>) -> Response {
         }
     }
     // Fit the advertisement only after choosing the same inventory older clients received.
-    body["paneInputEnabled"] = json!(state.enable_pane_input);
+    body["paneInputEnabled"] = json!(state.capabilities.pane_input);
     let advertised = body.to_string();
     if advertised.len() <= SNAPSHOT_BODY_LIMIT {
         encoded = advertised;
@@ -510,7 +505,7 @@ async fn open_shell(State(state): State<Arc<BridgeState>>, request: Request) -> 
 }
 
 async fn start_agent(State(state): State<Arc<BridgeState>>, request: Request) -> StatusCode {
-    if !state.enable_start_agent {
+    if !state.capabilities.start_agent {
         return StatusCode::FORBIDDEN;
     }
     let result = async {
@@ -556,7 +551,7 @@ async fn read_pane(request: Request, tmux: &Tmux) -> Result<String, StatusCode> 
 }
 
 async fn send_input(State(state): State<Arc<BridgeState>>, request: Request) -> StatusCode {
-    if !state.enable_pane_input {
+    if !state.capabilities.pane_input {
         return StatusCode::FORBIDDEN;
     }
     let body = match read_json_body(request, INPUT_BODY_LIMIT).await {
@@ -574,11 +569,12 @@ async fn send_input(State(state): State<Arc<BridgeState>>, request: Request) -> 
 }
 
 async fn read_chat_response(State(state): State<Arc<BridgeState>>, request: Request) -> Response {
-    let (snapshot, unread) = match read_chat(request, &state.tmux, state.enable_pane_input).await {
-        Ok(result) => result,
-        Err(status) => return status.into_response(),
-    };
-    let mut response = chat_response(snapshot, state.enable_pane_input);
+    let (snapshot, unread) =
+        match read_chat(request, &state.tmux, state.capabilities.pane_input).await {
+            Ok(result) => result,
+            Err(status) => return status.into_response(),
+        };
+    let mut response = chat_response(snapshot, state.capabilities.pane_input);
     if let Some(token) = unread {
         response
             .headers_mut()
@@ -693,7 +689,7 @@ async fn draft_stream(
         Err(status) => return status.into_response(),
     };
     started.notify_one();
-    let input_enabled = state.enable_pane_input;
+    let input_enabled = state.capabilities.pane_input;
     let body = stream::unfold(opened, move |(mut stream, first, slot)| async move {
         let mut frame = match first {
             Some(first) => first,
@@ -763,7 +759,7 @@ struct RunCommandRequest {
 }
 
 async fn list_commands(State(state): State<Arc<BridgeState>>, request: Request) -> Response {
-    if !(state.enable_pi_commands && state.enable_pane_input) {
+    if !(state.capabilities.pi_commands && state.capabilities.pane_input) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let result = async {
@@ -781,7 +777,7 @@ async fn list_commands(State(state): State<Arc<BridgeState>>, request: Request) 
 }
 
 async fn run_command(State(state): State<Arc<BridgeState>>, request: Request) -> StatusCode {
-    if !(state.enable_pi_commands && state.enable_pane_input) {
+    if !(state.capabilities.pi_commands && state.capabilities.pane_input) {
         return StatusCode::FORBIDDEN;
     }
     let result = async {
@@ -809,8 +805,74 @@ async fn run_command(State(state): State<Arc<BridgeState>>, request: Request) ->
     result.map_or_else(|status| status, |()| StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NavigateHistoryRequest {
+    session_id: String,
+    generation: String,
+    window_id: String,
+    pane_id: String,
+    instance_id: String,
+    bridge_revision: String,
+    revision: String,
+    node_id: String,
+    summarize: bool,
+    operation_id: String,
+}
+
+async fn list_history(State(state): State<Arc<BridgeState>>, request: Request) -> Response {
+    if !state.capabilities.pi_history {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let result = async {
+        let request = PiTargetRequest::read(request).await?;
+        let (target, instance) = request.resolve(&state.snapshot.revision)?;
+        list_pi_history(&state.tmux, target, instance)
+            .await
+            .map_err(chat_error_status)
+    }
+    .await;
+    match result {
+        Ok(history) => {
+            ([(header::X_CONTENT_TYPE_OPTIONS, "nosniff")], Json(history)).into_response()
+        }
+        Err(status) => status.into_response(),
+    }
+}
+
+async fn navigate_history(State(state): State<Arc<BridgeState>>, request: Request) -> StatusCode {
+    if !(state.capabilities.pi_history && state.capabilities.pane_input) {
+        return StatusCode::FORBIDDEN;
+    }
+    let result = async {
+        let body = read_json_body(request, CHAT_REQUEST_LIMIT).await?;
+        let request: NavigateHistoryRequest = parse_object(&body).ok_or(StatusCode::BAD_REQUEST)?;
+        let navigation = PiHistoryNavigation::new(
+            &request.revision,
+            &request.node_id,
+            request.summarize,
+            &request.operation_id,
+        )
+        .ok_or(StatusCode::BAD_REQUEST)?;
+        let identity = PiTargetRequest {
+            session_id: request.session_id,
+            generation: request.generation,
+            window_id: request.window_id,
+            pane_id: request.pane_id,
+            instance_id: request.instance_id,
+            bridge_revision: request.bridge_revision,
+        };
+        let (target, instance) = identity.resolve(&state.snapshot.revision)?;
+        navigate_pi_history(&state.tmux, target, instance, navigation)
+            .await
+            .map_err(chat_error_status)
+    }
+    .await;
+    result.map_or_else(|status| status, |()| StatusCode::NO_CONTENT)
+}
+
 async fn new_session(State(state): State<Arc<BridgeState>>, request: Request) -> StatusCode {
-    if !(state.enable_pi_new_session && state.enable_pane_input) {
+    if !(state.capabilities.pi_new_session && state.capabilities.pane_input) {
         return StatusCode::FORBIDDEN;
     }
     let result = async {
@@ -940,7 +1002,7 @@ struct StopRunRequest {
 }
 
 async fn stop_run(State(state): State<Arc<BridgeState>>, request: Request) -> StatusCode {
-    if !state.enable_pane_input {
+    if !state.capabilities.pane_input {
         return StatusCode::FORBIDDEN;
     }
     let result = async {
@@ -976,7 +1038,7 @@ async fn send_draft(State(state): State<Arc<BridgeState>>, request: Request) -> 
 }
 
 async fn draft_response(request: Request, state: &BridgeState, send: bool) -> Response {
-    if !state.enable_pane_input {
+    if !state.capabilities.pane_input {
         return StatusCode::FORBIDDEN.into_response();
     }
     let ack = !send
@@ -1123,10 +1185,12 @@ mod tests {
                     revision: INSTANCE.into(),
                 },
                 tmux: Tmux::new(None),
-                enable_pane_input,
-                enable_pi_commands,
-                enable_pi_new_session,
-                enable_start_agent: false,
+                capabilities: Capabilities {
+                    pane_input: enable_pane_input,
+                    pi_commands: enable_pi_commands,
+                    pi_new_session: enable_pi_new_session,
+                    ..Capabilities::default()
+                },
                 draft_slots: Arc::new(Semaphore::new(8)),
                 git_slot: None,
             }))
@@ -1148,11 +1212,10 @@ mod tests {
                     revision: INSTANCE.into(),
                 },
                 Tmux::new(None),
-                false,
-                false,
-                false,
-                false,
-                enabled,
+                Capabilities {
+                    git_changes: enabled,
+                    ..Capabilities::default()
+                },
             ))
         };
         for path in [READ_GIT_CHANGES_PATH, COMMIT_GIT_CHANGES_PATH] {

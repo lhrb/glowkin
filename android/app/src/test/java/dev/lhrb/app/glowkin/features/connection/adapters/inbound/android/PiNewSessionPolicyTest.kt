@@ -64,6 +64,23 @@ class PiNewSessionPolicyTest {
         )) assertNull(blocked.newSessionDraft(state, busy = false))
     }
 
+    @Test fun historySharesEmptyIdleDraftPolicyAndRejectsOtherInFlightActions() {
+        assertEquals(basis, pane.historyDraft(state, busy = false))
+        assertNull(pane.historyDraft(state, busy = true))
+        assertNull(pane.copy(draft = draft.copy(pending = "")).historyDraft(state, busy = false))
+        assertNull(pane.copy(draft = draft.copy(frame = frame.copy(text = " "))).historyDraft(state, busy = false))
+        assertNull(pane.copy(sending = true).historyDraft(state, busy = false))
+        assertNull(pane.copy(requestingSession = true).historyDraft(state, busy = false))
+        assertNull(pane.copy(stop = PiStopView(pending = true)).historyDraft(state, busy = false))
+        val commands = PiComposerCommands({ _, _ -> }, { false })
+        commands.browse()
+        assertNull(pane.copy(commands = commands).historyDraft(state, busy = false))
+        val worktree = PiGitChanges(PiWorkspaceTarget(endpoint, target, "bridge", chat.instanceId)).committing()
+        assertNull(pane.copy(changes = worktree).historyDraft(state, busy = false))
+        selection.route = route.copy(instanceId = "other")
+        assertNull(pane.historyDraft(state, busy = false))
+    }
+
     @Test fun explicitReopenUsesCurrentRevisionOfSameEligibleTargetAndNoOldStateOrUnreadAck() {
         val current = state.copy(snapshot = Snapshot("new-bridge", workspace))
         assertNull(selection.freshChatForReopen(current))

@@ -9,7 +9,8 @@ internal fun invalidProtocol(): Nothing = throw WireProtocolException()
 
 internal enum class WireShape {
     SNAPSHOT, WORKSPACE, SESSION, WINDOWS, WINDOW, FOLDER, CHAT, MESSAGES, MESSAGE, TOOL_RUNS, TOOL_RUN,
-    WORK, WORK_TOOL, SUBAGENTS, SUBAGENT, DRAFT, COMMANDS, COMMAND_ITEMS, COMMAND, GIT_CHANGES, GIT_FILES, GIT_FILE, OTHER;
+    WORK, WORK_TOOL, SUBAGENTS, SUBAGENT, DRAFT, COMMANDS, COMMAND_ITEMS, COMMAND, GIT_CHANGES, GIT_FILES, GIT_FILE,
+    HISTORY, HISTORY_NODES, HISTORY_NODE, HISTORY_NAVIGATION, OTHER;
 
     fun child(field: String): WireShape = when {
         this == SNAPSHOT && field == "workspace" -> WORKSPACE
@@ -23,6 +24,8 @@ internal enum class WireShape {
         this == WORK && field == "subagents" -> SUBAGENTS
         this == COMMANDS && field == "commands" -> COMMAND_ITEMS
         this == GIT_CHANGES && field == "files" -> GIT_FILES
+        this == HISTORY && field == "nodes" -> HISTORY_NODES
+        this == HISTORY && field == "navigation" -> HISTORY_NAVIGATION
         else -> OTHER
     }
 
@@ -33,6 +36,7 @@ internal enum class WireShape {
         SUBAGENTS -> SUBAGENT
         COMMAND_ITEMS -> COMMAND
         GIT_FILES -> GIT_FILE
+        HISTORY_NODES -> HISTORY_NODE
         else -> OTHER
     }
 
@@ -51,6 +55,7 @@ internal enum class WireShape {
         WORK -> field == "tool" || field == "promptTitle" || field == "subagents"
         WORK_TOOL -> field == "target"
         SUBAGENT -> field in SubagentNonNullFields
+        HISTORY -> field == "navigation"
         else -> false
     }
 }

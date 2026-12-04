@@ -103,10 +103,11 @@ export async function openEndpoint(
         socket.resume();
       }
       // Don't turn an uncertain outcome into a definite rejection or an unsupported peer.
-      const disconnectOnFailure = request.op === "send" || request.op === "listCommands" ||
-        request.op === "runCommand" || request.op === "newSession" || request.op === "stopRun";
+      const separateAcceptance = request.op === "newSession" || request.op === "navigateHistory";
+      const disconnectOnFailure = separateAcceptance || request.op === "send" || request.op === "listCommands" ||
+        request.op === "listHistory" || request.op === "runCommand" || request.op === "stopRun";
       const flushAcceptance = () => new Promise<boolean>((resolve) => {
-        if (request.op !== "newSession" || socket.destroyed || socket.writableEnded) return resolve(false);
+        if (!separateAcceptance || socket.destroyed || socket.writableEnded) return resolve(false);
         function finish(flushed: boolean) {
           socket.off("finish", onFinish);
           socket.off("close", onClose);

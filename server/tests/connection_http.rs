@@ -259,6 +259,63 @@ fn pi_chat_http_checks_without_tmux() {
     assert_chat_response(&request(address, "POST", EDIT_DRAFT), 403);
 }
 
+#[test]
+fn pi_history_requires_its_own_opt_in_and_validates_http_requests() {
+    const LIST: &str = "/v1/workspace/list-pi-history";
+    const NAVIGATE: &str = "/v1/workspace/navigate-pi-history";
+    const HISTORY: &str = "--enable-pi-history";
+    const INPUT: &str = "--enable-pane-input";
+    for (flags, list, navigate) in [
+        (&[][..], 403, 403),
+        (&[INPUT, "--enable-pi-commands"][..], 403, 403),
+        (&[HISTORY][..], 409, 403),
+        (&[HISTORY, INPUT][..], 409, 409),
+    ] {
+        let (_bridge, address) =
+            start_bridge_with(Command::new(BRIDGE).env("PATH", "/dev/null").args(flags));
+        let id = "0123456789abcdef0123456789abcdef";
+        let target = serde_json::json!({
+            "sessionId": "$1", "generation": "2-3", "windowId": "@4", "paneId": "%5",
+            "instanceId": id, "bridgeRevision": "stale"
+        });
+        let mut navigation = target.clone();
+        navigation["revision"] = id.into();
+        navigation["nodeId"] = "entry_0-A".into();
+        navigation["summarize"] = false.into();
+        navigation["operationId"] = id.into();
+        for (path, body, expected) in [(LIST, &target, list), (NAVIGATE, &navigation, navigate)] {
+            assert_chat_response(&post_chat(address, path, "", &body.to_string()), expected);
+        }
+        if navigate != 409 {
+            continue;
+        }
+        for (path, body) in [(LIST, &target), (NAVIGATE, &navigation)] {
+            let body = body.to_string();
+            assert_chat_response(&post_chat(address, path, "Origin: null\r\n", &body), 403);
+            let unknown = format!(r#"{},"extra":true}}"#, body.trim_end_matches('}'));
+            assert_chat_response(&post_chat(address, path, "", &unknown), 400);
+            let duplicate = format!(r#"{},"paneId":"%5"}}"#, body.trim_end_matches('}'));
+            assert_chat_response(&post_chat(address, path, "", &duplicate), 400);
+        }
+        for (key, value) in [
+            ("revision", id.to_uppercase().into()),
+            ("nodeId", "a.b".into()),
+            ("nodeId", "a".repeat(65).into()),
+            ("operationId", "short".into()),
+            ("summarize", "false".into()),
+        ] {
+            let mut invalid = navigation.clone();
+            invalid[key] = value;
+            assert_chat_response(&post_chat(address, NAVIGATE, "", &invalid.to_string()), 400);
+        }
+        assert_chat_response(&post_chat(address, LIST, "", &" ".repeat(257)), 413);
+        assert_chat_response(
+            &post_chat(address, NAVIGATE, "", &" ".repeat(128 * 1024 + 1)),
+            413,
+        );
+    }
+}
+
 fn post_chat(address: SocketAddr, path: &str, extra_headers: &str, body: &str) -> String {
     request_with_body(
         address,

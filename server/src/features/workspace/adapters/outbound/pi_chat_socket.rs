@@ -18,8 +18,8 @@ use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 use super::{
     PaneTarget,
     pi_chat::{
-        DraftText, PiChatError, PiCommandInvocation, PiInstanceId, StopRevision, is_hex_token,
-        valid_command_name,
+        DraftText, PiChatError, PiCommandInvocation, PiHistoryNavigation, PiInstanceId,
+        StopRevision, is_hex_token, valid_command_name, valid_history_id,
     },
 };
 
@@ -73,6 +73,15 @@ enum Operation<'a> {
         command_revision: &'a str,
         name: &'a str,
         arguments: &'a str,
+    },
+    #[serde(rename = "listHistory")]
+    ListHistory,
+    #[serde(rename = "navigateHistory")]
+    NavigateHistory {
+        revision: &'a str,
+        node_id: &'a str,
+        summarize: bool,
+        operation_id: &'a str,
     },
     #[serde(rename = "newSession")]
     NewSession,
@@ -570,6 +579,94 @@ impl CommandListReply {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "lowercase", deny_unknown_fields)]
+enum HistoryReply {
+    Ok(HistorySnapshot),
+    Conflict {},
+    Blocked {},
+    Unavailable {},
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct HistorySnapshot {
+    revision: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    current_id: Option<String>,
+    nodes: Vec<HistoryNode>,
+    #[serde(
+        default,
+        deserialize_with = "omittable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    navigation: Option<HistoryNavigation>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct HistoryNode {
+    id: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    parent_id: Option<String>,
+    label: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryNavigation {
+    id: String,
+    state: NavigationState,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum NavigationState {
+    Pending,
+    Succeeded,
+    Cancelled,
+    Uncertain,
+}
+
+impl HistorySnapshot {
+    fn is_valid(&self) -> bool {
+        if !is_hex_token(&self.revision)
+            || self.nodes.len() > 512
+            || self
+                .navigation
+                .as_ref()
+                .is_some_and(|nav| !is_hex_token(&nav.id))
+        {
+            return false;
+        }
+        let mut seen = HashSet::with_capacity(self.nodes.len());
+        for node in &self.nodes {
+            if !valid_history_id(&node.id)
+                || node
+                    .parent_id
+                    .as_deref()
+                    .is_some_and(|id| !seen.contains(id))
+                || !seen.insert(node.id.as_str())
+                || !(1..=256).contains(&node.label.len())
+                || node.label.chars().any(|ch| {
+                    matches!(
+                        ch.general_category(),
+                        GeneralCategory::Control
+                            | GeneralCategory::Format
+                            | GeneralCategory::LineSeparator
+                            | GeneralCategory::ParagraphSeparator
+                    )
+                })
+            {
+                return false;
+            }
+        }
+        self.current_id
+            .as_deref()
+            .is_none_or(|id| seen.contains(id))
+    }
+}
+
 pub(super) async fn read(
     target: &PaneTarget,
     instance: PiInstanceId<'_>,
@@ -729,6 +826,37 @@ pub(super) async fn run_command(
             command_revision: invocation.revision,
             name: invocation.name,
             arguments: invocation.arguments.as_str(),
+        },
+    )
+    .await?
+    .into_result()
+}
+
+pub(super) async fn list_history(
+    target: &PaneTarget,
+    instance: PiInstanceId<'_>,
+) -> Result<HistorySnapshot, PiChatError> {
+    match exchange(target, instance, Operation::ListHistory).await? {
+        HistoryReply::Ok(snapshot) if snapshot.is_valid() => Ok(snapshot),
+        HistoryReply::Ok(_) => Err(PiChatError::Uncertain),
+        HistoryReply::Conflict {} | HistoryReply::Blocked {} => Err(PiChatError::Conflict),
+        HistoryReply::Unavailable {} => Err(PiChatError::Unsupported),
+    }
+}
+
+pub(super) async fn navigate_history(
+    target: &PaneTarget,
+    instance: PiInstanceId<'_>,
+    navigation: PiHistoryNavigation<'_>,
+) -> Result<(), PiChatError> {
+    exchange::<HandoffReply>(
+        target,
+        instance,
+        Operation::NavigateHistory {
+            revision: navigation.revision,
+            node_id: navigation.node_id,
+            summarize: navigation.summarize,
+            operation_id: navigation.operation_id,
         },
     )
     .await?
