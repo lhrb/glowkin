@@ -53,6 +53,53 @@ class PiActivityTransportTest {
             PiAssistantOutcome.ABORTED, PiAssistantOutcome.ERROR), snapshot.messages.map { it.outcome })
     }
 
+    @Test fun mapsSubagentStopReasonsTurnProgressAndWaiting() {
+        val work = """{"subagents":[
+            ${row("running", extra = ""","turnsUsed":1000000,"turnLimit":1000000,"waitingForAnswer":false""")},
+            ${row("waiting", "completed", ""","turnsUsed":0,"waitingForAnswer":true""")},
+            ${row("limit", "stopped", ""","stopReason":"turnLimit","turnsUsed":1,"turnLimit":1,"toolUses":2""")},
+            ${row("cancel", "stopped", ""","stopReason":"cancelled"""")},
+            ${row("failure", "failed", ""","stopReason":"failed"""")}
+        ]}"""
+        val snapshot = (read(work) as PiChatRead.Available).snapshot
+        assertEquals(listOf(
+            PiSubagent("running", "builder", null, PiSubagentState.RUNNING, null,
+                turnsUsed = 1_000_000, turnLimit = 1_000_000),
+            PiSubagent("waiting", "builder", null, PiSubagentState.COMPLETED, null,
+                turnsUsed = 0, waitingForAnswer = true),
+            PiSubagent("limit", "builder", null, PiSubagentState.STOPPED, 2,
+                stopReason = PiSubagentStopReason.TURN_LIMIT, turnsUsed = 1, turnLimit = 1),
+            PiSubagent("cancel", "builder", null, PiSubagentState.STOPPED, null,
+                stopReason = PiSubagentStopReason.CANCELLED),
+            PiSubagent("failure", "builder", null, PiSubagentState.FAILED, null,
+                stopReason = PiSubagentStopReason.FAILED),
+        ), snapshot.work?.subagents)
+    }
+
+    @Test fun rejectsInvalidSubagentActivityFields() {
+        val invalid = listOf(
+            row("1", "stopped", ""","stopReason":null"""),
+            row("1", "stopped", ""","stopReason":"unknown""""),
+            row("1", "stopped", ""","stopReason":"failed""""),
+            row("1", "failed", ""","stopReason":"turnLimit""""),
+            row("1", "completed", ""","stopReason":"cancelled""""),
+            row("1", "queued", ""","turnsUsed":0,"turnLimit":1"""),
+            row("1", extra = ""","turnLimit":1"""),
+            row("1", extra = ""","turnsUsed":2,"turnLimit":1"""),
+            row("1", extra = ""","turnsUsed":0,"turnLimit":0"""),
+            row("1", extra = ""","waitingForAnswer":true"""),
+            row("1", "completed", ""","waitingForAnswer":null"""),
+            row("1", "completed", ""","waitingForAnswer":"true""""),
+            row("1", "completed", ""","waitingForAnswer":1"""),
+        ) + listOf("null", "-1", "1000001", "1.5", "1e0", "\"1\"").flatMap { value ->
+            listOf(
+                row("1", extra = ""","turnsUsed":$value"""),
+                row("1", extra = ""","turnsUsed":0,"turnLimit":$value"""),
+            )
+        }
+        for (row in invalid) assertEquals(row, PiChatRead.Unavailable, read("""{"subagents":[$row]}"""))
+    }
+
     @Test fun rejectsMalformedWorkWithoutExposingIt() {
         val longTask = "😀".repeat(80) + "x"
         val invalid = listOf(

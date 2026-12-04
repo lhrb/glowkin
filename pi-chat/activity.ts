@@ -9,6 +9,10 @@ type SubagentProgress = {
   task?: string;
   state: "queued" | "running" | "completed" | "stopped" | "failed";
   toolUses?: number;
+  stopReason?: "turnLimit" | "cancelled" | "failed";
+  turnsUsed?: number;
+  turnLimit?: number;
+  waitingForAnswer?: true;
 };
 export type Work = { tool?: WorkTool; promptTitle?: string; subagents?: SubagentProgress[] };
 
@@ -37,6 +41,9 @@ interface ProviderRecord {
   toolUses?: number;
   startedAt?: number;
   completedAt?: number;
+  turnBudget?: { phase?: unknown; used?: unknown; maxTurns?: unknown } | null;
+  pendingQuestion?: unknown;
+  resumeRefusal?: unknown;
 }
 
 export interface SubagentsService {
@@ -51,9 +58,30 @@ function subagentState(status: string): SubagentProgress["state"] | undefined {
   }
 }
 
+function addSubagentSignals(row: SubagentProgress, { status, turnBudget, pendingQuestion, resumeRefusal }: ProviderRecord) {
+  if (status === "aborted" && turnBudget?.phase === "exhausted") row.stopReason = "turnLimit";
+  else if (status === "stopped") row.stopReason = "cancelled";
+  else if (status === "error") row.stopReason = "failed";
+
+  if (status === "completed" && typeof pendingQuestion === "string" && pendingQuestion.trim() && resumeRefusal === undefined) {
+    row.waitingForAnswer = true;
+  }
+
+  if (row.state === "queued" || !turnBudget) return;
+  const { used, maxTurns } = turnBudget;
+  if (typeof used !== "number" || !Number.isInteger(used) || used < 0 || used > 1_000_000) return;
+  if (maxTurns !== undefined) {
+    if (typeof maxTurns !== "number" || !Number.isInteger(maxTurns) || maxTurns < 1 || maxTurns > 1_000_000 || used > maxTurns) return;
+    row.turnLimit = maxTurns;
+  }
+  row.turnsUsed = used;
+}
+
 export type SubagentSnapshot = { running: string[] | null; progress?: SubagentProgress[] };
 
-export function readSubagents(service: SubagentsService | undefined, includeActivity: boolean): SubagentSnapshot {
+export function readSubagents(
+  service: SubagentsService | undefined, includeActivity: boolean, includeSubagentSignals = false,
+): SubagentSnapshot {
   try {
     const records = service?.listAgents();
     if (!records) return { running: null };
@@ -64,7 +92,8 @@ export function readSubagents(service: SubagentsService | undefined, includeActi
 
     const active: SubagentProgress[] = [];
     const terminal: { row: SubagentProgress; time: number }[] = [];
-    for (const { id, type, description, status, toolUses, startedAt, completedAt } of records) {
+    for (const record of records) {
+      const { id, type, description, status, toolUses, startedAt, completedAt } = record;
       const state = subagentState(status);
       const label = activityLabel(type);
       // Do not truncate or rewrite IDs: they identify the same row across polls.
@@ -74,6 +103,7 @@ export function readSubagents(service: SubagentsService | undefined, includeActi
       if (typeof toolUses === "number" && Number.isInteger(toolUses) && toolUses >= 0 && toolUses <= 1_000_000) {
         row.toolUses = toolUses;
       }
+      if (includeSubagentSignals) addSubagentSignals(row, record);
       if (state === "queued" || state === "running") active.push(row);
       else terminal.push({ row, time: completedAt ?? startedAt ?? 0 });
     }

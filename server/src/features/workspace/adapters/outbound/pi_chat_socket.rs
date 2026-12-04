@@ -52,6 +52,8 @@ enum Operation<'a> {
         include_stop: bool,
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         include_activity: bool,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        include_subagent_signals: bool,
     },
     Subscribe,
     Edit {
@@ -78,6 +80,24 @@ enum Operation<'a> {
     StopRun {
         stop_revision: &'a str,
     },
+}
+
+impl Operation<'_> {
+    fn read(
+        include_details: bool,
+        include_signal_source: bool,
+        include_stop: bool,
+        include_activity: bool,
+    ) -> Self {
+        Self::Read {
+            include_send: true,
+            include_details,
+            include_signal_source,
+            include_stop,
+            include_activity,
+            include_subagent_signals: include_activity,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -217,6 +237,38 @@ struct WorkSubagent {
         skip_serializing_if = "Option::is_none"
     )]
     tool_uses: Option<u32>,
+    #[serde(
+        default,
+        deserialize_with = "omittable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    stop_reason: Option<SubagentStopReason>,
+    #[serde(
+        default,
+        deserialize_with = "omittable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    turns_used: Option<u32>,
+    #[serde(
+        default,
+        deserialize_with = "omittable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    turn_limit: Option<u32>,
+    #[serde(
+        default,
+        deserialize_with = "omittable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    waiting_for_answer: Option<bool>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum SubagentStopReason {
+    TurnLimit,
+    Cancelled,
+    Failed,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -255,8 +307,31 @@ impl Work {
                                 .as_deref()
                                 .is_none_or(|task| valid_label(task, 160))
                             && row.tool_uses.is_none_or(|uses| uses <= 1_000_000)
+                            && row.signals_are_valid()
                     })
             })
+    }
+}
+
+impl WorkSubagent {
+    fn signals_are_valid(&self) -> bool {
+        matches!(
+            (&self.state, &self.stop_reason),
+            (_, None)
+                | (
+                    SubagentState::Stopped,
+                    Some(SubagentStopReason::TurnLimit | SubagentStopReason::Cancelled)
+                )
+                | (SubagentState::Failed, Some(SubagentStopReason::Failed))
+        ) && self
+            .turns_used
+            .is_none_or(|turns| !matches!(self.state, SubagentState::Queued) && turns <= 1_000_000)
+            && self.turn_limit.is_none_or(|limit| {
+                (1..=1_000_000).contains(&limit)
+                    && self.turns_used.is_some_and(|turns| turns <= limit)
+            })
+            && (!self.waiting_for_answer.unwrap_or(false)
+                || matches!(self.state, SubagentState::Completed))
     }
 }
 
@@ -506,13 +581,12 @@ pub(super) async fn read(
     let reply: ReadReply = exchange(
         target,
         instance,
-        Operation::Read {
-            include_send: true,
+        Operation::read(
             include_details,
             include_signal_source,
             include_stop,
             include_activity,
-        },
+        ),
     )
     .await?;
     reply.into_snapshot(instance, include_details, include_stop, include_activity)
@@ -1088,13 +1162,7 @@ mod tests {
             "subagents":null,"activity":"respond_on_pc","queued":false,
         });
         let wire = format!("{response}\n");
-        let request = request(Operation::Read {
-            include_send: true,
-            include_details: false,
-            include_signal_source: false,
-            include_stop: false,
-            include_activity: false,
-        });
+        let request = request(Operation::read(false, false, false, false));
         let (result, seen) = timeout(DEADLINE, async {
             tokio::join!(
                 exchange_at::<ReadReply>(&fixture.root, fixture.uid, &request),
@@ -1138,13 +1206,7 @@ mod tests {
                 reply["stopRevision"] = revision;
             }
             let wire = format!("{reply}\n");
-            let request = request(Operation::Read {
-                include_send: true,
-                include_details: false,
-                include_signal_source: false,
-                include_stop,
-                include_activity: false,
-            });
+            let request = request(Operation::read(false, false, include_stop, false));
             let (result, seen) = timeout(DEADLINE, async {
                 tokio::join!(
                     exchange_at::<ReadReply>(&fixture.root, fixture.uid, &request),
@@ -1201,30 +1263,37 @@ mod tests {
                 "id": format!("outcome-{index}"), "role":"assistant", "text":"", "outcome":outcome,
             }));
         }
+        let mut signals = current.clone();
+        let rows = signals["work"]["subagents"].as_array_mut().unwrap();
+        rows[1]["turnsUsed"] = json!(1_000_000);
+        rows[1]["turnLimit"] = json!(1_000_000);
+        rows[1]["waitingForAnswer"] = json!(false);
+        rows[2]["turnsUsed"] = json!(0);
+        rows[2]["turnLimit"] = json!(1);
+        rows[2]["waitingForAnswer"] = json!(true);
+        rows[3]["stopReason"] = json!("turnLimit");
+        rows[4]["stopReason"] = json!("failed");
+        rows[4]["turnsUsed"] = json!(1);
+        rows.push(json!({"id":"c","type":"worker","state":"stopped","stopReason":"cancelled"}));
         let mut empty_agents = legacy.clone();
         empty_agents["work"] = json!({"subagents":[]});
         let mut unavailable_agents = legacy.clone();
         unavailable_agents["work"] = json!({"tool":{"name":"bash"}});
         let instance = PiInstanceId::new(ID).unwrap();
         for (include_activity, snapshot, expected) in [
-            (true, &current, &current),
+            (true, &signals, &signals),
+            (true, &current, &current), // An older extension only supports includeActivity.
             (true, &empty_agents, &empty_agents),
             (true, &unavailable_agents, &unavailable_agents),
-            (true, &legacy, &legacy),   // An old extension ignores the flag.
-            (false, &current, &legacy), // A nonconforming extension provides it anyway.
+            (true, &legacy, &legacy), // An old extension ignores both flags.
+            (false, &signals, &legacy), // A nonconforming extension provides activity anyway.
             (false, &legacy, &legacy),
         ] {
             let fixture = Fixture::new();
             let mut reply = snapshot.clone();
             reply["status"] = json!("ok");
             let wire = format!("{reply}\n");
-            let request = request(Operation::Read {
-                include_send: true,
-                include_details: true,
-                include_signal_source: false,
-                include_stop: false,
-                include_activity,
-            });
+            let request = request(Operation::read(true, false, false, include_activity));
             let (response, seen) = timeout(DEADLINE, async {
                 tokio::join!(
                     exchange_at::<ReadReply>(&fixture.root, fixture.uid, &request),
@@ -1239,6 +1308,7 @@ mod tests {
             });
             if include_activity {
                 expected_read["includeActivity"] = json!(true);
+                expected_read["includeSubagentSignals"] = json!(true);
             }
             assert_eq!(seen, expected_read);
             let snapshot = response
@@ -1297,9 +1367,41 @@ mod tests {
             agent_field("toolUses", json!(-1)),
             agent_field("state", json!("unknown")),
             agent_field("transcript", json!([])),
+            agent_field("stopReason", Value::Null),
+            agent_field("turnsUsed", Value::Null),
+            agent_field("turnsUsed", json!(-1)),
+            agent_field("turnsUsed", json!(1.5)),
+            agent_field("turnsUsed", json!(1_000_001)),
+            agent_field("turnLimit", Value::Null),
+            agent_field("turnLimit", json!(1)),
+            agent_field("waitingForAnswer", Value::Null),
+            agent_field("waitingForAnswer", json!("true")),
         ] {
             let mut reply = base.clone();
             reply["work"] = work;
+            invalid.push(reply);
+        }
+        for (state, fields) in [
+            ("stopped", json!({"stopReason":"unknown"})),
+            ("stopped", json!({"stopReason":"failed"})),
+            ("failed", json!({"stopReason":"cancelled"})),
+            ("running", json!({"stopReason":"turnLimit"})),
+            ("queued", json!({"turnsUsed":0})),
+            ("queued", json!({"turnsUsed":0,"turnLimit":1})),
+            ("running", json!({"turnsUsed":0,"turnLimit":0})),
+            ("running", json!({"turnsUsed":0,"turnLimit":1.5})),
+            ("running", json!({"turnsUsed":0,"turnLimit":1_000_001})),
+            ("running", json!({"turnsUsed":2,"turnLimit":1})),
+            ("running", json!({"waitingForAnswer":true})),
+        ] {
+            let mut agent = row.clone();
+            agent["state"] = json!(state);
+            agent
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            let mut reply = base.clone();
+            reply["work"] = agents(json!([agent]));
             invalid.push(reply);
         }
         for (role, outcome) in [

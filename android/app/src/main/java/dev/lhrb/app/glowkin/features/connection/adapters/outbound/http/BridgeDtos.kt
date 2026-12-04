@@ -225,13 +225,19 @@ internal data class SubagentDto(
     val task: JsonElement? = null,
     val state: SubagentStateDto,
     val toolUses: JsonElement? = null,
+    val stopReason: SubagentStopReasonDto? = null,
+    val turnsUsed: JsonElement? = null,
+    val turnLimit: JsonElement? = null,
+    val waitingForAnswer: JsonElement? = null,
 ) {
-    fun toDomain(): PiSubagent {
-        val uses = toolUses?.let { value ->
-            (value as? JsonPrimitive)?.takeUnless(JsonPrimitive::isString)?.content?.toIntOrNull()
-                ?.takeIf { it in 0..1_000_000 } ?: invalidProtocol()
-        }
-        return PiSubagent(id.strictActivityLabel(), type.strictActivityLabel(), task?.strictActivityLabel(160), state.domain, uses)
+    fun toDomain(): PiSubagent = try {
+        PiSubagent(
+            id.strictActivityLabel(), type.strictActivityLabel(), task?.strictActivityLabel(160), state.domain,
+            toolUses?.let { it.strictInt().takeIf { uses -> uses in 0..1_000_000 } ?: invalidProtocol() },
+            stopReason?.domain, turnsUsed?.strictInt(), turnLimit?.strictInt(), waitingForAnswer?.strictBoolean() ?: false,
+        )
+    } catch (_: IllegalArgumentException) {
+        invalidProtocol()
     }
 }
 
@@ -243,6 +249,16 @@ internal enum class SubagentStateDto(val domain: PiSubagentState) {
     @SerialName("stopped") STOPPED(PiSubagentState.STOPPED),
     @SerialName("failed") FAILED(PiSubagentState.FAILED),
 }
+
+@Serializable
+internal enum class SubagentStopReasonDto(val domain: PiSubagentStopReason) {
+    @SerialName("turnLimit") TURN_LIMIT(PiSubagentStopReason.TURN_LIMIT),
+    @SerialName("cancelled") CANCELLED(PiSubagentStopReason.CANCELLED),
+    @SerialName("failed") FAILED(PiSubagentStopReason.FAILED),
+}
+
+private fun JsonElement.strictInt(): Int =
+    (this as? JsonPrimitive)?.takeUnless(JsonPrimitive::isString)?.content?.toIntOrNull() ?: invalidProtocol()
 
 private fun JsonElement.strictActivityLabel(limit: Int = 128): String {
     val label = stringOrNull() ?: invalidProtocol()

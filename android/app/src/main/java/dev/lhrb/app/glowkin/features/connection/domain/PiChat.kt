@@ -11,13 +11,29 @@ internal enum class PiSubagentState {
 
     val active: Boolean get() = this == QUEUED || this == RUNNING
 }
+internal enum class PiSubagentStopReason(val state: PiSubagentState) {
+    TURN_LIMIT(PiSubagentState.STOPPED),
+    CANCELLED(PiSubagentState.STOPPED),
+    FAILED(PiSubagentState.FAILED),
+}
 internal data class PiSubagent(
     val id: String,
     val type: String,
     val task: String?,
     val state: PiSubagentState,
     val toolUses: Int?,
-)
+    val stopReason: PiSubagentStopReason? = null,
+    val turnsUsed: Int? = null,
+    val turnLimit: Int? = null,
+    val waitingForAnswer: Boolean = false,
+) {
+    init {
+        require(stopReason == null || stopReason.state == state)
+        require(turnsUsed == null || (state != PiSubagentState.QUEUED && turnsUsed in 0..1_000_000))
+        require(turnLimit == null || (turnLimit in 1..1_000_000 && turnsUsed != null && turnsUsed <= turnLimit))
+        require(!waitingForAnswer || state == PiSubagentState.COMPLETED)
+    }
+}
 internal data class PiCurrentTool(val name: String, val target: String?)
 internal data class PiChatWork(
     val tool: PiCurrentTool?,

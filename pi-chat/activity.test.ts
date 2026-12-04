@@ -17,12 +17,12 @@ function fixture(messages: Message[], service?: SubagentsService) {
     getDraft: () => "PC draft", setDraft: () => {}, send: () => {},
     activity: () => "working", queued: () => false,
     history: () => messages,
-    subagents: (includeActivity) => readSubagents(service, includeActivity),
+    subagents: (includeActivity, includeSubagentSignals) => readSubagents(service, includeActivity, includeSubagentSignals),
     work: () => ({ tool: { name: "edit", target: fileToolTarget("edit", { path: "/private/source.ts" }) },
       promptTitle: activityLabel("Confirm\nedit") }),
   });
-  const read = (includeActivity?: true) => {
-    const reply = chat.handle({ ...request, includeActivity });
+  const read = (includeActivity?: true, includeSubagentSignals?: true) => {
+    const reply = chat.handle({ ...request, includeActivity, includeSubagentSignals });
     assert.ok(reply.status === "ok" && "messages" in reply);
     return reply;
   };
@@ -97,6 +97,26 @@ test("subagent snapshots keep active rows and recent terminal rows across polls"
   assert.deepEqual(fixture([], { listAgents: () => [] }).read(true).work?.subagents, []);
 });
 
+test("subagent budgets omit invalid counters and keep valid bounds", () => {
+  const cases: { turnBudget: { used?: unknown; maxTurns?: unknown } | null; turnsUsed?: number; turnLimit?: number }[] = [
+    { turnBudget: { used: 0 }, turnsUsed: 0 },
+    { turnBudget: { used: 0, maxTurns: 1 }, turnsUsed: 0, turnLimit: 1 },
+    { turnBudget: { used: 1_000_000, maxTurns: 1_000_000 }, turnsUsed: 1_000_000, turnLimit: 1_000_000 },
+    { turnBudget: { used: 3, maxTurns: 2 } },
+    { turnBudget: { maxTurns: 3 } },
+    { turnBudget: null },
+    ...[-1, 1.5, 1_000_001, "2", NaN, Infinity, null].map((used) => ({ turnBudget: { used, maxTurns: 3 } })),
+    ...[0, -1, 2.5, 1_000_001, "3", NaN, Infinity, null].map((maxTurns) => ({ turnBudget: { used: 1, maxTurns } })),
+  ];
+  for (const { turnBudget, ...expected } of cases) {
+    const record = { id: "live", type: "builder", status: "running", turnBudget };
+    const { read } = fixture([], { listAgents: () => [record] });
+    assert.deepEqual(read(true, true).work?.subagents, [
+      { id: "live", type: "builder", state: "running", ...expected },
+    ]);
+  }
+});
+
 test("snapshot preserves the legacy byte and count selection before adding outcome rows", () => {
   const rows = [user("new"), assistant("only", "aborted")!, assistant("partial", "length", "partial text")!, user("old")];
   const { read } = fixture(rows);
@@ -135,19 +155,32 @@ test("textless outcomes take priority over work when little byte budget remains"
   assert.ok(Buffer.byteLength(JSON.stringify({ ...rich, inputEnabled: false }) + "\n") <= RESPONSE_LIMIT);
 });
 
-test("Unix read emits work and outcomes only for boolean true opt-in", async () => {
+test("Unix read emits work and subagent signals only for their boolean true opt-ins", async () => {
   const directory = await mkdtemp(join(tmpdir(), "glowkin-chat-activity-"));
+  const exhausted = { used: 3, maxTurns: 3, phase: "exhausted" };
+  const question = "private question";
+  const records = [
+    { id: "queued", status: "queued", turnBudget: exhausted, pendingQuestion: question },
+    { id: "limit", status: "aborted", turnBudget: exhausted },
+    { id: "abort", status: "aborted", error: "private error: turn limit" },
+    { id: "cancel", status: "stopped", turnBudget: exhausted },
+    { id: "error", status: "error", pendingQuestion: question },
+    { id: "ask", status: "completed", pendingQuestion: question, result: "private result", outputFile: "/private/child.jsonl" },
+    { id: "refused", status: "completed", pendingQuestion: question, resumeRefusal: "private refusal" },
+    { id: "blank", status: "completed", pendingQuestion: " \n\t " },
+    { id: "malformed", status: "completed", pendingQuestion: { text: question } },
+  ].map((record) => ({ type: "builder", ...record }));
   const { chat } = fixture([assistant("limit", "error", "", "insufficient_quota: private details")!, user("sent")],
-    { listAgents: () => [] });
+    { listAgents: () => records });
   const close = await openEndpoint(directory, instanceId, async (request) => {
     if (request.op === "read") return chat.handle(request);
     return { status: "unavailable" };
   });
   try {
     assert.ok(close);
-    const exchange = (includeActivity?: unknown) => new Promise<string>((resolve, reject) => {
+    const exchange = (includeActivity?: unknown, includeSubagentSignals?: unknown) => new Promise<string>((resolve, reject) => {
       const client = createConnection(join(directory, `${instanceId}.sock`), () => {
-        client.end(JSON.stringify({ ...request, includeActivity }) + "\n");
+        client.end(JSON.stringify({ ...request, includeActivity, includeSubagentSignals }) + "\n");
       });
       let reply = "";
       client.setEncoding("utf8").on("data", (text) => { reply += text; });
@@ -155,15 +188,44 @@ test("Unix read emits work and outcomes only for boolean true opt-in", async () 
       client.on("error", reject);
     });
     const legacy = JSON.parse(await exchange());
-    for (const flag of [false, "true", 1, null]) assert.deepEqual(JSON.parse(await exchange(flag)), legacy);
+    for (const flag of [undefined, false, "true", 1, null]) {
+      assert.deepEqual(JSON.parse(await exchange(flag, true)), legacy);
+    }
     assert.equal(Object.hasOwn(legacy, "work"), false);
     assert.deepEqual(legacy.messages, [user("sent")]);
-    const response = await exchange(true);
-    const optedIn = JSON.parse(response);
-    assert.deepEqual(optedIn.work, { tool: { name: "edit", target: "source.ts" }, promptTitle: "Confirm edit", subagents: [] });
-    assert.deepEqual(optedIn.messages, [user("sent"), { id: "limit", role: "assistant", text: "", outcome: "limit" }]);
-    assert.equal(optedIn.sendEpoch, legacy.sendEpoch);
-    assert.equal(optedIn.draftRevision, legacy.draftRevision);
+    const activityOnly = JSON.parse(await exchange(true));
+    for (const flag of [false, "true", 1, null]) {
+      assert.deepEqual(JSON.parse(await exchange(true, flag)), activityOnly);
+    }
+    const rows = [
+      { id: "queued", type: "builder", state: "queued" },
+      { id: "limit", type: "builder", state: "stopped" },
+      { id: "abort", type: "builder", state: "stopped" },
+      { id: "cancel", type: "builder", state: "stopped" },
+      { id: "error", type: "builder", state: "failed" },
+      { id: "ask", type: "builder", state: "completed" },
+      { id: "refused", type: "builder", state: "completed" },
+      { id: "blank", type: "builder", state: "completed" },
+      { id: "malformed", type: "builder", state: "completed" },
+    ];
+    assert.deepEqual(activityOnly.work, { tool: { name: "edit", target: "source.ts" }, promptTitle: "Confirm edit", subagents: rows });
+    assert.deepEqual(activityOnly.messages, [user("sent"), { id: "limit", role: "assistant", text: "", outcome: "limit" }]);
+    assert.equal(activityOnly.sendEpoch, legacy.sendEpoch);
+    assert.equal(activityOnly.draftRevision, legacy.draftRevision);
+
+    const response = await exchange(true, true);
+    assert.deepEqual(JSON.parse(response), {
+      ...activityOnly,
+      work: { ...activityOnly.work, subagents: [
+        rows[0],
+        { ...rows[1], stopReason: "turnLimit", turnsUsed: 3, turnLimit: 3 },
+        rows[2],
+        { ...rows[3], stopReason: "cancelled", turnsUsed: 3, turnLimit: 3 },
+        { ...rows[4], stopReason: "failed" },
+        { ...rows[5], waitingForAnswer: true },
+        ...rows.slice(6),
+      ] },
+    });
     assert.doesNotMatch(response, /private|insufficient_quota/);
   } finally {
     close?.();

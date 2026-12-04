@@ -17,7 +17,8 @@ export interface Target {
 }
 
 export type Request = Target & { instanceId: string } & (
-  | { op: "read"; includeSend?: true; includeDetails?: true; includeSignalSource?: true; includeStop?: true; includeActivity?: true }
+  | { op: "read"; includeSend?: true; includeDetails?: true; includeSignalSource?: true; includeStop?: true;
+      includeActivity?: true; includeSubagentSignals?: true }
   | { op: "subscribe" }
   | ({ op: "edit"; includeRevision?: true } & DraftMutation)
   | ({ op: "send" } & DraftMutation)
@@ -118,6 +119,7 @@ export function parseRequest(line: Uint8Array): Request | undefined {
         ...(value.includeSignalSource === true ? { includeSignalSource: true } : {}),
         ...(value.includeStop === true ? { includeStop: true } : {}),
         ...(value.includeActivity === true ? { includeActivity: true } : {}),
+        ...(value.includeSubagentSignals === true ? { includeSubagentSignals: true } : {}),
       };
     }
     if (value.op === "subscribe") return { ...target, op: "subscribe" };
@@ -157,7 +159,7 @@ export interface ChatPort {
   activity(): Activity;
   queued(): boolean;
   history(includeSend: boolean, includeDetails: boolean, includeActivity: boolean): Iterable<Message>; // Newest first.
-  subagents(includeActivity: boolean): SubagentSnapshot;
+  subagents(includeActivity: boolean, includeSubagentSignals: boolean): SubagentSnapshot;
   work?(): Omit<Work, "subagents">;
   details?(): { model?: string; toolRuns?: ToolRun[] };
   signalSource?(): string | undefined;
@@ -297,7 +299,7 @@ export function createChat(instanceId: string, target: Target, pi: ChatPort) {
     const includeSend = request.includeSend === true;
     const includeDetails = request.includeDetails === true;
     const includeActivity = request.includeActivity === true;
-    const { running, progress } = pi.subagents(includeActivity);
+    const { running, progress } = pi.subagents(includeActivity, includeActivity && request.includeSubagentSignals === true);
     const reply: Extract<Reply, { messages: Message[] }> = {
       status: "ok", instanceId, draftRevision, draft, activity,
       ...(includeSend ? { sendEpoch } : {}),

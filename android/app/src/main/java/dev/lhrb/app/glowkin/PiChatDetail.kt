@@ -75,6 +75,7 @@ import dev.lhrb.app.glowkin.features.connection.domain.PiStopOutcome
 import dev.lhrb.app.glowkin.features.connection.domain.PiStopRun
 import dev.lhrb.app.glowkin.features.connection.domain.PiSubagent
 import dev.lhrb.app.glowkin.features.connection.domain.PiSubagentState
+import dev.lhrb.app.glowkin.features.connection.domain.PiSubagentStopReason
 import dev.lhrb.app.glowkin.features.connection.domain.PiToolRun
 import dev.lhrb.app.glowkin.features.connection.domain.PiToolState
 import dev.lhrb.app.glowkin.features.connection.domain.isValidPiDraft
@@ -792,8 +793,14 @@ private fun PiChatDetailPreview() {
                 work = PiChatWork(
                     PiCurrentTool("read", "report.toml"), null,
                     listOf(
-                        PiSubagent("running", "Researcher", "Check the report schedule", PiSubagentState.RUNNING, 2),
-                        PiSubagent("completed", "Reviewer", "Find the export path", PiSubagentState.COMPLETED, 3),
+                        PiSubagent(
+                            "running", "Researcher", "Check the report schedule", PiSubagentState.RUNNING, 2,
+                            turnsUsed = 3, turnLimit = 8,
+                        ),
+                        PiSubagent(
+                            "completed", "Reviewer", "Find the export path", PiSubagentState.COMPLETED, 3,
+                            waitingForAnswer = true,
+                        ),
                     ),
                 ),
                 draft = "Also check yesterday’s report.\nUse the local archive.",
@@ -957,12 +964,14 @@ private fun PiSubagentActivity(agents: List<PiSubagent>) {
     TextButton(onClick = { showDetails = true }, modifier = Modifier.heightIn(min = 48.dp)) {
         Column {
             Text("Subagents · $counts", maxLines = 1, overflow = TextOverflow.Ellipsis)
+            val task = latest.task?.takeIf { it.isNotBlank() } ?: latest.type.ifBlank { "Subagent" }
             Text(
-                "${latest.state.label} · ${latest.task?.takeIf { it.isNotBlank() } ?: latest.type.ifBlank { "Subagent" }}",
+                listOfNotNull(latest.statusLabel, latest.turnProgressLabel, task).joinToString(" · "),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 style = MaterialTheme.typography.bodySmall,
             )
+            if (latest.waitingForAnswer) Text(WaitingForAnswerLabel, style = MaterialTheme.typography.bodySmall)
         }
     }
     if (showDetails) {
@@ -976,8 +985,13 @@ private fun PiSubagentActivity(agents: List<PiSubagent>) {
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(agent.type.ifBlank { "Subagent" }, style = MaterialTheme.typography.titleSmall)
                             agent.task?.takeIf { it.isNotBlank() }?.let { Text(it) }
-                            val uses = agent.toolUses?.let { if (it == 1) " · 1 tool use" else " · $it tool uses" }.orEmpty()
-                            Text(agent.state.label + uses, style = MaterialTheme.typography.bodySmall)
+                            val progress = agent.turnProgressLabel
+                                ?: agent.toolUses?.let { if (it == 1) "1 tool use" else "$it tool uses" }
+                            Text(
+                                listOfNotNull(agent.statusLabel, progress).joinToString(" · "),
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            if (agent.waitingForAnswer) Text(WaitingForAnswerLabel, style = MaterialTheme.typography.bodySmall)
                         }
                     }
                 }
@@ -985,6 +999,19 @@ private fun PiSubagentActivity(agents: List<PiSubagent>) {
             confirmButton = { TextButton(onClick = { showDetails = false }) { Text("Done") } },
         )
     }
+}
+
+private const val WaitingForAnswerLabel = "Waiting for an answer"
+
+private val PiSubagent.turnProgressLabel: String? get() = turnsUsed?.let { used ->
+    turnLimit?.let { "$used of $it turns" } ?: if (used == 1) "1 turn" else "$used turns"
+}
+
+private val PiSubagent.statusLabel: String get() = when (stopReason) {
+    PiSubagentStopReason.TURN_LIMIT -> "Turn limit reached"
+    PiSubagentStopReason.CANCELLED -> "Cancelled"
+    PiSubagentStopReason.FAILED -> "Failed"
+    null -> state.label
 }
 
 private val PiSubagentState.label: String get() = when (this) {

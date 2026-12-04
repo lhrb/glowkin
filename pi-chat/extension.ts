@@ -102,7 +102,7 @@ export default function (pi: ExtensionAPI) {
           const model = name && name.length <= 128 && !/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(name) ? name : undefined;
           return { model, toolRuns: toolRuns.size ? [...toolRuns.values()].map(({ run }) => run) : undefined };
         },
-        subagents: (includeActivity) => readSubagents(subagents, includeActivity),
+        subagents: (includeActivity, includeSubagentSignals) => readSubagents(subagents, includeActivity, includeSubagentSignals),
         work: () => {
           const current = [...toolRuns.values()].findLast(({ run }) => run.state === "running");
           return {
