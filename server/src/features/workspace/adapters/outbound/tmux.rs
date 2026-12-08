@@ -9,6 +9,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use futures_util::{StreamExt, stream};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
@@ -17,8 +18,9 @@ use tokio::{
 };
 
 use super::{
-    Folder, InputError, OpenError, PaneActivity, PaneInput, PaneInputCommand, PaneKey, PaneTarget,
-    PiChatError, PiInstanceId, ReadError, Session, Target, UnreadToken, Window, Workspace,
+    Folder, InputError, OpenError, PaneActivity, PaneInput, PaneInputCommand, PaneKey, PaneMode,
+    PaneTarget, PiChatError, PiInstanceId, ReadError, Session, Target, UnreadToken, Window,
+    Workspace, read_pi_chat,
 };
 
 const DEADLINE: Duration = Duration::from_secs(2);
@@ -29,10 +31,14 @@ const SIGNALS: &str = "@glowkin-pi-signals";
 const PANE_READ_ELIGIBLE: &str = "#{&&:#{==:#{window_panes},1},#{==:#{after-capture-pane},}}";
 const FOLDER_FIELD: &str =
     "#{?#{&&:#{==:#{window_panes},1},#{==:#{pane_dead},0}},#{q:pane_current_path},}\t";
+const MODE_FIELDS: &str =
+    "#{?#{==:#{pane_dead},0},#{q:pane_current_command},}\t#{q:@glowkin-chat}\t";
+const MODE_BUDGET: Duration = Duration::from_millis(400);
 
 pub(crate) struct Tmux {
     socket: Option<PathBuf>,
     slots: Semaphore,
+    mode_slots: Semaphore,
 }
 
 impl Tmux {
@@ -40,24 +46,33 @@ impl Tmux {
         Self {
             socket,
             slots: Semaphore::new(4),
+            mode_slots: Semaphore::new(4),
         }
     }
 
     pub(crate) async fn inventory(&self) -> Workspace {
         // Signal failures (including output overflow) must not cost folder data.
-        for with_signals in [true, false] {
-            if let Ok(out) = self.list_windows(true, true, with_signals).await
+        for (with_signals, with_modes) in
+            [(true, true), (true, false), (false, true), (false, false)]
+        {
+            if let Ok(out) = self
+                .list_windows(true, true, with_signals, with_modes)
+                .await
                 && out.status.success()
-                && let Some(workspace) = parse_inventory_with_metadata(&out.stdout, with_signals)
+                && let Some((mut workspace, candidates)) =
+                    parse_inventory_with_metadata(&out.stdout, with_signals, with_modes)
             {
+                if let Workspace::Ready(session) = &mut workspace {
+                    self.verify_modes(session, candidates).await;
+                }
                 return workspace;
             }
         }
         // Folder failures (including output overflow) must not cost pane IDs.
-        let (out, has_panes) = match self.list_windows(true, false, false).await {
+        let (out, has_panes) = match self.list_windows(true, false, false, false).await {
             Err(error) if error.kind() == io::ErrorKind::FileTooLarge => {
                 // Optional pane IDs must not displace a previously listable inventory.
-                (self.list_windows(false, false, false).await, false)
+                (self.list_windows(false, false, false, false).await, false)
             }
             out => (out, true),
         };
@@ -69,13 +84,52 @@ impl Tmux {
         }
     }
 
+    async fn verify_modes(&self, session: &mut Session, candidates: Vec<Option<String>>) {
+        let session_target = session.target;
+        let candidates: Vec<_> = session
+            .windows
+            .iter()
+            .zip(candidates)
+            .enumerate()
+            .filter_map(|(index, (window, candidate))| {
+                let target = PaneTarget {
+                    session: session_target,
+                    window_id: window.id.strip_prefix('@')?.parse().ok()?,
+                    pane_id: window.pane_id.as_deref()?.strip_prefix('%')?.parse().ok()?,
+                };
+                Some((index, target, candidate?))
+            })
+            .collect();
+        // A slow or unreachable Pi instance must not hold up the workspace inventory.
+        let mut probes = stream::iter(candidates)
+            .map(|(index, target, instance)| async move {
+                let instance = PiInstanceId::new(&instance)?;
+                let _slot = self.mode_slots.acquire().await.ok()?;
+                read_pi_chat(self, target, Some(instance), false, false, false, false)
+                    .await
+                    .ok()?;
+                Some(index)
+            })
+            .buffer_unordered(4);
+        let _ = timeout(MODE_BUDGET, async {
+            while let Some(index) = probes.next().await {
+                if let Some(index) = index {
+                    session.windows[index].mode = Some(PaneMode::Pi);
+                }
+            }
+        })
+        .await;
+    }
+
     async fn list_windows(
         &self,
         has_panes: bool,
         with_folders: bool,
         with_signals: bool,
+        with_modes: bool,
     ) -> io::Result<std::process::Output> {
         let folder_field = if with_folders { FOLDER_FIELD } else { "" };
+        let mode_fields = if with_modes { MODE_FIELDS } else { "" };
         let pane_field = if has_panes {
             format!("#{{?{PANE_READ_ELIGIBLE},#{{pane_id}},}}\t")
         } else {
@@ -88,7 +142,7 @@ impl Tmux {
         };
         // list-commands expands inventory without after-list-windows or after-display-message hooks.
         let rows = format!(
-            "#{{S:#{{W:{unread_panes_field}{folder_field}#{{pid}}\t#{{start_time}}\t#{{session_id}}\t#{{window_id}}\t{pane_field}#{{session_name}}\t#{{window_name}}\n}}}}"
+            "#{{S:#{{W:{unread_panes_field}{folder_field}{mode_fields}#{{pid}}\t#{{start_time}}\t#{{session_id}}\t#{{window_id}}\t{pane_field}#{{session_name}}\t#{{window_name}}\n}}}}"
         );
         let ready = if with_signals {
             format!("{rows}signals")
@@ -643,6 +697,7 @@ fn parse_inventory(bytes: &[u8], has_panes: bool) -> Option<Workspace> {
             folder: None,
             activity: None,
             unread: false,
+            mode: None,
         });
         Some(session_name.to_owned())
     };
@@ -667,13 +722,18 @@ fn parse_inventory(bytes: &[u8], has_panes: bool) -> Option<Workspace> {
     }))
 }
 
-fn parse_inventory_with_metadata(mut bytes: &[u8], with_signals: bool) -> Option<Workspace> {
+fn parse_inventory_with_metadata(
+    mut bytes: &[u8],
+    with_signals: bool,
+    with_modes: bool,
+) -> Option<(Workspace, Vec<Option<String>>)> {
     if bytes.starts_with(b"count ") {
-        return parse_inventory(bytes, true);
+        return Some((parse_inventory(bytes, true)?, Vec::new()));
     }
     let mut signals = None;
     let mut inventory = Vec::new();
     let mut folders = Vec::new();
+    let mut modes = Vec::new();
     let mut pane_lists = Vec::new();
     let mut keys = HashMap::new();
     while !bytes.is_empty() {
@@ -686,7 +746,13 @@ fn parse_inventory_with_metadata(mut bytes: &[u8], with_signals: bool) -> Option
             pane_lists.push(std::str::from_utf8(&bytes[..end]).ok()?);
             bytes = &bytes[end + 1..];
         }
-        let (path, row) = read_quoted_field(bytes)?;
+        let (path, mut row) = read_quoted_field(bytes)?;
+        if with_modes {
+            let (command, rest) = read_quoted_field(row)?;
+            let (marker, rest) = read_quoted_field(rest)?;
+            modes.push(mode_hint(&command, &marker));
+            row = rest;
+        }
         let end = row.iter().position(|&byte| byte == b'\n')? + 1;
         inventory.extend_from_slice(&row[..end]);
         bytes = &row[end..];
@@ -722,7 +788,46 @@ fn parse_inventory_with_metadata(mut bytes: &[u8], with_signals: bool) -> Option
                 .any(|pane| unread.contains(pane));
         }
     }
-    Some(Workspace::Ready(session))
+    let candidates = session
+        .windows
+        .iter_mut()
+        .zip(modes)
+        .map(|(window, hint)| {
+            window.pane_id.as_ref()?;
+            match hint? {
+                ModeHint::Terminal => {
+                    window.mode = Some(PaneMode::Terminal);
+                    None
+                }
+                ModeHint::Pi(instance) => Some(instance),
+            }
+        })
+        .collect();
+    Some((Workspace::Ready(session), candidates))
+}
+
+enum ModeHint {
+    Terminal,
+    Pi(String),
+}
+
+fn mode_hint(command: &[u8], marker: &[u8]) -> Option<ModeHint> {
+    if command.is_empty() {
+        return None;
+    }
+    let marker = std::str::from_utf8(marker).ok()?;
+    if let Some(instance) = marker.strip_prefix("active:") {
+        PiInstanceId::new(instance)?;
+        return Some(ModeHint::Pi(instance.to_owned()));
+    }
+    if !marker.is_empty() {
+        PiInstanceId::new(marker.strip_prefix("exited:")?)?;
+    }
+    matches!(
+        command,
+        b"sh" | b"bash" | b"dash" | b"zsh" | b"fish" | b"ksh" | b"ash" | b"nu" | b"tcsh" | b"csh"
+    )
+    .then_some(ModeHint::Terminal)
 }
 
 fn leased_signals(bytes: &[u8]) -> Option<(&str, &str)> {
@@ -842,6 +947,37 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn inventories_shells_and_keeps_unverified_pi_unknown() {
+        let marker = "0123456789abcdef0123456789abcdef";
+        let rows = format!(
+            "/first\tbash\t\t1\t2\t$3\t@1\t%1\twork\tterm\n\
+             /second\tbash\texited:{marker}\t1\t2\t$3\t@2\t%2\twork\treturned\n\
+             /first\tbash\tbroken\t1\t2\t$3\t@3\t%3\twork\tbad marker\n\
+             /first\tnode\tactive:{marker}\t1\t2\t$3\t@4\t%4\twork\tpi candidate\n\
+             /first\tnode\t\t1\t2\t$3\t@5\t%5\twork\tunknown command\n\
+             /first\tbash\t\t1\t2\t$3\t@6\t\twork\tsplit\n\
+             \t\tactive:{marker}\t1\t2\t$3\t@7\t%7\twork\tdead\n"
+        );
+        let (Workspace::Ready(session), candidates) =
+            parse_inventory_with_metadata(rows.as_bytes(), false, true).unwrap()
+        else {
+            panic!("expected a ready workspace");
+        };
+        assert_eq!(session.windows[0].folder.as_ref().unwrap().name, "first");
+        assert_eq!(session.windows[1].folder.as_ref().unwrap().name, "second");
+        assert!(
+            session.windows[..2]
+                .iter()
+                .all(|w| matches!(w.mode, Some(PaneMode::Terminal)))
+        );
+        assert!(session.windows[2..].iter().all(|w| w.mode.is_none()));
+        assert_eq!(
+            candidates,
+            [None, None, None, Some(marker.to_owned()), None, None, None]
+        );
+    }
 
     #[test]
     fn requires_proof_of_exact_eligibility_before_reporting_marker_absence() {

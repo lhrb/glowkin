@@ -24,11 +24,11 @@ use tower::{Service, ServiceBuilder};
 use super::{Capabilities, domain::Snapshot};
 use crate::features::workspace::{
     CHAT_REQUEST_LIMIT, ChatSnapshot, DraftText, GitError, GitTarget, InputError, LiteralText,
-    OpenError, PaneActivity, PaneInput, PaneInputCommand, PaneKey, PaneTarget, PiChatError,
-    PiCommandInvocation, PiHistoryNavigation, PiInstanceId, PiModelChange, PiModelUpdate,
-    ReadError, StopRevision, Target, Tmux, UnreadToken, Workspace, edit_pi_draft, list_pi_commands,
-    list_pi_history, navigate_pi_history, new_pi_session, pi_model_settings, read_pi_chat,
-    run_pi_command, send_pi_draft, stop_pi_run, stream_pi_draft,
+    OpenError, PaneActivity, PaneInput, PaneInputCommand, PaneKey, PaneMode, PaneTarget,
+    PiChatError, PiCommandInvocation, PiHistoryNavigation, PiInstanceId, PiModelChange,
+    PiModelUpdate, ReadError, StopRevision, Target, Tmux, UnreadToken, Workspace, edit_pi_draft,
+    list_pi_commands, list_pi_history, navigate_pi_history, new_pi_session, pi_model_settings,
+    read_pi_chat, run_pi_command, send_pi_draft, stop_pi_run, stream_pi_draft,
 };
 
 const SNAPSHOT_PATH: &str = "/v1/connection/snapshot";
@@ -291,6 +291,37 @@ async fn snapshot_response(State(state): State<Arc<BridgeState>>) -> Response {
         let with_unread = body.to_string();
         if with_unread.len() <= SNAPSHOT_BODY_LIMIT {
             encoded = with_unread;
+        } else {
+            for entry in body["workspace"]["session"]["windows"]
+                .as_array_mut()
+                .unwrap()
+            {
+                entry.as_object_mut().unwrap().remove("unread");
+            }
+        }
+    }
+    // Mode is optional and cannot displace any previously supported field.
+    if let Workspace::Ready(session) = &workspace
+        && session.windows.iter().any(|window| window.mode.is_some())
+        && let Some(entries) = body
+            .pointer_mut("/workspace/session/windows")
+            .and_then(Value::as_array_mut)
+    {
+        let mut added = false;
+        for (entry, window) in entries.iter_mut().zip(&session.windows) {
+            if let Some(mode) = window.mode.filter(|_| entry.get("paneId").is_some()) {
+                entry["mode"] = json!(match mode {
+                    PaneMode::Terminal => "terminal",
+                    PaneMode::Pi => "pi",
+                });
+                added = true;
+            }
+        }
+        if added {
+            let with_modes = body.to_string();
+            if with_modes.len() <= SNAPSHOT_BODY_LIMIT {
+                encoded = with_modes;
+            }
         }
     }
     let mut response = Response::new(Body::from(encoded));

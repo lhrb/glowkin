@@ -13,6 +13,7 @@ import dev.lhrb.app.glowkin.features.connection.domain.ConnectionStatus
 import dev.lhrb.app.glowkin.features.connection.domain.Endpoint
 import dev.lhrb.app.glowkin.features.connection.domain.SessionTarget
 import dev.lhrb.app.glowkin.features.connection.domain.Snapshot
+import dev.lhrb.app.glowkin.features.connection.domain.WindowMode
 import dev.lhrb.app.glowkin.features.connection.domain.Workspace
 import dev.lhrb.app.glowkin.features.connection.domain.WorkspaceFolder
 import dev.lhrb.app.glowkin.features.connection.domain.WorkspaceWindow
@@ -31,6 +32,30 @@ private fun AgentListNewAgentPreview() = AgentListPreview(
         snapshot = previewInventory.snapshot!!.copy(startAgentEnabled = true),
     ),
 )
+
+@Preview(name = "Workspace · Pi and terminals", widthDp = 390, heightDp = 740)
+@Composable
+private fun AgentListPaneModesPreview() {
+    val project = WorkspaceFolder("0", "website-redesign")
+    AgentListPreview(
+        ConnectionState(
+            endpoint = Endpoint.parse("localhost", 8080),
+            status = ConnectionStatus.CONNECTED,
+            snapshot = Snapshot(
+                "preview",
+                Workspace.Ready(
+                    SessionTarget("\$0", "preview-session"),
+                    "workbench",
+                    listOf(
+                        WorkspaceWindow("@1", "Build Agent", "%1", project, mode = WindowMode.PI),
+                        WorkspaceWindow("@2", "Shell", "%2", project, mode = WindowMode.TERMINAL),
+                    ),
+                ),
+                startAgentEnabled = true,
+            ),
+        ),
+    )
+}
 
 @Preview(name = "Refreshing stale inventory · large text", widthDp = 320, heightDp = 740, fontScale = 1.4f)
 @Composable

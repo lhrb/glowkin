@@ -24,7 +24,9 @@ data class WorkspaceWindow(
     val folder: WorkspaceFolder? = null,
     val activity: PaneActivity? = null,
     val unread: Boolean = false,
+    val mode: WindowMode = WindowMode.UNKNOWN,
 )
+enum class WindowMode { UNKNOWN, TERMINAL, PI }
 enum class PaneActivity { BUSY, IDLE, DONE, NEEDS_INPUT, PERMISSION }
 data class WorkspaceFolder(val key: String, val name: String)
 data class PaneTarget(val session: SessionTarget, val windowId: String, val paneId: String)
@@ -50,6 +52,9 @@ data class ConnectionState(
         if (status != ConnectionStatus.CONNECTED || stale || window !in workspace.windows) return null
         return PaneTarget(workspace.target, window.id, pane)
     }
+
+    fun chatTarget(window: WorkspaceWindow): PaneTarget? =
+        if (window.mode == WindowMode.TERMINAL) null else paneTarget(window)
 
     fun startAgentTarget(window: WorkspaceWindow): PaneTarget? {
         if (endpoint == null || snapshot?.startAgentEnabled != true || needsReconciliation || window.folder == null) return null

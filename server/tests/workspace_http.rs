@@ -551,6 +551,8 @@ fn draft_stream_pins_the_trusted_socket_and_preserves_input_gating_and_legacy_ed
     let snapshot = |bridge: &Bridge| -> Value {
         serde_json::from_str(&bridge.request("GET", SNAPSHOT, "", "").1).unwrap()
     };
+    // Capture revisions before installing the one-shot Pi socket; a live inventory can probe it.
+    let disabled_revision = snapshot(&disabled)["revision"].clone();
     let initial = snapshot(&enabled);
     let mut target = pane_target(&initial["workspace"], "pi");
     let instance = uuid::Uuid::new_v4().simple().to_string();
@@ -607,9 +609,12 @@ fn draft_stream_pins_the_trusted_socket_and_preserves_input_gating_and_legacy_ed
     let mut expected = target.clone();
     expected.as_object_mut().unwrap().remove("bridgeRevision");
     expected["op"] = json!("subscribe");
-    for (bridge, input_enabled) in [(&enabled, true), (&disabled, false)] {
+    for (bridge, input_enabled, revision) in [
+        (&enabled, true, initial["revision"].clone()),
+        (&disabled, false, disabled_revision),
+    ] {
         let mut request = target.clone();
-        request["bridgeRevision"] = snapshot(bridge)["revision"].clone();
+        request["bridgeRevision"] = revision;
         thread::scope(|scope| {
             let pi = scope.spawn(|| {
                 let (seen, mut conn) = socket.accept_request();

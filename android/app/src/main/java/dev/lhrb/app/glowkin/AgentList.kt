@@ -55,6 +55,7 @@ import dev.lhrb.app.glowkin.features.connection.domain.ChangeOutcome
 import dev.lhrb.app.glowkin.features.connection.domain.ConnectionState
 import dev.lhrb.app.glowkin.features.connection.domain.PaneActivity
 import dev.lhrb.app.glowkin.features.connection.domain.PaneTarget
+import dev.lhrb.app.glowkin.features.connection.domain.WindowMode
 import dev.lhrb.app.glowkin.features.connection.domain.Workspace
 import dev.lhrb.app.glowkin.features.connection.domain.WorkspaceWindow
 import dev.lhrb.app.glowkin.ui.theme.Phosphor
@@ -71,7 +72,7 @@ internal fun AgentListHeader(onConnection: () -> Unit) {
                 Icon(painterResource(R.drawable.ic_glowkin_mark), null, Modifier.size(24.dp), tint = Phosphor)
                 Column {
                     Text("Glowkin", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text("Agents", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("Workspace", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
         },
@@ -114,9 +115,9 @@ internal fun AgentList(
     val workspace = state.snapshot?.workspace as? Workspace.Ready
     val windows = workspace?.windows.orEmpty()
     val sections = remember(windows) { windowSections(windows) }
-    // A malformed snapshot can repeat IDs. Keep every ungrouped row with positional keys in that case.
+    // A malformed snapshot can repeat IDs. Keep every standalone row with positional keys in that case.
     val rowKey: ((WorkspaceWindow) -> String)? = remember(windows) {
-        if (windows.distinctBy { it.id }.size == windows.size) ({ it.id }) else null
+        if (windows.distinctBy { it.id }.size == windows.size) ({ "window:${it.id}" }) else null
     }
     LazyColumn(
         state = listState,
@@ -126,12 +127,33 @@ internal fun AgentList(
         item { AgentListNotice(state, mutating, actionError, onRefresh) }
         for (section in sections) {
             val label = section.heading
-            if (label == null) {
+            if (section.terminal || label == null) {
+                if (section.terminal) {
+                    item(key = section.key) {
+                        Column(Modifier.padding(start = 12.dp, top = 16.dp, bottom = 4.dp)) {
+                            Text(TerminalsHeading, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                "Terminal view is not yet available.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
                 items(section.windows, key = rowKey) { window ->
-                    AgentWindowRow(window, state, onSelectPane)
+                    Column {
+                        AgentWindowRow(window, state, onSelectPane)
+                        if (section.terminal && window.folder != null && state.snapshot?.startAgentEnabled == true) {
+                            TextButton(
+                                onClick = { onStartAgent(window) },
+                                enabled = !mutating && state.startAgentTarget(window) != null,
+                                modifier = Modifier.padding(start = 26.dp),
+                            ) { Text("New agent here") }
+                        }
+                    }
                 }
             } else {
-                item(key = label) {
+                item(key = section.key) {
                     // Folder keys are snapshot-local. Anchor disclosure to the session and group's first window.
                     key(state.snapshot?.revision, workspace?.target, section.windows.first().id) {
                         FolderCard(label, section.windows, state, onSelectPane, onStartAgent, mutating)
@@ -170,10 +192,10 @@ private fun AgentListNotice(state: ConnectionState, mutating: Boolean, actionErr
                 else -> Unit
             }
             val guidance = when (workspace) {
-                is Workspace.Ready -> if (workspace.windows.isEmpty()) {
-                    "No tmux windows reported. Start Pi in a window on the PC."
-                } else {
-                    "Choose a tmux window to check for Pi chat."
+                is Workspace.Ready -> when {
+                    workspace.windows.isEmpty() -> "No tmux windows reported. Start Pi in a window on the PC."
+                    workspace.windows.all { it.mode == WindowMode.TERMINAL } -> null
+                    else -> "Choose a tmux window to check for Pi chat."
                 }
                 Workspace.NoSession -> "Start a tmux session on the PC and run Pi in a window."
                 Workspace.MultipleSessions -> "Glowkin supports one tmux session at a time. Manage sessions on the PC."
@@ -184,7 +206,7 @@ private fun AgentListNotice(state: ConnectionState, mutating: Boolean, actionErr
                     "This bridge does not report tmux windows. Update the PC bridge to open Pi chat."
                 }
             }
-            Text(guidance, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (guidance != null) Text(guidance, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         if (workspace != null) TextButton(onClick = onRefresh, enabled = !mutating) { Text("Refresh") }
     }
@@ -267,7 +289,9 @@ private fun AgentWindowRow(
     state: ConnectionState,
     onSelectPane: (WorkspaceWindow, PaneTarget) -> Unit,
 ) {
-    val target = state.paneTarget(window)
+    val terminal = window.mode == WindowMode.TERMINAL
+    val chatTarget = state.chatTarget(window)
+    val target = if (terminal) state.paneTarget(window) else chatTarget
     val unread = window.unread && !state.stale
     val activity = window.activity.takeIf { target != null }
     val status = when (activity) {
@@ -278,15 +302,18 @@ private fun AgentWindowRow(
         PaneActivity.PERMISSION -> "Permission"
         null -> when {
             state.stale -> "Stale"
-            target != null -> "Can check"
+            target != null && window.mode == WindowMode.PI -> "Pi chat"
+            target != null && !terminal -> "Can check"
+            target != null -> null
             window.paneId == null -> "No target"
             else -> "Unavailable"
         }
     }
     val statusColor = if (target != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
     val stackStatus = LocalDensity.current.fontScale > 1.2f
-    val action = if (target == null) Modifier else Modifier.clickable(role = Role.Button, onClickLabel = "Check for Pi chat") {
-        onSelectPane(window, target)
+    val chatLabel = if (window.mode == WindowMode.PI) "Open Pi chat" else "Check for Pi chat"
+    val action = if (chatTarget == null) Modifier else Modifier.clickable(role = Role.Button, onClickLabel = chatLabel) {
+        onSelectPane(window, chatTarget)
     }
     val unreadStatus = if (unread) Modifier.semantics(mergeDescendants = true) { stateDescription = "Unread" } else Modifier
     Column(
@@ -301,9 +328,19 @@ private fun AgentWindowRow(
             Icon(painterResource(R.drawable.ic_agent_window), null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
             if (unread) Box(Modifier.size(8.dp).background(MaterialTheme.colorScheme.primary, CircleShape))
             Text(window.name, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-            if (!stackStatus) AgentWindowStatus(status, activity, statusColor, Modifier.width(104.dp))
+            if (!stackStatus && status != null) AgentWindowStatus(status, activity, statusColor, Modifier.width(104.dp))
         }
-        if (stackStatus) AgentWindowStatus(status, activity, statusColor, Modifier.padding(start = 26.dp, top = 4.dp))
+        if (stackStatus && status != null) AgentWindowStatus(status, activity, statusColor, Modifier.padding(start = 26.dp, top = 4.dp))
+        if (terminal) {
+            window.folder?.let {
+                Text(
+                    it.name,
+                    Modifier.padding(start = 26.dp, top = 4.dp),
+                    style = MaterialTheme.typography.terminalMetadata,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
         if (window.paneId == null) {
             Text(
                 "No eligible pane. Run Pi in a single-pane window.",
@@ -336,24 +373,31 @@ private fun AgentWindowStatus(
     }
 }
 
-private data class WindowSection(val heading: String?, val windows: List<WorkspaceWindow>)
+private const val TerminalsHeading = "Terminals"
 
-private fun windowSections(windows: List<WorkspaceWindow>): List<WindowSection> {
-    val grouped = windows.groupBy { it.folder?.key }.toMutableMap()
+internal data class WindowSection(
+    val heading: String?,
+    val windows: List<WorkspaceWindow>,
+    val terminal: Boolean = false,
+) {
+    val key: String? get() = if (terminal) "terminals" else heading?.let { "group:$it" }
+}
+
+internal fun windowSections(windows: List<WorkspaceWindow>): List<WindowSection> {
+    val (terminals, candidates) = windows.partition { it.mode == WindowMode.TERMINAL }
+    val grouped = candidates.groupBy { it.folder?.key }.toMutableMap()
     val ungrouped = grouped.remove(null).orEmpty()
-    if (grouped.isEmpty()) return listOf(WindowSection(null, ungrouped))
-
-    // Keys belong to this snapshot, so order groups and suffixes by first appearance.
+    // Folder keys belong to this snapshot, so order project groups and suffixes by first appearance.
     val folders = grouped.values.map { it.first().folder!!.name to it }
     val nameCounts = folders.groupingBy { it.first }.eachCount()
-    val usedLabels = nameCounts.keys.toMutableSet()
-    val ungroupedLabel = "Ungrouped"
-    if (ungrouped.isNotEmpty()) usedLabels.add(ungroupedLabel)
+    val ungroupedLabel = "Ungrouped".takeIf { ungrouped.isNotEmpty() && folders.isNotEmpty() }
+    val reserved = setOfNotNull(ungroupedLabel, TerminalsHeading.takeIf { terminals.isNotEmpty() })
+    val usedLabels = (nameCounts.keys + reserved).toMutableSet()
     val nextSuffix = mutableMapOf<String, Int>()
     return buildList {
         for ((name, rows) in folders) {
             var label = name
-            if (nameCounts.getValue(name) > 1 || (ungrouped.isNotEmpty() && name == ungroupedLabel)) {
+            if (nameCounts.getValue(name) > 1 || name in reserved) {
                 var suffix = nextSuffix.getOrDefault(name, 1)
                 do { label = "$name (${suffix++})" } while (!usedLabels.add(label))
                 nextSuffix[name] = suffix
@@ -361,5 +405,6 @@ private fun windowSections(windows: List<WorkspaceWindow>): List<WindowSection> 
             add(WindowSection(label, rows))
         }
         if (ungrouped.isNotEmpty()) add(WindowSection(ungroupedLabel, ungrouped))
+        if (terminals.isNotEmpty()) add(WindowSection(TerminalsHeading, terminals, terminal = true))
     }
 }

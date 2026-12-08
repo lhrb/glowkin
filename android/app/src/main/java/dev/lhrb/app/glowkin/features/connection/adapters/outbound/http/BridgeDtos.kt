@@ -100,11 +100,19 @@ internal data class WindowDto(
     val folder: JsonElement? = null,
     val activity: JsonElement? = null,
     val unread: JsonElement? = null,
+    val mode: JsonElement? = null,
 ) {
     fun toDomain() = WorkspaceWindow(
         id.requireId(), name, paneId?.requireId(), folder.toFolder(),
         activity.toActivity().takeIf { paneId != null }, unread?.booleanOrNull() ?: false,
+        mode = if (paneId == null) WindowMode.UNKNOWN else mode.toWindowMode(),
     )
+}
+
+private fun JsonElement?.toWindowMode(): WindowMode = when (stringOrNull()) {
+    "terminal" -> WindowMode.TERMINAL
+    "pi" -> WindowMode.PI
+    else -> WindowMode.UNKNOWN
 }
 
 private fun JsonElement?.toFolder(): WorkspaceFolder? {

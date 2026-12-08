@@ -38,6 +38,13 @@ pub(crate) struct Window {
     pub folder: Option<Folder>,
     pub activity: Option<PaneActivity>,
     pub unread: bool,
+    pub mode: Option<PaneMode>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PaneMode {
+    Terminal,
+    Pi,
 }
 
 #[derive(Clone, Copy)]
@@ -54,6 +61,7 @@ pub(crate) struct Folder {
     pub name: String,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct Target {
     pub session_id: u32,
     pub server_pid: u32,

@@ -103,6 +103,23 @@ class HttpSnapshotTransportTest {
         }
     }
 
+    @Test fun optionalModePreservesLegacyAndIneligibleWindows() {
+        val body = """{"protocolVersion":1,"revision":"r","workspace":{
+            "status":"ready","session":{"id":"${'$'}0","generation":"g","name":"session","windows":[
+                {"id":"@1","name":"shell","paneId":"%1","mode":"terminal","folder":{"key":"1","name":"repo"}},
+                {"id":"@2","name":"chat","paneId":"%2","mode":"pi"},
+                {"id":"@3","name":"legacy","paneId":"%3"},
+                {"id":"@4","name":"future","paneId":"%4","mode":"future"},
+                {"id":"@5","name":"malformed","paneId":"%5","mode":{}},
+                {"id":"@6","name":"split","mode":"terminal"}
+            ]}}}"""
+        serve(listOf(200 to body)) { endpoint ->
+            val windows = (transport(timeoutMillis = 1000).fetch(endpoint).workspace as Workspace.Ready).windows
+            assertEquals(listOf(WindowMode.TERMINAL, WindowMode.PI) + List(4) { WindowMode.UNKNOWN }, windows.map { it.mode })
+            assertEquals(WorkspaceFolder("1", "repo"), windows.first().folder)
+        }
+    }
+
     @Test fun invalidOrIncompatibleSnapshotsNeverCountAsConnected() {
         for ((status, body) in listOf(
             200 to "not json",
