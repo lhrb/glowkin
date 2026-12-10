@@ -346,6 +346,7 @@ private fun AgentWindowRow(
     val terminal = window.mode == WindowMode.TERMINAL
     val target = if (terminal) state.paneTarget(window) else state.chatTarget(window)
     val unread = window.unread && !state.stale
+    val topic = window.topic.takeUnless { state.stale }
     val activity = window.activity.takeIf { target != null }
     val status = when (activity) {
         PaneActivity.BUSY -> "Working"
@@ -389,6 +390,16 @@ private fun AgentWindowRow(
             if (unread) Box(Modifier.size(8.dp).background(MaterialTheme.colorScheme.primary, CircleShape))
             Text(window.name, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
             if (!stackStatus && status != null) AgentWindowStatus(status, activity, statusColor, Modifier.width(104.dp))
+        }
+        if (topic != null) {
+            Text(
+                topic,
+                Modifier.padding(start = if (unread) 42.dp else 26.dp, top = 4.dp),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
         if (stackStatus && status != null) AgentWindowStatus(status, activity, statusColor, Modifier.padding(start = 26.dp, top = 4.dp))
         if (terminal) {

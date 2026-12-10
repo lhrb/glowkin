@@ -194,6 +194,25 @@ class HttpSnapshotTransportTest {
         }
     }
 
+    @Test fun optionalTopicAnnotatesWindowsWithoutChangingNamesOrPaneIds() {
+        val body = """{"protocolVersion":1,"revision":"r","workspace":{
+            "status":"ready","session":{"id":"${'$'}0","generation":"g","name":"session","windows":[
+                {"id":"@1","name":"chat","paneId":"%1","mode":"pi","topic":"Review π changes"},
+                {"id":"@2","name":"split","topic":"Update tests"},
+                {"id":"@3","name":"legacy","paneId":"%3"},
+                {"id":"@4","name":"shell","paneId":"%4","mode":"terminal","topic":42}
+            ]}}}"""
+        serve(listOf(200 to body)) { endpoint ->
+            val workspace = transport(timeoutMillis = 1000).fetch(endpoint).workspace as Workspace.Ready
+            assertEquals(listOf(
+                WorkspaceWindow("@1", "chat", "%1", mode = WindowMode.PI, topic = "Review π changes"),
+                WorkspaceWindow("@2", "split", topic = "Update tests"),
+                WorkspaceWindow("@3", "legacy", "%3"),
+                WorkspaceWindow("@4", "shell", "%4", mode = WindowMode.TERMINAL),
+            ), workspace.windows)
+        }
+    }
+
     @Test fun optionalModePreservesLegacyAndIneligibleWindows() {
         val body = """{"protocolVersion":1,"revision":"r","workspace":{
             "status":"ready","session":{"id":"${'$'}0","generation":"g","name":"session","windows":[

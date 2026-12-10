@@ -985,12 +985,15 @@ fn snapshot_reports_only_live_signals_for_exact_eligible_panes_on_its_server() {
     start_activity_session(&other_server);
     let set_signals =
         |tmux: &Tmux, value: &str| tmux.run(&["set-option", "-s", "@glowkin-pi-signals", value]);
+    let set_topics =
+        |tmux: &Tmux, value: &str| tmux.run(&["set-option", "-s", "@glowkin-pi-topics", value]);
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
     let live = now + 60;
     set_signals(&other_server, &format!("{live}|%0:permission|"));
+    set_topics(&other_server, "|%0_Other server|");
     let bridge = Bridge::start(&tmux);
     tmux.run(&[
         "set-option",
@@ -1036,6 +1039,22 @@ fn snapshot_reports_only_live_signals_for_exact_eligible_panes_on_its_server() {
         ]);
     }
     set_signals(&tmux, &format!("{live}|{records}+%2_\n\t|%8:idle|"));
+    tmux.run(&["set-option", "-g", "@glowkin-pi-topics", "|%0_Wrong scope|"]);
+    assert!(
+        window_named(&bridge.workspace(), "work")
+            .get("topic")
+            .is_none()
+    );
+
+    let max_topic = "é".repeat(32);
+    let overlong = "é".repeat(33);
+    let topic = "Fix Android_2 / reconnect.v1-Ⅳ";
+    set_topics(
+        &tmux,
+        &format!(
+            "|%0_{topic}|%1_{max_topic}|%2_bad:\nend-topics\n|%3_{overlong}|%4_first|%4_second|%5_Unknown activity|%6_Duplicate activity|%7_Original split|%9_Other split|%8_No exact activity|"
+        ),
+    );
     let mut snapshot = bridge.workspace();
     for (name, activity) in [
         ("work", "busy"),
@@ -1057,10 +1076,43 @@ fn snapshot_reports_only_live_signals_for_exact_eligible_panes_on_its_server() {
             "{name}"
         );
     }
+    assert_eq!(window_named(&snapshot, "work")["topic"], topic);
+    assert_eq!(window_named(&snapshot, "idle")["topic"], max_topic);
+    assert_eq!(window_named(&snapshot, "split")["topic"], "Original split");
+    assert!(window_named(&snapshot, "split").get("paneId").is_none());
+    for name in [
+        "done",
+        "input",
+        "permission",
+        "future",
+        "duplicate",
+        "plain",
+    ] {
+        assert!(
+            window_named(&snapshot, name).get("topic").is_none(),
+            "{name}"
+        );
+    }
     for window in snapshot["session"]["windows"].as_array_mut().unwrap() {
-        window.as_object_mut().unwrap().remove("activity");
+        let fields = window.as_object_mut().unwrap();
+        fields.remove("activity");
+        fields.remove("topic");
     }
     assert_eq!(snapshot, baseline);
+
+    tmux.run(&["select-pane", "-t", "%9"]);
+    tmux.run(&[
+        "set-hook",
+        "-g",
+        "after-capture-pane",
+        "rename-window -t work:work hook-ran",
+    ]);
+    let snapshot = bridge.workspace();
+    assert_eq!(window_named(&snapshot, "split")["topic"], "Other split");
+    assert_eq!(window_named(&snapshot, "work")["topic"], topic);
+    assert!(window_named(&snapshot, "work").get("paneId").is_none());
+    tmux.run(&["set-hook", "-gu", "after-capture-pane"]);
+
     for option in [
         format!("{now}|{records}"),
         format!("bad|{records}"),
@@ -1135,6 +1187,15 @@ fn oversized_signal_option_does_not_displace_grouped_inventory() {
         window_named(&bridge.workspace(), "work")["activity"],
         "busy"
     );
+    let live_snapshot = bridge.request("GET", SNAPSHOT, "", "");
+    tmux.run(&[
+        "set-option",
+        "-s",
+        "@glowkin-pi-topics",
+        &format!("|%0_Title{}|", "|%1_padding".repeat(1000)),
+    ]);
+    assert_eq!(bridge.request("GET", SNAPSHOT, "", ""), live_snapshot);
+    tmux.run(&["set-option", "-su", "@glowkin-pi-topics"]);
     set_signals(&"+%0_".repeat(2000));
     assert_eq!(bridge.request("GET", SNAPSHOT, "", ""), baseline);
 }
@@ -1771,7 +1832,10 @@ fn optional_snapshot_fields_preserve_legacy_inventory_at_both_limits() {
             "@glowkin-pi-signals",
             &format!("{lease}|%0:busy|"),
         ]);
+        let baseline = bridge.request("GET", SNAPSHOT, "", "");
+        tmux.run(&["set-option", "-s", "@glowkin-pi-topics", "|%0_Title|"]);
         let (status, body) = bridge.request("GET", SNAPSHOT, "", "");
+        assert_eq!((status, &body), (baseline.0, &baseline.1));
         assert_eq!(status, 200);
         assert!(body.len() <= 65536);
         let snapshot: Value = serde_json::from_str(&body).unwrap();

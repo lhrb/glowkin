@@ -39,6 +39,7 @@ pub(crate) struct Window {
     pub activity: Option<PaneActivity>,
     pub unread: bool,
     pub mode: Option<PaneMode>,
+    pub topic: Option<String>,
 }
 
 #[derive(Clone, Copy)]

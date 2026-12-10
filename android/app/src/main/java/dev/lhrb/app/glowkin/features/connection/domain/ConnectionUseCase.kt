@@ -27,6 +27,7 @@ data class WorkspaceWindow(
     val activity: PaneActivity? = null,
     val unread: Boolean = false,
     val mode: WindowMode = WindowMode.UNKNOWN,
+    val topic: String? = null,
 )
 enum class WindowMode { UNKNOWN, TERMINAL, PI }
 enum class PaneActivity { BUSY, IDLE, DONE, NEEDS_INPUT, PERMISSION }

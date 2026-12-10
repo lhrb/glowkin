@@ -368,6 +368,23 @@ fn encode_snapshot(
             }
         }
     }
+    // Display-only topics use only the space left after all existing fields.
+    if let Workspace::Ready(session) = workspace
+        && session.windows.iter().any(|window| window.topic.is_some())
+        && let Some(entries) = body
+            .pointer_mut("/workspace/session/windows")
+            .and_then(Value::as_array_mut)
+    {
+        for (entry, window) in entries.iter_mut().zip(&session.windows) {
+            if let Some(topic) = &window.topic {
+                entry["topic"] = json!(topic);
+            }
+        }
+        let with_topics = body.to_string();
+        if with_topics.len() <= SNAPSHOT_BODY_LIMIT {
+            encoded = with_topics;
+        }
+    }
     encoded
 }
 
@@ -1445,6 +1462,7 @@ mod tests {
                     activity: None,
                     unread: false,
                     mode: Some(PaneMode::Pi),
+                    topic: None,
                 }],
             })
         };

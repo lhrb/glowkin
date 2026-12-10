@@ -55,16 +55,26 @@ impl Tmux {
     }
 
     pub(crate) async fn inventory(&self) -> Workspace {
-        // Signal failures (including output overflow) must not cost folder data.
-        for (with_signals, with_modes) in
-            [(true, true), (true, false), (false, true), (false, false)]
-        {
+        // Retry without topics before dropping older metadata. Signal failures
+        // (including output overflow) must not cost folder data.
+        for (with_signals, with_modes, with_topics) in [
+            (true, true, true),
+            (true, true, false),
+            (true, false, true),
+            (true, false, false),
+            (false, true, false),
+            (false, false, false),
+        ] {
             if let Ok(out) = self
-                .list_windows(true, true, with_signals, with_modes)
+                .list_windows(true, true, with_signals, with_modes, with_topics)
                 .await
                 && out.status.success()
-                && let Some((mut workspace, candidates)) =
-                    parse_inventory_with_metadata(&out.stdout, with_signals, with_modes)
+                && let Some((mut workspace, candidates)) = parse_inventory_with_metadata(
+                    &out.stdout,
+                    with_signals,
+                    with_modes,
+                    with_topics,
+                )
             {
                 if let Workspace::Ready(session) = &mut workspace {
                     self.verify_modes(session, candidates).await;
@@ -73,10 +83,13 @@ impl Tmux {
             }
         }
         // Folder failures (including output overflow) must not cost pane IDs.
-        let (out, has_panes) = match self.list_windows(true, false, false, false).await {
+        let (out, has_panes) = match self.list_windows(true, false, false, false, false).await {
             Err(error) if error.kind() == io::ErrorKind::FileTooLarge => {
                 // Optional pane IDs must not displace a previously listable inventory.
-                (self.list_windows(false, false, false, false).await, false)
+                (
+                    self.list_windows(false, false, false, false, false).await,
+                    false,
+                )
             }
             out => (out, true),
         };
@@ -131,6 +144,7 @@ impl Tmux {
         with_folders: bool,
         with_signals: bool,
         with_modes: bool,
+        with_topics: bool,
     ) -> io::Result<std::process::Output> {
         let folder_field = if with_folders { FOLDER_FIELD } else { "" };
         let mode_fields = if with_modes { MODE_FIELDS } else { "" };
@@ -144,9 +158,10 @@ impl Tmux {
         } else {
             ""
         };
+        let active_pane_field = if with_topics { "#{pane_id}\t" } else { "" };
         // list-commands expands inventory without after-list-windows or after-display-message hooks.
         let rows = format!(
-            "#{{S:#{{W:{unread_panes_field}{folder_field}{mode_fields}#{{pid}}\t#{{start_time}}\t#{{session_id}}\t#{{window_id}}\t{pane_field}#{{session_name}}\t#{{window_name}}\n}}}}"
+            "#{{S:#{{W:{unread_panes_field}{active_pane_field}{folder_field}{mode_fields}#{{pid}}\t#{{start_time}}\t#{{session_id}}\t#{{window_id}}\t{pane_field}#{{session_name}}\t#{{window_name}}\n}}}}"
         );
         let ready = if with_signals {
             format!("{rows}signals")
@@ -158,14 +173,20 @@ impl Tmux {
             format!("#{{?#{{==:#{{server_sessions}},1}},{ready},count #{{server_sessions}}}}");
         let mut args = vec!["list-commands", "-F", &format, "list-windows"];
         if with_signals {
-            // Read only the server option, not same-named options in other scopes.
-            // The guard and read run in the same queue as inventory without yielding.
+            // Read only server options in the same queue as inventory. Without -v,
+            // show-options escapes topic line breaks. Keep raw signals last.
+            let read = if with_topics {
+                "show-options -sq @glowkin-pi-topics ; \
+                 list-commands -F end-topics show-options ; show-options -sqv @glowkin-pi-signals"
+            } else {
+                "show-options -sqv @glowkin-pi-signals"
+            };
             args.extend([
                 ";",
                 "if-shell",
                 "-F",
                 "#{&&:#{==:#{server_sessions},1},#{==:#{after-show-options},}}",
-                "show-options -sqv @glowkin-pi-signals",
+                read,
             ]);
         }
         self.run(&args).await
@@ -791,6 +812,7 @@ fn parse_inventory(bytes: &[u8], has_panes: bool) -> Option<Workspace> {
             activity: None,
             unread: false,
             mode: None,
+            topic: None,
         });
         Some(session_name.to_owned())
     };
@@ -819,6 +841,7 @@ fn parse_inventory_with_metadata(
     mut bytes: &[u8],
     with_signals: bool,
     with_modes: bool,
+    with_topics: bool,
 ) -> Option<(Workspace, Vec<Option<String>>)> {
     if bytes.starts_with(b"count ") {
         return Some((parse_inventory(bytes, true)?, Vec::new()));
@@ -828,6 +851,7 @@ fn parse_inventory_with_metadata(
     let mut folders = Vec::new();
     let mut modes = Vec::new();
     let mut pane_lists = Vec::new();
+    let mut active_panes = Vec::new();
     let mut keys = HashMap::new();
     while !bytes.is_empty() {
         if with_signals && let Some(rest) = bytes.strip_prefix(b"signals\n") {
@@ -837,6 +861,11 @@ fn parse_inventory_with_metadata(
         if with_signals {
             let end = bytes.iter().position(|&byte| byte == b'\t')?;
             pane_lists.push(std::str::from_utf8(&bytes[..end]).ok()?);
+            bytes = &bytes[end + 1..];
+        }
+        if with_topics {
+            let end = bytes.iter().position(|&byte| byte == b'\t')?;
+            active_panes.push(std::str::from_utf8(&bytes[..end]).ok()?);
             bytes = &bytes[end + 1..];
         }
         let (path, mut row) = read_quoted_field(bytes)?;
@@ -868,6 +897,20 @@ fn parse_inventory_with_metadata(
     for (window, folder) in session.windows.iter_mut().zip(folders) {
         window.folder = folder;
     }
+    // A blocked show-options guard leaves no trailer. Otherwise, separate the
+    // optional escaped topic line without interpreting any raw signal line breaks.
+    let mut topics = None;
+    if with_topics && let Some(raw) = signals.filter(|raw| !raw.is_empty()) {
+        let mut rest = raw;
+        if let Some(raw) = raw.strip_prefix(b"@glowkin-pi-topics ") {
+            let end = raw.iter().position(|&byte| byte == b'\n')?;
+            topics = raw[..end]
+                .strip_prefix(b"\"")
+                .and_then(|value| value.strip_suffix(b"\""));
+            rest = &raw[end + 1..];
+        }
+        signals = Some(rest.strip_prefix(b"end-topics\n")?);
+    }
     if let Some((records, unread)) = signals.and_then(leased_signals) {
         let activities = pane_activities(records);
         let unread: HashSet<_> = unread_panes(unread).collect();
@@ -879,6 +922,14 @@ fn parse_inventory_with_metadata(
             window.unread = panes
                 .split_ascii_whitespace()
                 .any(|pane| unread.contains(pane));
+        }
+        if let Some(topics) = topics {
+            let topics = pane_topics(topics);
+            for (window, pane) in session.windows.iter_mut().zip(active_panes) {
+                if activities.get(pane).is_some_and(Option::is_some) {
+                    window.topic = topics.get(pane).copied().flatten().map(str::to_owned);
+                }
+            }
         }
     }
     let candidates = session
@@ -975,6 +1026,44 @@ fn pane_activities(records: &str) -> HashMap<&str, Option<PaneActivity>> {
     activities
 }
 
+fn pane_topics(bytes: &[u8]) -> HashMap<&str, Option<&str>> {
+    // Receiver format: |pane_topic|pane_topic|...|. No allowed topic needs tmux unescaping.
+    let mut topics = HashMap::new();
+    let Some(records) = bytes
+        .strip_prefix(b"|")
+        .and_then(|rest| rest.strip_suffix(b"|"))
+    else {
+        return topics;
+    };
+    for record in records.split(|&byte| byte == b'|') {
+        let Some(separator) = record.iter().position(|&byte| byte == b'_') else {
+            continue;
+        };
+        let Ok(pane) = std::str::from_utf8(&record[..separator]) else {
+            continue;
+        };
+        if !valid_pane_id(pane) {
+            continue;
+        }
+        let topic = std::str::from_utf8(&record[separator + 1..])
+            .ok()
+            .filter(|topic| {
+                !topic.is_empty()
+                    && topic.len() <= 64
+                    && topic.chars().all(|c| {
+                        c.is_alphabetic()
+                            || c.is_numeric()
+                            || matches!(c, ' ' | '.' | '_' | '/' | '-')
+                    })
+            });
+        topics
+            .entry(pane)
+            .and_modify(|value| *value = None)
+            .or_insert(topic);
+    }
+    topics
+}
+
 fn read_quoted_field(mut bytes: &[u8]) -> Option<(Vec<u8>, &[u8])> {
     // tmux's q modifier prefixes shell specials (including backslash, LF and
     // tab) with a backslash, leaving other bytes intact. Decode before UTF-8
@@ -1050,7 +1139,7 @@ mod tests {
              \t\tactive:{marker}\t1\t2\t$3\t@7\t%7\twork\tdead\n"
         );
         let (Workspace::Ready(session), candidates) =
-            parse_inventory_with_metadata(rows.as_bytes(), false, true).unwrap()
+            parse_inventory_with_metadata(rows.as_bytes(), false, true, false).unwrap()
         else {
             panic!("expected a ready workspace");
         };
