@@ -42,6 +42,9 @@ struct Args {
     /// Allow reachable peers to review diffs and commit in eligible Pi worktrees.
     #[arg(long)]
     enable_git_changes: bool,
+    /// Allow reachable peers to close eligible tmux windows.
+    #[arg(long)]
+    enable_close_window: bool,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -93,6 +96,11 @@ async fn main() -> io::Result<()> {
             "WARNING: Git changes enabled. Any reachable peer can read diffs and create local commits in eligible Pi worktrees."
         );
     }
+    if args.enable_close_window {
+        eprintln!(
+            "WARNING: Close window is enabled. Any reachable peer can terminate eligible tmux windows and their running work."
+        );
+    }
     let listener = TcpListener::bind((args.bind.as_str(), args.port.get())).await?;
     println!("Bridge listening on {}", listener.local_addr()?);
     tokio::select! {
@@ -107,6 +115,7 @@ async fn main() -> io::Result<()> {
                 pi_new_session: args.enable_pi_new_session,
                 start_agent: args.enable_start_agent,
                 git_changes: args.enable_git_changes,
+                close_window: args.enable_close_window,
             },
             args.tmux_socket,
         ) => result,

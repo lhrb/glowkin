@@ -18,6 +18,7 @@ pub(crate) struct Capabilities {
     pub(crate) pi_new_session: bool,
     pub(crate) start_agent: bool,
     pub(crate) git_changes: bool,
+    pub(crate) close_window: bool,
 }
 
 pub(crate) async fn serve(

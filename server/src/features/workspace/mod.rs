@@ -125,6 +125,11 @@ pub(crate) enum ReadError {
     CaptureFailed,
 }
 
+pub(crate) enum CloseError {
+    Conflict,
+    Uncertain,
+}
+
 pub(crate) enum OpenError {
     Unavailable,
     Uncertain,

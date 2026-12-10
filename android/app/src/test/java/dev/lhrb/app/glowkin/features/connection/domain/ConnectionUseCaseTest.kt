@@ -177,6 +177,61 @@ class ConnectionUseCaseTest {
         assertNotNull(connection.state.startAgentTarget(anchor))
     }
 
+    @Test fun `list close requires an unambiguous verified Pi window in fresh enabled inventory`() {
+        val endpoint = Endpoint.parse("pc", 8787)
+        val session = SessionTarget("session", "generation")
+        val window = WorkspaceWindow("window", "agent", "pane", mode = WindowMode.PI)
+        val workspace = Workspace.Ready(session, "work", listOf(window))
+        val snapshot = Snapshot("bridge", workspace, closeWindowEnabled = true)
+        val state = ConnectionState(endpoint, ConnectionStatus.CONNECTED, snapshot)
+        assertEquals(CloseWindowTarget(endpoint, PaneTarget(session, "window", "pane"), "bridge"), state.closeWindowTarget(window))
+        assertNull(state.copy(stale = true).closeWindowTarget(window))
+        assertNull(state.copy(needsReconciliation = true).closeWindowTarget(window))
+        assertNull(state.copy(snapshot = snapshot.copy(closeWindowEnabled = false)).closeWindowTarget(window))
+        for (ineligible in listOf(window.copy(mode = WindowMode.UNKNOWN), window.copy(mode = WindowMode.TERMINAL), window.copy(paneId = null))) {
+            val changed = state.copy(snapshot = snapshot.copy(workspace = workspace.copy(windows = listOf(ineligible))))
+            assertNull(changed.closeWindowTarget(ineligible))
+        }
+        val duplicate = state.copy(snapshot = snapshot.copy(workspace = workspace.copy(windows = listOf(window, window))))
+        assertNull(duplicate.closeWindowTarget(window))
+    }
+
+    @Test fun `close blocks resubmission after applied or uncertain delivery until a newer inventory read`() {
+        val window = WorkspaceWindow("window", "agent", "pane", mode = WindowMode.PI)
+        val workspace = Workspace.Ready(SessionTarget("session", "generation"), "work", listOf(window))
+        val snapshot = Snapshot("bridge", workspace, closeWindowEnabled = true)
+        for (outcome in listOf(ChangeOutcome.APPLIED, ChangeOutcome.UNCERTAIN)) {
+            val transport = FakeTransport().apply { fetch = { snapshot } }
+            val connection = ConnectionUseCase(MemoryStore(Endpoint.parse("pc", 8787)), transport)
+            connection.connect()
+            val target = checkNotNull(connection.state.closeWindowTarget(window))
+            val started = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            transport.fetch = {
+                started.countDown()
+                check(release.await(5, TimeUnit.SECONDS))
+                snapshot
+            }
+            val oldRead = thread { connection.poll() }
+            try {
+                assertTrue(started.await(5, TimeUnit.SECONDS))
+                assertEquals(outcome, connection.closeWindow(target, { error("not a chat close") }) { outcome })
+            } finally {
+                release.countDown()
+                oldRead.join(5000)
+            }
+            assertFalse(oldRead.isAlive)
+            assertNull(connection.state.closeWindowTarget(window))
+            assertNull(connection.state.changeOutcome)
+            val mustNotSend: (CloseWindowTarget) -> ChangeOutcome = { error("must not close again") }
+            assertEquals(ChangeOutcome.RECONCILIATION_REQUIRED, connection.closeWindow(target, { false }, mustNotSend))
+            transport.fetch = { snapshot.copy(workspace = workspace.copy(windows = emptyList())) }
+            connection.poll()
+            assertFalse(connection.state.needsReconciliation)
+            assertEquals(ChangeOutcome.TARGET_UNAVAILABLE, connection.closeWindow(target, { false }, mustNotSend))
+        }
+    }
+
     @Test fun `transport failure after change invocation is uncertain and never replayed`() {
         val transport = FakeTransport()
         val connection = ConnectionUseCase(MemoryStore(Endpoint.parse("pc", 8787)), transport)

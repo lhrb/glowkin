@@ -60,6 +60,40 @@ class HttpSnapshotTransportTest {
         }
     }
 
+    @Test fun closeWindowUsesOptionalInstanceAndDoesNotReplayUncertainDelivery() {
+        val requests = mutableListOf<String>()
+        val statuses = listOf(503, 204, 409, 403, 400, 404, 405)
+        val outcomes = listOf(ChangeOutcome.UNCERTAIN, ChangeOutcome.APPLIED, ChangeOutcome.TARGET_UNAVAILABLE,
+            ChangeOutcome.REJECTED, ChangeOutcome.REJECTED, ChangeOutcome.REJECTED, ChangeOutcome.UNCERTAIN)
+        serve(statuses.map { it to "" }, requests, extraHeaders = { index ->
+            if (index == 0) "Retry-After: 0\r\n" else ""
+        }) { endpoint ->
+            val transport = transport(timeoutMillis = 1000)
+            for ((index, outcome) in outcomes.withIndex()) {
+                val instance = "original".takeIf { index > 0 }
+                assertEquals(outcome, transport.closeWindow(CloseWindowTarget(endpoint, target, "bridge", instance)))
+            }
+        }
+        assertEquals(statuses.size, requests.size)
+        for ((index, request) in requests.withIndex()) {
+            assertEquals("POST /v1/workspace/close-window HTTP/1.1", request.lineSequence().first())
+            val instance = ", \"instanceId\":\"original\"".takeIf { index > 0 }.orEmpty()
+            val expected = terminalTargetJson.dropLast(1) + """, "bridgeRevision":"bridge"$instance}"""
+            assertEquals(Json.parseToJsonElement(expected), Json.parseToJsonElement(request.substringAfter("\r\n\r\n")))
+        }
+    }
+
+    @Test fun snapshotReadsCloseWindowCapabilityAndDefaultsToFalse() {
+        val responses = listOf("", ",\"closeWindowEnabled\":false", ",\"closeWindowEnabled\":true")
+            .map { 200 to """{"protocolVersion":1,"revision":"r"$it}""" }
+        serve(responses) { endpoint ->
+            val transport = transport(timeoutMillis = 1000)
+            for (enabled in listOf(false, false, true)) {
+                assertEquals(enabled, transport.fetch(endpoint).closeWindowEnabled)
+            }
+        }
+    }
+
     @Test fun terminalReadChecksTheTargetAndPreservesBoundedPlainText() {
         val requests = mutableListOf<String>()
         val output = "π".repeat(32 * 1024 - 1) + " \n"

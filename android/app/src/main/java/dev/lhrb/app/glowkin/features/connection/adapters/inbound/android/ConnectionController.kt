@@ -133,6 +133,11 @@ internal data class PanePreview(
         return PiWorkspaceTarget(chosen.endpoint, chosen.target, chosen.revision, instance)
     }
 
+    fun closeWindowTarget(state: ConnectionState): CloseWindowTarget? {
+        val live = liveWorkspaceTarget(state) ?: return null
+        return state.closeWindowTarget(live.pane, live.instanceId)
+    }
+
     fun modelSettingsTarget(state: ConnectionState): PiWorkspaceTarget? =
         liveWorkspaceTarget(state)?.takeIf { chat?.snapshot?.inputEnabled == true }
 
@@ -304,6 +309,59 @@ internal class ConnectionController @Inject constructor(
                     if (foreground) display(connection.state)
                 }, (readyAfter - SystemClock.elapsedRealtime()).coerceAtLeast(0L))
             }
+        }
+    }
+
+    /** Main-thread entry point. Do not deliver a completion to an invalidated screen. */
+    fun closeWindow(target: CloseWindowTarget, onOutcome: (ChangeOutcome) -> Unit) {
+        val connection = useCase
+        val state = connection?.state
+        if (!foreground || !wanted || connection == null || state?.status != ConnectionStatus.CONNECTED) {
+            onOutcome(ChangeOutcome.NOT_CONNECTED)
+            return
+        }
+        val chosen = selection.takeIf { target.instanceId != null }
+        val rejection = when {
+            inputBusy || state.needsReconciliation -> ChangeOutcome.RECONCILIATION_REQUIRED
+            target.instanceId != null && (chosen == null || sessionActionsLocked(chosen) ||
+                preview.closeWindowTarget(state) != target) -> ChangeOutcome.TARGET_UNAVAILABLE
+            state.closeWindowTarget(target.pane, target.instanceId) != target -> ChangeOutcome.TARGET_UNAVAILABLE
+            else -> null
+        }
+        if (rejection != null) {
+            onOutcome(rejection)
+            return
+        }
+
+        val token = epoch
+        mutating = true
+        display(state)
+        worker.execute {
+            var attempted = false
+            var outcome = ChangeOutcome.RECONCILIATION_REQUIRED
+            // Queue behind inventory reads and revalidate the confirmed identity at dispatch.
+            readWhenIdle {
+                if (token == epoch) {
+                    outcome = connection.closeWindow(target, chatIsCurrent = { latest ->
+                        selection === chosen && preview.closeWindowTarget(latest) == target
+                    }) {
+                        when {
+                            token != epoch -> ChangeOutcome.NOT_CONNECTED
+                            chosen != null && selection !== chosen -> ChangeOutcome.TARGET_UNAVAILABLE
+                            else -> {
+                                attempted = true
+                                transport.closeWindow(it)
+                            }
+                        }
+                    }
+                }
+            }
+            main.post {
+                mutating = false
+                if (foreground) display(connection.state)
+                if (token == epoch && foreground) onOutcome(outcome)
+            }
+            if (attempted) refresh(token)
         }
     }
 

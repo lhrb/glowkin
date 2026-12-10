@@ -23,9 +23,9 @@ use tower::{Service, ServiceBuilder};
 
 use super::{Capabilities, domain::Snapshot};
 use crate::features::workspace::{
-    CHAT_REQUEST_LIMIT, ChatSnapshot, DraftText, GitError, GitTarget, InputError, LiteralText,
-    OpenError, PaneActivity, PaneInput, PaneInputCommand, PaneKey, PaneMode, PaneTarget,
-    PiChatError, PiCommandInvocation, PiHistoryNavigation, PiInstanceId, PiModelChange,
+    CHAT_REQUEST_LIMIT, ChatSnapshot, CloseError, DraftText, GitError, GitTarget, InputError,
+    LiteralText, OpenError, PaneActivity, PaneInput, PaneInputCommand, PaneKey, PaneMode,
+    PaneTarget, PiChatError, PiCommandInvocation, PiHistoryNavigation, PiInstanceId, PiModelChange,
     PiModelUpdate, ReadError, StopRevision, Target, Tmux, UnreadToken, Workspace, edit_pi_draft,
     list_pi_commands, list_pi_history, navigate_pi_history, new_pi_session, pi_model_settings,
     read_pi_chat, run_pi_command, send_pi_draft, stop_pi_run, stream_pi_draft,
@@ -34,6 +34,7 @@ use crate::features::workspace::{
 const SNAPSHOT_PATH: &str = "/v1/connection/snapshot";
 const START_AGENT_PATH: &str = "/v1/workspace/start-agent";
 const OPEN_PATH: &str = "/v1/workspace/open-shell";
+const CLOSE_WINDOW_PATH: &str = "/v1/workspace/close-window";
 const READ_PATH: &str = "/v1/workspace/read-pane";
 const SEND_INPUT_PATH: &str = "/v1/workspace/send-input";
 const READ_PI_CHAT_PATH: &str = "/v1/workspace/read-pi-chat";
@@ -96,6 +97,7 @@ fn router(state: BridgeState) -> Router {
         )
         .route(START_AGENT_PATH, post(start_agent))
         .route(OPEN_PATH, post(open_shell))
+        .route(CLOSE_WINDOW_PATH, post(close_window))
         .route(READ_PATH, post(read_pane_response))
         .route(SEND_INPUT_PATH, post(send_input))
         .route(READ_PI_CHAT_PATH, post(read_chat_response))
@@ -152,7 +154,8 @@ pub(super) async fn serve(listener: TcpListener, state: BridgeState) -> io::Resu
 async fn wire_contract(request: Request, next: Next) -> Response {
     let no_store = matches!(
         request.uri().path(),
-        READ_PI_CHAT_PATH
+        CLOSE_WINDOW_PATH
+            | READ_PI_CHAT_PATH
             | ACK_PI_UNREAD_PATH
             | EDIT_PI_DRAFT_PATH
             | SEND_PI_DRAFT_PATH
@@ -350,12 +353,19 @@ fn encode_snapshot(
             }
         }
     }
-    // Omission means disabled; advertising terminal input cannot displace inventory.
-    if capabilities.terminal_input {
-        body["terminalInputEnabled"] = json!(true);
-        let advertised = body.to_string();
-        if advertised.len() <= SNAPSHOT_BODY_LIMIT {
-            encoded = advertised;
+    // Later opt-ins cannot displace inventory or earlier advertisements.
+    for (enabled, field) in [
+        (capabilities.terminal_input, "terminalInputEnabled"),
+        (capabilities.close_window, "closeWindowEnabled"),
+    ] {
+        if enabled {
+            body[field] = json!(true);
+            let advertised = body.to_string();
+            if advertised.len() <= SNAPSHOT_BODY_LIMIT {
+                encoded = advertised;
+            } else {
+                body.as_object_mut().unwrap().remove(field);
+            }
         }
     }
     encoded
@@ -405,6 +415,18 @@ struct PaneRequest {
     generation: String,
     window_id: String,
     pane_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CloseWindowRequest {
+    session_id: String,
+    generation: String,
+    window_id: String,
+    pane_id: String,
+    bridge_revision: String,
+    #[serde(default, deserialize_with = "present_string")]
+    instance_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -566,6 +588,40 @@ async fn open_shell(State(state): State<Arc<BridgeState>>, request: Request) -> 
         Err(OpenError::Unavailable) => StatusCode::CONFLICT,
         Err(OpenError::Uncertain) => StatusCode::SERVICE_UNAVAILABLE,
     }
+}
+
+async fn close_window(State(state): State<Arc<BridgeState>>, request: Request) -> StatusCode {
+    if !state.capabilities.close_window {
+        return StatusCode::FORBIDDEN;
+    }
+    let result = async {
+        let body = read_json_body(request, TARGET_BODY_LIMIT).await?;
+        let request: CloseWindowRequest = parse_object(&body).ok_or(StatusCode::BAD_REQUEST)?;
+        let target = pane_target(
+            &request.session_id,
+            &request.generation,
+            &request.window_id,
+            &request.pane_id,
+        )
+        .ok_or(StatusCode::BAD_REQUEST)?;
+        let instance = match request.instance_id.as_deref() {
+            Some(id) => Some(PiInstanceId::new(id).ok_or(StatusCode::BAD_REQUEST)?),
+            None => None,
+        };
+        if request.bridge_revision != state.snapshot.revision {
+            return Err(StatusCode::CONFLICT);
+        }
+        state
+            .tmux
+            .close_window(target, instance)
+            .await
+            .map_err(|error| match error {
+                CloseError::Conflict => StatusCode::CONFLICT,
+                CloseError::Uncertain => StatusCode::SERVICE_UNAVAILABLE,
+            })
+    }
+    .await;
+    result.map_or_else(|status| status, |()| StatusCode::NO_CONTENT)
 }
 
 async fn start_agent(State(state): State<Arc<BridgeState>>, request: Request) -> StatusCode {
@@ -1409,6 +1465,31 @@ mod tests {
         let baseline = encode_snapshot(&snapshot, &disabled, &full);
         assert_eq!(baseline.len(), SNAPSHOT_BODY_LIMIT);
         assert_eq!(encode_snapshot(&snapshot, &enabled, &full), baseline);
+    }
+
+    #[tokio::test]
+    async fn close_window_requires_opt_in_and_current_strict_target() {
+        let identity = format!(r#"{{{IDENTITY},"bridgeRevision":"old"}}"#);
+        let null_instance =
+            format!(r#"{{{IDENTITY},"bridgeRevision":"{INSTANCE}","instanceId":null}}"#);
+        for (close_window, body, expected) in [
+            (false, identity.as_str(), StatusCode::FORBIDDEN),
+            (true, identity.as_str(), StatusCode::CONFLICT),
+            (true, null_instance.as_str(), StatusCode::BAD_REQUEST),
+        ] {
+            let mut app = router(BridgeState::new(
+                Snapshot {
+                    revision: INSTANCE.into(),
+                },
+                Tmux::new(None),
+                Capabilities {
+                    close_window,
+                    ..Capabilities::default()
+                },
+            ));
+            let request = command_post(CLOSE_WINDOW_PATH, body, "application/json");
+            assert_eq!(app.call(request).await.unwrap().status(), expected);
+        }
     }
 
     #[tokio::test]

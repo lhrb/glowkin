@@ -18,9 +18,9 @@ use tokio::{
 };
 
 use super::{
-    Folder, InputError, LiteralText, OpenError, PaneActivity, PaneInput, PaneInputCommand, PaneKey,
-    PaneMode, PaneTarget, PiChatError, PiInstanceId, ReadError, Session, Target, UnreadToken,
-    Window, Workspace, read_pi_chat,
+    CloseError, Folder, InputError, LiteralText, OpenError, PaneActivity, PaneInput,
+    PaneInputCommand, PaneKey, PaneMode, PaneTarget, PiChatError, PiInstanceId, ReadError, Session,
+    Target, UnreadToken, Window, Workspace, read_pi_chat,
 };
 
 const DEADLINE: Duration = Duration::from_secs(2);
@@ -215,6 +215,68 @@ impl Tmux {
             Err(OpenError::Unavailable)
         } else {
             Err(OpenError::Uncertain)
+        }
+    }
+
+    pub(crate) async fn close_window(
+        &self,
+        target: PaneTarget,
+        instance: Option<PiInstanceId<'_>>,
+    ) -> Result<(), CloseError> {
+        let (window, _, mut guard) = pane_window_selection(&target);
+        // Fail closed on tmux versions without scoped option loops (before 3.8).
+        let scoped_options = "#{==:#{O/gs:#{?#{==:#{option_name},base-index},1,}},1}";
+        let close_hooks = no_close_hooks(
+            "command-error|window-unlinked|window-closed|window-unzoomed|window-layout-changed|\
+             window-resized|pane-resized|pane-focus-in|pane-focus-out|pane-mode-changed|\
+             pane-mode-exited|pane-exited|marked-pane-changed",
+        );
+        let switch_hooks = no_close_hooks("session-window-changed");
+        let session_hooks =
+            no_close_hooks("session-closed|client-session-changed|client-detached|client-closed");
+        let last_window = "#{==:#{session_windows},1}";
+        for check in [
+            scoped_options.to_owned(),
+            close_hooks,
+            format!(
+                "#{{?{last_window},{session_hooks},#{{||:#{{==:#{{window_active}},0}},{switch_hooks}}}}}"
+            ),
+        ] {
+            guard = format!("#{{&&:{guard},{check}}}");
+        }
+        // Never close a plain terminal or accept an inherited registration. Chat also
+        // binds to the original Pi instance, not a replacement in the same window.
+        let marker = "#{O/p:#{?#{==:#{option_name},@glowkin-chat},#{option_value},}}";
+        let registered = match instance {
+            Some(instance) => format!("#{{==:{marker},active:{}}}", instance.as_str()),
+            None => format!("#{{m/r:^active:{}$,{marker}}}", "[0-9a-f]".repeat(32)),
+        };
+        guard = format!("#{{&&:{guard},#{{&&:#{{==:#{{pane_dead}},0}},{registered}}}}}");
+        // The guard and fixed kill run in one queue. list-commands still works
+        // after the last window destroys the session and has no after hook.
+        let script = format!(
+            "if-shell -F -t '{window}' '{guard}' {{ \
+                kill-window -t '{window}'; list-commands -F closed kill-window \
+            }} {{ list-commands -F stale kill-window }}\n"
+        );
+        let out = self
+            .run_tmux(&["source-file", "-"], Some(script.as_bytes()))
+            .await
+            .map_err(|_| CloseError::Uncertain)?;
+        match (
+            out.status.success(),
+            out.stdout.as_slice(),
+            out.stderr.as_slice(),
+        ) {
+            (true, b"closed\n", b"") => Ok(()),
+            (true, b"stale\n", b"") => Err(CloseError::Conflict),
+            (false, b"", error)
+                if no_server(&String::from_utf8_lossy(error))
+                    && !error.trim_ascii_end().ends_with(b" (Permission denied)") =>
+            {
+                Err(CloseError::Conflict)
+            }
+            _ => Err(CloseError::Uncertain),
         }
     }
 
@@ -582,6 +644,17 @@ fn pi_launcher() -> Option<PathBuf> {
             // SAFETY: name is a live NUL-terminated pathname for this call.
             path.is_file() && unsafe { libc::access(name.as_ptr(), libc::X_OK) } == 0
         })
+}
+
+fn no_close_hooks(names: &str) -> String {
+    // Check scopes separately so an empty local option cannot hide a configured
+    // hook in another scope. Include other windows because focus and size can change.
+    let configured = format!(
+        "#{{?#{{&&:#{{m/r:^({names})$,#{{option_name}}}},#{{!=:#{{option_value}},}}}},1,}}"
+    );
+    format!(
+        "#{{==:#{{O/gs:{configured}}}#{{O/gw:{configured}}}#{{O/s:{configured}}}#{{W:#{{O/w:{configured}}}#{{P:#{{O/p:{configured}}}}}}},}}"
+    )
 }
 
 fn pane_read_selection(target: &PaneTarget) -> (String, String, String) {

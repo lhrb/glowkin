@@ -1,6 +1,12 @@
 package dev.lhrb.app.glowkin
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -17,6 +23,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -33,6 +40,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -44,7 +52,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -52,6 +62,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import dev.lhrb.app.glowkin.features.connection.domain.ChangeOutcome
+import dev.lhrb.app.glowkin.features.connection.domain.CloseWindowTarget
 import dev.lhrb.app.glowkin.features.connection.domain.ConnectionState
 import dev.lhrb.app.glowkin.features.connection.domain.PaneActivity
 import dev.lhrb.app.glowkin.features.connection.domain.PaneTarget
@@ -111,6 +122,7 @@ internal fun AgentList(
     onSelectPane: (WorkspaceWindow, PaneTarget) -> Unit,
     onStartAgent: (WorkspaceWindow) -> Unit,
     modifier: Modifier = Modifier,
+    onCloseWindow: ((CloseWindowTarget, String) -> Unit)? = null,
 ) {
     val workspace = state.snapshot?.workspace as? Workspace.Ready
     val windows = workspace?.windows.orEmpty()
@@ -118,6 +130,21 @@ internal fun AgentList(
     // A malformed snapshot can repeat IDs. Keep every standalone row with positional keys in that case.
     val rowKey: ((WorkspaceWindow) -> String)? = remember(windows) {
         if (windows.distinctBy { it.id }.size == windows.size) ({ "window:${it.id}" }) else null
+    }
+    var revealed by remember { mutableStateOf<CloseWindowTarget?>(null) }
+    val windowRow: @Composable (WorkspaceWindow) -> Unit = { window ->
+        val close = state.closeWindowTarget(window)?.takeIf { !mutating && onCloseWindow != null }
+        val isRevealed = close != null && revealed == close
+        SwipeCloseRow(
+            revealed = isRevealed,
+            onReveal = close?.let { target -> { show -> revealed = if (show) target else null } },
+            onClose = close?.let { target -> { revealed = null; onCloseWindow?.invoke(target, window.name) } },
+        ) { closeAction ->
+            AgentWindowRow(window, state, { selected, target ->
+                revealed = null
+                onSelectPane(selected, target)
+            }, isRevealed, closeAction)
+        }
     }
     LazyColumn(
         state = listState,
@@ -137,14 +164,12 @@ internal fun AgentList(
                         )
                     }
                 }
-                items(section.windows, key = rowKey) { window ->
-                    AgentWindowRow(window, state, onSelectPane)
-                }
+                items(section.windows, key = rowKey) { window -> windowRow(window) }
             } else {
                 item(key = section.key) {
                     // Folder keys are snapshot-local. Anchor disclosure to the session and group's first window.
                     key(state.snapshot?.revision, workspace?.target, section.windows.first().id) {
-                        FolderCard(label, section.windows, state, onSelectPane, onStartAgent, mutating)
+                        FolderCard(label, section.windows, state, windowRow, onStartAgent, mutating)
                     }
                 }
             }
@@ -205,7 +230,7 @@ private fun FolderCard(
     label: String,
     windows: List<WorkspaceWindow>,
     state: ConnectionState,
-    onSelectPane: (WorkspaceWindow, PaneTarget) -> Unit,
+    windowRow: @Composable (WorkspaceWindow) -> Unit,
     onStartAgent: (WorkspaceWindow) -> Unit,
     mutating: Boolean,
 ) {
@@ -248,7 +273,7 @@ private fun FolderCard(
         if (expanded) {
             for (window in windows) {
                 HorizontalDivider(Modifier.padding(horizontal = 12.dp), color = MaterialTheme.colorScheme.outlineVariant)
-                AgentWindowRow(window, state, onSelectPane)
+                windowRow(window)
             }
         }
         if (expanded && isProject && state.snapshot?.startAgentEnabled == true) {
@@ -272,10 +297,51 @@ private fun FolderCard(
 }
 
 @Composable
+private fun SwipeCloseRow(
+    revealed: Boolean,
+    onReveal: ((Boolean) -> Unit)?,
+    onClose: (() -> Unit)?,
+    content: @Composable (CustomAccessibilityAction?) -> Unit,
+) {
+    var travel by remember { mutableFloatStateOf(0f) }
+    val threshold = with(LocalDensity.current) { 40.dp.toPx() }
+    val dragState = rememberDraggableState { travel += it }
+    Row(
+        Modifier.fillMaxWidth().draggable(
+            dragState, Orientation.Horizontal, enabled = onReveal != null,
+            reverseDirection = LocalLayoutDirection.current == LayoutDirection.Rtl,
+            onDragStarted = { travel = 0f },
+            onDragStopped = {
+                if (travel <= -threshold) onReveal?.invoke(true)
+                if (travel >= threshold) onReveal?.invoke(false)
+            },
+        ),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.weight(1f)) {
+            content(onClose?.takeUnless { revealed }?.let { CustomAccessibilityAction("Close window…") { it(); true } })
+        }
+        AnimatedVisibility(visible = revealed, enter = expandHorizontally(), exit = shrinkHorizontally()) {
+            TextButton(
+                onClick = { if (revealed) onClose?.invoke() },
+                enabled = revealed && onClose != null,
+                modifier = Modifier.heightIn(min = 48.dp).padding(end = 4.dp),
+                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+            ) {
+                Icon(painterResource(R.drawable.ic_close), contentDescription = null, modifier = Modifier.size(18.dp))
+                Text("Close window…", modifier = Modifier.padding(start = 4.dp))
+            }
+        }
+    }
+}
+
+@Composable
 private fun AgentWindowRow(
     window: WorkspaceWindow,
     state: ConnectionState,
     onSelectPane: (WorkspaceWindow, PaneTarget) -> Unit,
+    closeRevealed: Boolean,
+    closeAction: CustomAccessibilityAction?,
 ) {
     val terminal = window.mode == WindowMode.TERMINAL
     val target = if (terminal) state.paneTarget(window) else state.chatTarget(window)
@@ -297,7 +363,7 @@ private fun AgentWindowRow(
         }
     }
     val statusColor = if (target != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-    val stackStatus = LocalDensity.current.fontScale > 1.2f
+    val stackStatus = closeRevealed || LocalDensity.current.fontScale > 1.2f
     val openLabel = when (window.mode) {
         WindowMode.TERMINAL -> "Open terminal"
         WindowMode.PI -> "Open Pi chat"
@@ -306,9 +372,12 @@ private fun AgentWindowRow(
     val action = if (target == null) Modifier else Modifier.clickable(role = Role.Button, onClickLabel = openLabel) {
         onSelectPane(window, target)
     }
-    val unreadStatus = if (unread) Modifier.semantics(mergeDescendants = true) { stateDescription = "Unread" } else Modifier
+    val rowSemantics = Modifier.semantics(mergeDescendants = true) {
+        if (unread) stateDescription = "Unread"
+        if (closeAction != null) customActions = listOf(closeAction)
+    }
     Column(
-        Modifier.fillMaxWidth().then(action).then(unreadStatus)
+        Modifier.fillMaxWidth().then(action).then(rowSemantics)
             .heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.Center,
     ) {

@@ -2,7 +2,7 @@
 set -eu
 
 usage() {
-    printf 'Usage: %s [--bind ADDRESS] [--enable-terminal-input]\nDefault bind: 127.0.0.1. Use only on a trusted network; the bridge has no authentication.\n' "$0"
+    printf 'Usage: %s [--bind ADDRESS] [--enable-terminal-input] [--enable-close-window]\nDefault bind: 127.0.0.1. Use only on a trusted network; the bridge has no authentication.\n' "$0"
 }
 
 if [ "$#" -eq 1 ]; then
@@ -12,6 +12,7 @@ fi
 bad_args() { usage >&2; exit 2; }
 bind=
 terminal_input=
+close_window=
 while [ "$#" -gt 0 ]; do
     case $1 in
         --bind)
@@ -21,12 +22,14 @@ while [ "$#" -gt 0 ]; do
             shift ;;
         --bind=?*) [ -z "$bind" ] || bad_args; bind=${1#--bind=} ;;
         --enable-terminal-input) [ -z "$terminal_input" ] || bad_args; terminal_input=$1 ;;
+        --enable-close-window) [ -z "$close_window" ] || bad_args; close_window=$1 ;;
         *) bad_args ;;
     esac
     shift
 done
 set --
 if [ -n "$terminal_input" ]; then set -- "$terminal_input"; fi
+if [ -n "$close_window" ]; then set -- "$@" "$close_window"; fi
 
 server_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 
@@ -39,4 +42,5 @@ exec cargo run --release --locked --manifest-path "$server_dir/Cargo.toml" -- \
     --enable-pi-commands \
     --enable-pi-new-session \
     --enable-git-changes \
+    --enable-close-window \
     --enable-pi-history "$@"

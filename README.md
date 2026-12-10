@@ -31,6 +31,12 @@ A pane stays under **Terminals** while it runs a foreground program such as a de
 
 If you start Pi in the pane and the bridge verifies its chat registration, Android moves the window into the agent list and opens chat in place of Terminal. See the [API contract](docs/workspace-pane-mode-api.md#terminal-v1).
 
+## Close an agent window from Android
+
+Use tmux 3.8 or newer and start the updated bridge with `--enable-close-window`, for example `./server/run-server.sh --bind 192.168.178.20 --enable-close-window`. Only enable it on a trusted network: any peer that can reach the bridge can close eligible tmux windows.
+
+In chat, tap **⋮ → Close window…**. In the agent list, swipe a verified Pi row left to reveal the same action. Confirm to stop Pi and close its terminal. The bridge refuses stale targets, split windows, and closes that could trigger configured tmux hooks.
+
 ## Run Pi prompts and skills from Android
 
 Use the updated `pi-chat` extension. `run-server.sh` enables Pi commands and the required pane input.
