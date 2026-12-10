@@ -130,14 +130,11 @@ internal fun AgentList(
             if (section.terminal || label == null) {
                 if (section.terminal) {
                     item(key = section.key) {
-                        Column(Modifier.padding(start = 12.dp, top = 16.dp, bottom = 4.dp)) {
-                            Text(TerminalsHeading, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
-                            Text(
-                                "Terminal view is not yet available.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
+                        Text(
+                            TerminalsHeading,
+                            Modifier.padding(start = 12.dp, top = 16.dp, bottom = 4.dp).semantics { heading() },
+                            style = MaterialTheme.typography.titleMedium,
+                        )
                     }
                 }
                 items(section.windows, key = rowKey) { window ->
@@ -290,8 +287,7 @@ private fun AgentWindowRow(
     onSelectPane: (WorkspaceWindow, PaneTarget) -> Unit,
 ) {
     val terminal = window.mode == WindowMode.TERMINAL
-    val chatTarget = state.chatTarget(window)
-    val target = if (terminal) state.paneTarget(window) else chatTarget
+    val target = if (terminal) state.paneTarget(window) else state.chatTarget(window)
     val unread = window.unread && !state.stale
     val activity = window.activity.takeIf { target != null }
     val status = when (activity) {
@@ -311,9 +307,13 @@ private fun AgentWindowRow(
     }
     val statusColor = if (target != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
     val stackStatus = LocalDensity.current.fontScale > 1.2f
-    val chatLabel = if (window.mode == WindowMode.PI) "Open Pi chat" else "Check for Pi chat"
-    val action = if (chatTarget == null) Modifier else Modifier.clickable(role = Role.Button, onClickLabel = chatLabel) {
-        onSelectPane(window, chatTarget)
+    val openLabel = when (window.mode) {
+        WindowMode.TERMINAL -> "Open terminal"
+        WindowMode.PI -> "Open Pi chat"
+        WindowMode.UNKNOWN -> "Check for Pi chat"
+    }
+    val action = if (target == null) Modifier else Modifier.clickable(role = Role.Button, onClickLabel = openLabel) {
+        onSelectPane(window, target)
     }
     val unreadStatus = if (unread) Modifier.semantics(mergeDescendants = true) { stateDescription = "Unread" } else Modifier
     Column(

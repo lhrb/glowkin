@@ -15,7 +15,7 @@ import javax.inject.Inject
 
 private val UnreadToken = Regex("[0-9a-f]{64}")
 
-// Snapshot, chat, and draft operations share one HTTP client per ViewModel.
+// Bridge operations share one HTTP client per ViewModel.
 @ViewModelScoped
 internal class HttpSnapshotTransport @Inject constructor(private val http: BridgeHttp) : SnapshotTransportPort {
     private val api = http.api
@@ -34,6 +34,34 @@ internal class HttpSnapshotTransport @Inject constructor(private val http: Bridg
     } catch (_: IOException) {
         throw ConnectionFailure(ConnectionError.UNREACHABLE)
     }
+
+    fun readTerminal(endpoint: Endpoint, target: PaneTarget): TerminalRead = try {
+        runBlocking {
+            val response = api.readTerminal(endpoint.workspaceUrl("read-pane"), target.request(null)).discardError()
+            when (response.code()) {
+                200 -> TerminalRead.Output(response.body() ?: invalidProtocol())
+                423 -> TerminalRead.PiDetected
+                409 -> TerminalRead.TargetUnavailable
+                else -> TerminalRead.Unavailable
+            }
+        }
+    } catch (_: IOException) {
+        TerminalRead.Unavailable
+    }
+
+    fun sendTerminalCommand(endpoint: Endpoint, target: PaneTarget, text: String): ChangeOutcome =
+        sendTerminalInput(endpoint, target, TerminalInputDto(command = text))
+
+    fun sendTerminalKey(endpoint: Endpoint, target: PaneTarget, key: TerminalInputKey): ChangeOutcome =
+        sendTerminalInput(endpoint, target, TerminalInputDto(key = key.name.lowercase()))
+
+    private fun sendTerminalInput(endpoint: Endpoint, target: PaneTarget, input: TerminalInputDto): ChangeOutcome =
+        when (mutate { api.sendTerminalInput(endpoint.workspaceUrl("send-input"), target.request(null).copy(input = input)) }?.code()) {
+            204 -> ChangeOutcome.APPLIED
+            409 -> ChangeOutcome.TARGET_UNAVAILABLE
+            in 400..499 -> ChangeOutcome.REJECTED
+            else -> ChangeOutcome.UNCERTAIN
+        }
 
     fun readPiChat(endpoint: Endpoint, target: PaneTarget, instanceId: String?, opening: Boolean = false): PiChatRead = try {
         runBlocking {

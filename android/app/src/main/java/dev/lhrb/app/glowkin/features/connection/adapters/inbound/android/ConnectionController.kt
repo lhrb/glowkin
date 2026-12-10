@@ -26,12 +26,24 @@ internal class PaneSelection(
     val opening: Boolean = false, // Only an explicit row tap can acknowledge unread.
     val sessionChange: PiNewSessionTransition = PiNewSessionTransition(),
     val reopenRead: Boolean = false,
+    val terminal: Boolean = false,
 ) {
+    var terminalRead: TerminalRead? = null // Worker only. Pi detection stays sticky across foreground epochs.
     var readStarted = false // Worker only; a poll already in progress may read first.
     @Volatile var route = route // Written by the network lease holder.
 
     fun matches(state: ConnectionState): Boolean =
         state.endpoint == endpoint && state.snapshot?.revision == revision && state.canRead(target)
+
+    fun freshMode(state: ConnectionState): WindowMode? {
+        if (!matches(state) || state.needsReconciliation) return null
+        val workspace = state.snapshot?.workspace as? Workspace.Ready ?: return null
+        return workspace.windows.singleOrNull { it.id == target.windowId && it.paneId == target.paneId }?.mode
+    }
+
+    fun allowsTerminalInput(state: ConnectionState): Boolean =
+        terminal && state.snapshot?.terminalInputEnabled == true &&
+            freshMode(state)?.let { it != WindowMode.PI } == true
 
     fun confirmsCommandRoute(state: ConnectionState, instance: String): Boolean {
         val chat = route as? PiPaneRoute.Chat ?: return false
@@ -59,6 +71,21 @@ internal class PaneSelection(
         // During the marker gap, only another explicit tap may read without an instance binding.
         !reopenRead || it.instanceId != null || explicitReopen
     }
+
+    companion object {
+        fun forOpen(shown: ConnectionState, current: ConnectionState, target: PaneTarget): PaneSelection? {
+            val endpoint = shown.endpoint ?: return null
+            val revision = shown.snapshot?.revision ?: return null
+            val workspace = shown.snapshot.workspace as? Workspace.Ready ?: return null
+            val window = workspace.windows.singleOrNull { it.id == target.windowId && it.paneId == target.paneId }
+                ?: return null
+            val terminal = window.mode == WindowMode.TERMINAL
+            val chosen = PaneSelection(endpoint, target, revision, opening = !terminal, terminal = terminal)
+            if (chosen.freshMode(shown) == null) return null
+            val latest = chosen.freshMode(current) ?: return null
+            return chosen.takeIf { terminal == (latest == WindowMode.TERMINAL) }
+        }
+    }
 }
 
 // Main-owned. Survives foreground epochs, independent of the old chat read or inventory.
@@ -85,6 +112,7 @@ internal data class PanePreview(
     val history: PiHistory? = null,
     val modelPicker: PiModelPickerView? = null,
     val settingModel: Boolean = false,
+    val terminal: TerminalPane? = null,
 ) {
     val sessionActionsLocked: Boolean get() = requestingSession || newSessionOutcome?.requiresReopen == true
 
@@ -280,10 +308,9 @@ internal class ConnectionController @Inject constructor(
     }
 
     fun selectPane(shown: ConnectionState, target: PaneTarget): Boolean {
-        val endpoint = shown.endpoint ?: return false
-        val revision = shown.snapshot?.revision ?: return false
-        val chosen = PaneSelection(endpoint, target, revision, opening = true)
         if (newSessionRequest != null) return false
+        val current = useCase?.state ?: return false
+        val chosen = PaneSelection.forOpen(shown, current, target) ?: return false
         return openPane(shown, chosen)
     }
 
@@ -304,11 +331,15 @@ internal class ConnectionController @Inject constructor(
         history = null
         modelPicker = null
         selection = chosen
-        preview = PanePreview(chosen, chosen.route)
+        preview = if (chosen.terminal) PanePreview(selection = chosen, terminal = TerminalPane())
+        else PanePreview(chosen, chosen.route)
         render(shown, null, mutating, preview)
         worker.execute {
             readWhenIdle {
-                if (!chosen.readStarted) readPreview(token, useCase!!.state, chosen, explicitReopen = chosen.reopenRead)
+                val state = useCase!!.state
+                if (chosen.terminal) {
+                    if (chosen.terminalRead == null) readTerminal(token, state, chosen)
+                } else if (!chosen.readStarted) readPreview(token, state, chosen, explicitReopen = chosen.reopenRead)
             }
             if (chosen.reopenRead) main.post {
                 if (chosen.sessionChange.reopenStatus == PiChatReopen.READING) {
@@ -956,6 +987,7 @@ internal class ConnectionController @Inject constructor(
         if (forgetPane) clearPane() else {
             stopDraftFeed()
             selection = selection?.let {
+                if (it.terminal) return@let it
                 it.sync.disconnect()
                 val route = when (val previous = it.route) {
                     is PiPaneRoute.Chat -> previous.copy(pause = PiChatPause.UNAVAILABLE)
@@ -965,7 +997,9 @@ internal class ConnectionController @Inject constructor(
                 PaneSelection(it.endpoint, it.target, it.revision, route, it.sync,
                     sessionChange = it.sessionChange, reopenRead = it.reopenRead)
             }
-            preview = PanePreview(selection, selection?.route, selection?.sync?.view, commands = preview.commands)
+            val terminal = preview.terminal
+            preview = if (terminal != null) preview.copy(terminal = terminal.afterRead(TerminalRead.Unavailable))
+            else PanePreview(selection, selection?.route, selection?.sync?.view, commands = preview.commands)
         }
         useCase?.let {
             it.disconnect() // No I/O; invalidates even a currently blocked HTTP response.
@@ -1000,8 +1034,91 @@ internal class ConnectionController @Inject constructor(
         // The worker is serial, so no newer request can be invalidated here.
         if (token != epoch) connection.disconnect()
         publish(token)
-        selection?.let { readPreview(token, connection.state, it) }
+        selection?.let {
+            if (it.terminal) readTerminal(token, connection.state, it)
+            else readPreview(token, connection.state, it)
+        }
         modelPicker?.let { readModelPicker(token, it) }
+    }
+
+    // Runs with the network lease. Publish Pi detection before any subsequent terminal write can run.
+    private fun readTerminal(token: Long, state: ConnectionState, chosen: PaneSelection) {
+        if (token != epoch || selection !== chosen) return
+        val mode = chosen.freshMode(state)
+        val read = when {
+            mode == WindowMode.PI || chosen.terminalRead == TerminalRead.PiDetected -> TerminalRead.PiDetected
+            mode != null -> transport.readTerminal(chosen.endpoint, chosen.target)
+            state.status == ConnectionStatus.CONNECTED && !state.stale && !state.needsReconciliation -> TerminalRead.TargetUnavailable
+            else -> TerminalRead.Unavailable
+        }
+        chosen.terminalRead = read
+        main.post {
+            if (token != epoch || !foreground || selection !== chosen) return@post
+            val latest = useCase!!.state
+            val terminal = preview.terminal ?: return@post
+            if (chosen.freshMode(latest) == WindowMode.PI) {
+                // Replace the raw route permanently, even if the structured open fails.
+                val chat = PaneSelection(chosen.endpoint, chosen.target, chosen.revision, opening = true)
+                if (openPane(latest, chat)) return@post
+            }
+            preview = preview.copy(terminal = terminal.afterRead(read))
+            display(latest)
+        }
+    }
+
+    fun editTerminalDraft(chosen: PaneSelection, text: String) {
+        val state = useCase?.state ?: return
+        val terminal = liveTerminal(chosen, state) ?: return
+        preview = preview.copy(terminal = terminal.copy(draft = text))
+        display(state)
+    }
+
+    fun submitTerminal(chosen: PaneSelection) {
+        val text = preview.terminal?.draft?.takeIf { it.isNotEmpty() && terminalCommandError(it) == null } ?: return
+        sendTerminal(chosen, command = true) { transport.sendTerminalCommand(chosen.endpoint, chosen.target, text) }
+    }
+
+    fun sendTerminalKey(chosen: PaneSelection, key: TerminalInputKey) {
+        if (key == TerminalInputKey.ENTER && preview.terminal?.draft?.isNotEmpty() == true) return
+        sendTerminal(chosen, command = false) { transport.sendTerminalKey(chosen.endpoint, chosen.target, key) }
+    }
+
+    private fun liveTerminal(chosen: PaneSelection, state: ConnectionState): TerminalPane? = preview.terminal?.takeIf {
+        foreground && wanted && selection === chosen && !inputBusy && chosen.allowsTerminalInput(state) &&
+            it.status == TerminalStatus.LIVE
+    }
+
+    private fun sendTerminal(chosen: PaneSelection, command: Boolean, send: () -> ChangeOutcome) {
+        val connection = useCase ?: return
+        val terminal = liveTerminal(chosen, connection.state) ?: return
+        if (!network.tryAcquire()) {
+            preview = preview.copy(terminal = terminal.copy(sendOutcome = ChangeOutcome.RECONCILIATION_REQUIRED))
+            display(connection.state)
+            return
+        }
+        val token = epoch
+        mutating = true
+        preview = preview.copy(terminal = terminal.copy(status = TerminalStatus.REFRESHING, sendOutcome = null))
+        display(connection.state)
+        worker.execute {
+            val outcome = try {
+                if (token == epoch && selection === chosen && chosen.allowsTerminalInput(connection.state) &&
+                    chosen.terminalRead is TerminalRead.Output) {
+                    chosen.terminalRead = null
+                    connection.attemptChange(send)
+                } else ChangeOutcome.TARGET_UNAVAILABLE
+            } finally {
+                network.release()
+            }
+            main.post {
+                mutating = false
+                if (selection === chosen) {
+                    preview = preview.copy(terminal = preview.terminal?.afterSend(outcome, command))
+                }
+                if (foreground) display(connection.state)
+                if (token == epoch && selection === chosen) worker.execute { refresh(token) }
+            }
+        }
     }
 
     private fun readPreview(token: Long, state: ConnectionState, chosen: PaneSelection, explicitReopen: Boolean = false): PiChatRead? {
@@ -1129,7 +1246,7 @@ internal class ConnectionController @Inject constructor(
 
     private fun display(state: ConnectionState, error: String? = null) {
         val chosen = selection
-        if (chosen != null) {
+        if (chosen != null && !chosen.terminal) {
             val chat = preview.chat
             val unavailable = !chosen.matches(state) || state.needsReconciliation
             if (unavailable || chat?.pause != null || chat?.snapshot == null) preview.commands?.invalidateRoute()

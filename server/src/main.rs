@@ -21,9 +21,12 @@ struct Args {
     /// Connect to this tmux socket instead of the default socket.
     #[arg(long, value_name = "PATH")]
     tmux_socket: Option<PathBuf>,
-    /// Allow reachable peers to type into eligible panes.
+    /// Allow reachable peers to control eligible Pi chats.
     #[arg(long)]
     enable_pane_input: bool,
+    /// Allow reachable peers to send raw input into eligible tmux panes.
+    #[arg(long)]
+    enable_terminal_input: bool,
     /// Allow reachable peers to list and run Pi prompts and skills (requires pane input).
     #[arg(long)]
     enable_pi_commands: bool,
@@ -51,7 +54,13 @@ async fn main() -> io::Result<()> {
     );
     if args.enable_pane_input {
         eprintln!(
-            "WARNING: pane input is enabled. Any reachable peer can type into eligible panes \
+            "WARNING: pane input is enabled. Any reachable peer can control eligible Pi chats \
+            and potentially execute commands as the pane's user."
+        );
+    }
+    if args.enable_terminal_input {
+        eprintln!(
+            "WARNING: terminal input is enabled. Any reachable peer can type into eligible tmux panes \
             and potentially execute commands as the pane's user."
         );
     }
@@ -92,6 +101,7 @@ async fn main() -> io::Result<()> {
             listener,
             Capabilities {
                 pane_input: args.enable_pane_input,
+                terminal_input: args.enable_terminal_input,
                 pi_commands: args.enable_pi_commands,
                 pi_history: args.enable_pi_history,
                 pi_new_session: args.enable_pi_new_session,
@@ -106,6 +116,16 @@ async fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_input_is_an_independent_opt_in() {
+        let pane_only = Args::try_parse_from(["bridge", "--enable-pane-input"]).unwrap();
+        assert!(!pane_only.enable_terminal_input);
+
+        let terminal_only = Args::try_parse_from(["bridge", "--enable-terminal-input"]).unwrap();
+        assert!(terminal_only.enable_terminal_input);
+        assert!(!terminal_only.enable_pane_input);
+    }
 
     #[test]
     fn pi_commands_are_an_independent_opt_in() {

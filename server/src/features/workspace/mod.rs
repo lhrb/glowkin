@@ -81,6 +81,7 @@ pub(crate) struct PaneInputCommand {
 
 pub(crate) enum PaneInput {
     Text(LiteralText),
+    Command(LiteralText),
     Key(PaneKey),
 }
 
@@ -119,6 +120,7 @@ pub(crate) enum InputError {
 
 pub(crate) enum ReadError {
     TargetUnavailable,
+    PiActive,
     CaptureFailed,
 }
 

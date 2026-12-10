@@ -51,6 +51,7 @@ const SET_PI_MODEL_SETTINGS_PATH: &str = "/v1/workspace/set-pi-model-settings";
 const NEW_PI_SESSION_PATH: &str = "/v1/workspace/new-pi-session";
 const READ_GIT_CHANGES_PATH: &str = "/v1/workspace/read-git-changes";
 const COMMIT_GIT_CHANGES_PATH: &str = "/v1/workspace/commit-git-changes";
+const TERMINAL_READ: &str = "x-glowkin-terminal";
 const DRAFT_ACK: &str = "x-glowkin-draft-revision";
 const CHAT_DETAILS: &str = "x-glowkin-chat-details";
 const CHAT_ACTIVITY: &str = "x-glowkin-chat-activity";
@@ -192,15 +193,33 @@ async fn wire_contract(request: Request, next: Next) -> Response {
 
 async fn snapshot_response(State(state): State<Arc<BridgeState>>) -> Response {
     let workspace = state.tmux.inventory().await;
+    let encoded = encode_snapshot(&state.snapshot, &state.capabilities, &workspace);
+    let mut response = Response::new(Body::from(encoded));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/json"),
+    );
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+fn encode_snapshot(
+    snapshot: &Snapshot,
+    capabilities: &Capabilities,
+    workspace: &Workspace,
+) -> String {
     let mut body = json!({
         "protocolVersion": 1,
-        "revision": state.snapshot.revision,
-        "startAgentEnabled": state.capabilities.start_agent,
-        "workspace": workspace_json(&workspace, true),
+        "revision": snapshot.revision,
+        "startAgentEnabled": capabilities.start_agent,
+        "workspace": workspace_json(workspace, true),
     });
     let mut encoded = body.to_string();
     if encoded.len() > SNAPSHOT_BODY_LIMIT {
-        body["workspace"] = workspace_json(&workspace, false);
+        body["workspace"] = workspace_json(workspace, false);
         encoded = body.to_string();
         if encoded.len() > SNAPSHOT_BODY_LIMIT {
             body["workspace"] = workspace_json(&Workspace::Unavailable, false);
@@ -208,7 +227,7 @@ async fn snapshot_response(State(state): State<Arc<BridgeState>>) -> Response {
         }
     }
     // Fit the advertisement only after choosing the same inventory older clients received.
-    body["paneInputEnabled"] = json!(state.capabilities.pane_input);
+    body["paneInputEnabled"] = json!(capabilities.pane_input);
     let advertised = body.to_string();
     if advertised.len() <= SNAPSHOT_BODY_LIMIT {
         encoded = advertised;
@@ -216,7 +235,7 @@ async fn snapshot_response(State(state): State<Arc<BridgeState>>) -> Response {
         body.as_object_mut().unwrap().remove("paneInputEnabled");
     }
     // Folder data may use only the budget left after the baseline response.
-    if let Workspace::Ready(session) = &workspace
+    if let Workspace::Ready(session) = workspace
         && session.windows.iter().any(|window| window.folder.is_some())
         && let Some(entries) = body
             .pointer_mut("/workspace/session/windows")
@@ -240,7 +259,7 @@ async fn snapshot_response(State(state): State<Arc<BridgeState>>) -> Response {
         }
     }
     // Activity cannot displace any previously supported metadata or imply a pane target.
-    if let Workspace::Ready(session) = &workspace
+    if let Workspace::Ready(session) = workspace
         && session
             .windows
             .iter()
@@ -277,7 +296,7 @@ async fn snapshot_response(State(state): State<Arc<BridgeState>>) -> Response {
         }
     }
     // Unread is window-level and never takes space from existing fields.
-    if let Workspace::Ready(session) = &workspace
+    if let Workspace::Ready(session) = workspace
         && session.windows.iter().any(|window| window.unread)
         && let Some(entries) = body
             .pointer_mut("/workspace/session/windows")
@@ -301,7 +320,7 @@ async fn snapshot_response(State(state): State<Arc<BridgeState>>) -> Response {
         }
     }
     // Mode is optional and cannot displace any previously supported field.
-    if let Workspace::Ready(session) = &workspace
+    if let Workspace::Ready(session) = workspace
         && session.windows.iter().any(|window| window.mode.is_some())
         && let Some(entries) = body
             .pointer_mut("/workspace/session/windows")
@@ -321,19 +340,25 @@ async fn snapshot_response(State(state): State<Arc<BridgeState>>) -> Response {
             let with_modes = body.to_string();
             if with_modes.len() <= SNAPSHOT_BODY_LIMIT {
                 encoded = with_modes;
+            } else {
+                for entry in body["workspace"]["session"]["windows"]
+                    .as_array_mut()
+                    .unwrap()
+                {
+                    entry.as_object_mut().unwrap().remove("mode");
+                }
             }
         }
     }
-    let mut response = Response::new(Body::from(encoded));
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        header::HeaderValue::from_static("application/json"),
-    );
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        header::HeaderValue::from_static("no-store"),
-    );
-    response
+    // Omission means disabled; advertising terminal input cannot displace inventory.
+    if capabilities.terminal_input {
+        body["terminalInputEnabled"] = json!(true);
+        let advertised = body.to_string();
+        if advertised.len() <= SNAPSHOT_BODY_LIMIT {
+            encoded = advertised;
+        }
+    }
+    encoded
 }
 
 fn workspace_json(workspace: &Workspace, with_panes: bool) -> Value {
@@ -438,6 +463,7 @@ struct DraftRequest {
 #[serde(rename_all = "lowercase")]
 enum InputRequest {
     Text(String),
+    Command(String),
     Key(String),
 }
 
@@ -574,6 +600,11 @@ async fn read_pane_response(State(state): State<Arc<BridgeState>>, request: Requ
 }
 
 async fn read_pane(request: Request, tmux: &Tmux) -> Result<String, StatusCode> {
+    let terminal = request
+        .headers()
+        .get_all(TERMINAL_READ)
+        .iter()
+        .any(|value| value == "1");
     let request: PaneRequest = read_target(request).await?;
     let target = pane_target(
         &request.session_id,
@@ -582,14 +613,17 @@ async fn read_pane(request: Request, tmux: &Tmux) -> Result<String, StatusCode> 
         &request.pane_id,
     )
     .ok_or(StatusCode::BAD_REQUEST)?;
-    tmux.read_pane(target).await.map_err(|error| match error {
-        ReadError::TargetUnavailable => StatusCode::CONFLICT,
-        ReadError::CaptureFailed => StatusCode::SERVICE_UNAVAILABLE,
-    })
+    tmux.read_pane(target, terminal)
+        .await
+        .map_err(|error| match error {
+            ReadError::TargetUnavailable => StatusCode::CONFLICT,
+            ReadError::PiActive => StatusCode::LOCKED,
+            ReadError::CaptureFailed => StatusCode::SERVICE_UNAVAILABLE,
+        })
 }
 
 async fn send_input(State(state): State<Arc<BridgeState>>, request: Request) -> StatusCode {
-    if !state.capabilities.pane_input {
+    if !state.capabilities.terminal_input {
         return StatusCode::FORBIDDEN;
     }
     let body = match read_json_body(request, INPUT_BODY_LIMIT).await {
@@ -1255,6 +1289,7 @@ fn input_command(body: &[u8]) -> Option<PaneInputCommand> {
     )?;
     let input = match request.input {
         InputRequest::Text(text) => PaneInput::Text(LiteralText::new(text)?),
+        InputRequest::Command(text) => PaneInput::Command(LiteralText::new(text)?),
         InputRequest::Key(key) => PaneInput::Key(match key.as_str() {
             "enter" => PaneKey::Enter,
             "escape" => PaneKey::Escape,
@@ -1319,6 +1354,88 @@ mod tests {
             .header(header::CONTENT_LENGTH, body.len())
             .body(Body::from(body.to_owned()))
             .unwrap()
+    }
+
+    #[test]
+    fn terminal_capability_does_not_displace_preexisting_snapshot_fields() {
+        use crate::features::workspace::{Session, Window};
+
+        let snapshot = Snapshot {
+            revision: INSTANCE.into(),
+        };
+        let disabled = Capabilities {
+            pane_input: true,
+            ..Capabilities::default()
+        };
+        let enabled = Capabilities {
+            pane_input: true,
+            terminal_input: true,
+            ..Capabilities::default()
+        };
+        let session = |name| {
+            Workspace::Ready(Session {
+                target: Target {
+                    session_id: 0,
+                    server_pid: 1,
+                    server_start: 2,
+                },
+                name: "work".into(),
+                windows: vec![Window {
+                    id: "@0".into(),
+                    name,
+                    pane_id: Some("%0".into()),
+                    folder: None,
+                    activity: None,
+                    unread: false,
+                    mode: Some(PaneMode::Pi),
+                }],
+            })
+        };
+        let small = session("pi".into());
+        let baseline = encode_snapshot(&snapshot, &disabled, &small);
+        let mut advertised: Value =
+            serde_json::from_str(&encode_snapshot(&snapshot, &enabled, &small)).unwrap();
+        assert_eq!(
+            advertised
+                .as_object_mut()
+                .unwrap()
+                .remove("terminalInputEnabled"),
+            Some(json!(true))
+        );
+        assert_eq!(advertised.to_string(), baseline);
+
+        let full = session("p".repeat(SNAPSHOT_BODY_LIMIT - baseline.len() + "pi".len()));
+        let baseline = encode_snapshot(&snapshot, &disabled, &full);
+        assert_eq!(baseline.len(), SNAPSHOT_BODY_LIMIT);
+        assert_eq!(encode_snapshot(&snapshot, &enabled, &full), baseline);
+    }
+
+    #[tokio::test]
+    async fn raw_input_requires_terminal_opt_in_not_pane_opt_in() {
+        for (pane_input, terminal_input, expected) in [
+            (false, false, StatusCode::FORBIDDEN),
+            (true, false, StatusCode::FORBIDDEN),
+            (false, true, StatusCode::BAD_REQUEST),
+        ] {
+            let mut app = router(BridgeState::new(
+                Snapshot {
+                    revision: INSTANCE.into(),
+                },
+                Tmux::new(None),
+                Capabilities {
+                    pane_input,
+                    terminal_input,
+                    ..Capabilities::default()
+                },
+            ));
+            // Invalid target never reaches tmux, even with the route enabled.
+            let request = command_post(
+                SEND_INPUT_PATH,
+                r#"{"input":{"command":"exit"}}"#,
+                "application/json",
+            );
+            assert_eq!(app.call(request).await.unwrap().status(), expected);
+        }
     }
 
     #[tokio::test]
@@ -1671,6 +1788,17 @@ mod tests {
     }
 
     #[test]
+    fn maps_command_without_interpreting_or_trimming_text() {
+        let input = parse_input(r#"{"command":" π -- ; Enter "}"#)
+            .unwrap()
+            .input;
+        let PaneInput::Command(text) = input else {
+            panic!("expected command input");
+        };
+        assert_eq!(text.as_str(), " π -- ; Enter ");
+    }
+
+    #[test]
     fn maps_exact_key_names() {
         for name in [
             "enter",
@@ -1708,6 +1836,10 @@ mod tests {
             r#"{"text":""}"#,
             r#"{"text":"line\nend"}"#,
             r#"{"text":"\u001b[A"}"#,
+            r#"{"command":null}"#,
+            r#"{"command":""}"#,
+            r#"{"command":"line\nend"}"#,
+            r#"{"command":"x","key":"enter"}"#,
             r#"{"key":null}"#,
             r#"{"key":{"enter":null}}"#,
             r#"{"key":"Enter"}"#,

@@ -18,14 +18,18 @@ use tokio::{
 };
 
 use super::{
-    Folder, InputError, OpenError, PaneActivity, PaneInput, PaneInputCommand, PaneKey, PaneMode,
-    PaneTarget, PiChatError, PiInstanceId, ReadError, Session, Target, UnreadToken, Window,
-    Workspace, read_pi_chat,
+    Folder, InputError, LiteralText, OpenError, PaneActivity, PaneInput, PaneInputCommand, PaneKey,
+    PaneMode, PaneTarget, PiChatError, PiInstanceId, ReadError, Session, Target, UnreadToken,
+    Window, Workspace, read_pi_chat,
 };
 
 const DEADLINE: Duration = Duration::from_secs(2);
 const OUTPUT_LIMIT: usize = 64 * 1024;
 const SIGNALS: &str = "@glowkin-pi-signals";
+// Pi registers on the pane. Block any nonempty active marker without depending
+// on the foreground process name or a responsive Pi socket. tmux format lookup
+// may also see an inherited value; treat that reserved option conservatively.
+const PI_ACTIVE: &str = "#{m:active:?*,#{@glowkin-chat}}";
 // tmux executes after-capture-pane even with -p. Refuse hooks rather than
 // running arbitrary PC actions or temporarily changing tmux configuration.
 const PANE_READ_ELIGIBLE: &str = "#{&&:#{==:#{window_panes},1},#{==:#{after-capture-pane},}}";
@@ -283,21 +287,43 @@ impl Tmux {
         }
     }
 
-    pub(crate) async fn read_pane(&self, target: PaneTarget) -> Result<String, ReadError> {
+    pub(crate) async fn read_pane(
+        &self,
+        target: PaneTarget,
+        terminal: bool,
+    ) -> Result<String, ReadError> {
         let (window, pane, guard) = pane_read_selection(&target);
-        // The branch runs in the same queue without yielding. -p prints the
+        // Both guards and the capture run without yielding. -p prints the
         // visible screen only (no history, attributes, or tmux paste buffer).
         let capture = format!("capture-pane -p -t '{pane}'");
+        let branch = if terminal {
+            // Prefix captures so pane contents cannot be mistaken for the lock response.
+            format!(
+                "if-shell -F -t '{pane}' '{PI_ACTIVE}' {{ list-commands -F locked capture-pane }} \
+                 {{ list-commands -F captured capture-pane ; {capture} }}"
+            )
+        } else {
+            capture
+        };
         let out = self
-            .run(&["if-shell", "-F", "-t", &window, &guard, &capture])
+            .run(&["if-shell", "-F", "-t", &window, &guard, &branch])
             .await
             .map_err(|_| ReadError::CaptureFailed)?;
-        // An unselected branch prints nothing; capture-pane -p emits at least a
-        // newline even when the screen is blank.
         if !out.status.success() || out.stdout.is_empty() {
             return Err(ReadError::TargetUnavailable);
         }
-        String::from_utf8(out.stdout).map_err(|_| ReadError::CaptureFailed)
+        let mut screen = out.stdout;
+        if terminal {
+            const PREFIX: &[u8] = b"captured\n";
+            if screen == b"locked\n" {
+                return Err(ReadError::PiActive);
+            }
+            if !screen.starts_with(PREFIX) || screen.len() == PREFIX.len() {
+                return Err(ReadError::CaptureFailed);
+            }
+            screen.drain(..PREFIX.len());
+        }
+        String::from_utf8(screen).map_err(|_| ReadError::CaptureFailed)
     }
 
     pub(super) async fn pi_chat_marker(
@@ -435,45 +461,37 @@ impl Tmux {
 
     pub(crate) async fn send_input(&self, command: PaneInputCommand) -> Result<(), InputError> {
         let PaneInputCommand { target, input } = command;
-        let session = target.session;
-        let sid = format!("${}", session.session_id);
-        let wid = format!("@{}", target.window_id);
-        let pane = format!("%{}", target.pane_id);
-        // if-shell can fall back to its client context when -t cannot resolve.
-        // Compare every ID and require explicit zeroes (missing flags expand to empty).
-        let checks = [
-            "#{==:#{server_sessions},1}".to_owned(),
-            format!(
-                "#{{==:#{{pid}}-#{{start_time}},{}-{}}}",
-                session.server_pid, session.server_start
-            ),
-            format!("#{{==:#{{session_id}},{sid}}}"),
-            format!("#{{==:#{{window_id}},{wid}}}"),
-            "#{==:#{window_panes},1}".to_owned(),
-            format!("#{{==:#{{pane_id}},{pane}}}"),
-            "#{==:#{pane_in_mode},0}".to_owned(),
-            "#{==:#{pane_dead},0}".to_owned(),
-            "#{==:#{pane_input_off},0}".to_owned(),
-            "#{==:#{after-send-keys},}".to_owned(),
-        ];
-        let guard = checks
-            .into_iter()
-            .reduce(|left, right| format!("#{{&&:{left},{right}}}"))
-            .unwrap();
+        let (window, pane, mut guard) = pane_window_selection(&target);
+        // Require explicit zeroes (missing flags expand to empty).
+        for check in [
+            "#{==:#{pane_in_mode},0}",
+            "#{==:#{pane_dead},0}",
+            "#{==:#{pane_input_off},0}",
+            "#{==:#{after-send-keys},}",
+            &format!("#{{==:{PI_ACTIVE},0}}"),
+        ] {
+            guard = format!("#{{&&:{guard},{check}}}");
+        }
         // An explicit empty client avoids borrowing an attached PC client.
         // A read-only attached client would otherwise fail and fire command-error.
-        let send = match input {
-            PaneInput::Text(text) => format!(
+        let literal = |text: &LiteralText| {
+            format!(
                 "send-keys -c '' -l -t {pane} -- {}",
                 quote_tmux_argument(OsStr::new(text.as_str()))
-            ),
+            )
+        };
+        let send = match input {
+            PaneInput::Text(text) => literal(&text),
+            PaneInput::Command(text) => {
+                format!("{}; send-keys -c '' -t {pane} Enter", literal(&text))
+            }
             PaneInput::Key(key) => format!("send-keys -c '' -t {pane} {}", input_key(key)),
         };
         // source-file reads stdin before running the guard. if-shell -F runs the
         // parsed command block in the same queue, without yielding or reparsing text.
         // list-commands has no configurable after hook, unlike display-message.
         let script = format!(
-            "if-shell -F -t '{sid}:{wid}' \"{guard}\" {{ {send}; list-commands -F sent send-keys }} {{ list-commands -F rejected send-keys }}\n"
+            "if-shell -F -t '{window}' \"{guard}\" {{ {send}; list-commands -F sent send-keys }} {{ list-commands -F rejected send-keys }}\n"
         );
         let out = self
             .run_tmux(&["source-file", "-"], Some(script.as_bytes()))
@@ -582,6 +600,7 @@ fn pane_window_selection(target: &PaneTarget) -> (String, String, String) {
     let pane = format!("%{}", target.pane_id);
     // Resolve the window in its session, not by a global %pane lookup. In a
     // single-pane window the format's pane is the only possible exact match.
+    // if-shell can fall back to its client context if -t does not resolve.
     let checks = [
         "#{==:#{server_sessions},1}".to_owned(),
         format!(

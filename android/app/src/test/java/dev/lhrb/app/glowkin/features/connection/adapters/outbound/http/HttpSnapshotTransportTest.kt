@@ -49,6 +49,60 @@ class HttpSnapshotTransportTest {
         }
     }
 
+    @Test fun snapshotReadsTerminalInputCapabilityAndDefaultsToFalse() {
+        val responses = listOf("", ",\"terminalInputEnabled\":false", ",\"terminalInputEnabled\":true")
+            .map { 200 to """{"protocolVersion":1,"revision":"r"$it}""" }
+        serve(responses) { endpoint ->
+            val transport = transport(timeoutMillis = 1000)
+            for (enabled in listOf(false, false, true)) {
+                assertEquals(enabled, transport.fetch(endpoint).terminalInputEnabled)
+            }
+        }
+    }
+
+    @Test fun terminalReadChecksTheTargetAndPreservesBoundedPlainText() {
+        val requests = mutableListOf<String>()
+        val output = "π".repeat(32 * 1024 - 1) + " \n"
+        serve(listOf(200 to output, 423 to "", 409 to "", 503 to "", 200 to "$output!"), requests,
+            contentType = "text/plain; charset=utf-8", chunked = true) { endpoint ->
+            val transport = transport(timeoutMillis = 1000)
+            for (expected in listOf(TerminalRead.Output(output), TerminalRead.PiDetected,
+                TerminalRead.TargetUnavailable, TerminalRead.Unavailable, TerminalRead.Unavailable)) {
+                assertEquals(expected, transport.readTerminal(endpoint, target))
+            }
+        }
+        assertEquals(5, requests.size)
+        for (request in requests) {
+            assertEquals("POST /v1/workspace/read-pane HTTP/1.1", request.lineSequence().first())
+            assertTrue(request.lineSequence().any { it.equals("X-Glowkin-Terminal: 1", ignoreCase = true) })
+            assertTrue(request.lineSequence().any { it.equals("Cache-Control: no-cache, no-store", ignoreCase = true) })
+            assertEquals(Json.parseToJsonElement(terminalTargetJson), Json.parseToJsonElement(request.substringAfter("\r\n\r\n")))
+        }
+        serve(listOf(200 to "{}")) { endpoint ->
+            assertEquals(TerminalRead.Unavailable, transport(1000).readTerminal(endpoint, target))
+        }
+    }
+
+    @Test fun terminalInputUsesTaggedCommandsAndKeysWithoutReplay() {
+        val requests = mutableListOf<String>()
+        serve(listOf(503 to "", 403 to "", 409 to "", 204 to ""), requests, extraHeaders = { index ->
+            if (index == 0) "Retry-After: 0\r\n" else ""
+        }) { endpoint ->
+            val transport = transport(timeoutMillis = 1000)
+            assertEquals(ChangeOutcome.UNCERTAIN, transport.sendTerminalCommand(endpoint, target, "echo π"))
+            assertEquals(ChangeOutcome.REJECTED, transport.sendTerminalKey(endpoint, target, TerminalInputKey.ESCAPE))
+            assertEquals(ChangeOutcome.TARGET_UNAVAILABLE, transport.sendTerminalKey(endpoint, target, TerminalInputKey.DOWN))
+            assertEquals(ChangeOutcome.APPLIED, transport.sendTerminalKey(endpoint, target, TerminalInputKey.ENTER))
+        }
+        val inputs = listOf("""{"command":"echo π"}""", """{"key":"escape"}""", """{"key":"down"}""", """{"key":"enter"}""")
+        assertEquals(inputs.size, requests.size)
+        for ((request, input) in requests.zip(inputs)) {
+            assertEquals("POST /v1/workspace/send-input HTTP/1.1", request.lineSequence().first())
+            val expected = terminalTargetJson.dropLast(1) + ",\"input\":$input}"
+            assertEquals(Json.parseToJsonElement(expected), Json.parseToJsonElement(request.substringAfter("\r\n\r\n")))
+        }
+    }
+
     @Test fun optionalFolderMetadataPreservesExactValuesAndDoesNotInvalidateInventory() {
         val valid = """{"key":"  opaque ","name":"shared π","future":{"value":1}}"""
         val root = """{"key":"root","name":"/"}"""
@@ -137,6 +191,9 @@ class HttpSnapshotTransportTest {
             200 to """{"protocolVersion":1,"revision":"r","paneInputEnabled":1}""",
             200 to """{"protocolVersion":1,"revision":"r","paneInputEnabled":null}""",
             200 to """{"protocolVersion":1,"revision":"r","paneInputEnabled":false,"paneInputEnabled":true}""",
+            200 to """{"protocolVersion":1,"revision":"r","terminalInputEnabled":"true"}""",
+            200 to """{"protocolVersion":1,"revision":"r","terminalInputEnabled":null}""",
+            200 to """{"protocolVersion":1,"revision":"r","terminalInputEnabled":false,"terminalInputEnabled":true}""",
             404 to """{"protocolVersion":1,"revision":"r"}"""
         )) {
             serve(listOf(status to body)) { endpoint ->
@@ -369,6 +426,7 @@ class HttpSnapshotTransportTest {
         }
     }
 
+    private val terminalTargetJson = """{"sessionId":"${'$'}0","generation":"123-456","windowId":"@1","paneId":"%2"}"""
     private val target = PaneTarget(SessionTarget("\$0", "123-456"), "@1", "%2")
 
     private fun frame(fields: String): String =

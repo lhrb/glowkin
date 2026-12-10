@@ -43,6 +43,7 @@ private enum class Reply(val mediaType: String, val shape: WireShape? = null, va
     HISTORY(JsonType, WireShape.HISTORY, 1024 * 1024),
     MODEL_SETTINGS(JsonType, WireShape.MODEL_SETTINGS, 256 * 1024),
     GIT_CHANGES(JsonType, WireShape.GIT_CHANGES, 2 * 1024 * 1024),
+    TERMINAL("text/plain", limit = 64 * 1024),
     FEED(NdjsonType),
 }
 
@@ -56,6 +57,13 @@ internal interface BridgeApi {
     @GET @ReadReply(Reply.SNAPSHOT)
     @Headers("Accept: application/json", "Cache-Control: no-cache, no-store")
     suspend fun snapshot(@Url url: HttpUrl): Response<SnapshotDto>
+
+    @POST @ReadReply(Reply.TERMINAL)
+    @Headers("Accept: text/plain", "Cache-Control: no-cache, no-store", "X-Glowkin-Terminal: 1")
+    suspend fun readTerminal(@Url url: HttpUrl, @Body body: PaneRequest): Response<String>
+
+    @POST
+    suspend fun sendTerminalInput(@Url url: HttpUrl, @Body body: PaneRequest): Response<Unit>
 
     @POST @ReadReply(Reply.CHAT)
     @Headers(
@@ -183,6 +191,9 @@ private fun ResponseBody.discard() {
 private class CheckedResponseConverter(private val json: Json) : Converter.Factory() {
     override fun responseBodyConverter(type: Type, annotations: Array<Annotation>, retrofit: Retrofit): Converter<ResponseBody, *>? {
         val reply = annotations.filterIsInstance<ReadReply>().singleOrNull()?.value ?: return null
+        if (reply == Reply.TERMINAL) return Converter<ResponseBody, String> { response ->
+            response.use { it.readBounded(reply.limit).decodeToString(throwOnInvalidSequence = true) }
+        }
         val shape = reply.shape ?: return null
         val delegate = retrofit.nextResponseBodyConverter<Any>(this, type, annotations)
         return Converter { response ->

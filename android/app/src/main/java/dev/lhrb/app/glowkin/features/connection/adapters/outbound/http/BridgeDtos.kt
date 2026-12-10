@@ -34,7 +34,11 @@ internal data class PaneRequest(
     val summarize: Boolean? = null,
     val operationId: String? = null,
     val change: PiModelChoiceDto? = null,
+    val input: TerminalInputDto? = null,
 )
+
+@Serializable
+internal data class TerminalInputDto(val command: String? = null, val key: String? = null)
 
 @Serializable
 @JsonIgnoreUnknownKeys
@@ -62,11 +66,15 @@ internal data class SnapshotDto(
     val workspace: WorkspaceDto? = null,
     val paneInputEnabled: JsonElement? = null,
     val startAgentEnabled: JsonElement = JsonPrimitive(false),
+    val terminalInputEnabled: JsonElement = JsonPrimitive(false),
 ) {
     fun toDomain(): Snapshot {
         if (protocolVersion.isString || protocolVersion.content != "1") invalidProtocol()
         paneInputEnabled?.strictBoolean() // Legacy v1 capability, not a chat input policy.
-        return Snapshot(revision.requireId(), workspace?.toDomain(), startAgentEnabled.strictBoolean())
+        return Snapshot(
+            revision.requireId(), workspace?.toDomain(), startAgentEnabled.strictBoolean(),
+            terminalInputEnabled.strictBoolean(),
+        )
     }
 }
 

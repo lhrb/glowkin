@@ -31,6 +31,7 @@ const STREAM_PI_DRAFT: &str = "/v1/workspace/stream-pi-draft";
 const EDIT_PI_DRAFT: &str = "/v1/workspace/edit-pi-draft";
 const SEND_PI_DRAFT: &str = "/v1/workspace/send-pi-draft";
 const ENABLE_PANE_INPUT: &str = "--enable-pane-input";
+const ENABLE_TERMINAL_INPUT: &str = "--enable-terminal-input";
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 #[test]
@@ -1843,7 +1844,7 @@ fn pane_input_is_off_by_default() {
 }
 
 #[test]
-fn pane_input_sends_exact_text_and_keys_without_enter_or_focus_change() {
+fn terminal_input_preserves_literal_bytes_and_locks_during_pi_registration() {
     let tmux = Tmux::new();
     tmux.start_reader(
         &["new-session", "-d", "-s", "work", "-n", "focus"],
@@ -1853,7 +1854,7 @@ fn pane_input_sends_exact_text_and_keys_without_enter_or_focus_change() {
         &["new-window", "-d", "-t", "work:", "-n", "target"],
         "reader",
     );
-    let bridge = Bridge::start_with_input(&tmux);
+    let bridge = Bridge::start_with_input_args(&tmux, &[ENABLE_TERMINAL_INPUT]);
     let workspace = bridge.workspace();
     let target = pane_target(&workspace, "target");
     let focused = pane_target(&workspace, "focus");
@@ -1910,6 +1911,43 @@ fn pane_input_sends_exact_text_and_keys_without_enter_or_focus_change() {
         expected.extend_from_slice(bytes);
         tmux.assert_reader_bytes("reader", &expected);
     }
+    let pane = target["paneId"].as_str().unwrap();
+    let marker = "0123456789abcdef0123456789abcdef";
+    let terminal_header = "X-Glowkin-Terminal: 1\r\n";
+    tmux.run(&[
+        "set-option",
+        "-p",
+        "-t",
+        pane,
+        "@glowkin-chat",
+        &format!("active:{marker}"),
+    ]);
+    for input in [
+        json!({"text": "blocked"}),
+        json!({"key": "enter"}),
+        json!({"command": "blocked"}),
+    ] {
+        assert_eq!(bridge.send_input(&target, input, ""), (409, String::new()));
+    }
+    assert_eq!(bridge.read(&target, terminal_header), (423, String::new()));
+    assert_eq!(bridge.read(&target, "").0, 200);
+    tmux.run(&[
+        "set-option",
+        "-p",
+        "-t",
+        pane,
+        "@glowkin-chat",
+        &format!("exited:{marker}"),
+    ]);
+    let command = r#"  π -- ; #{pane_id} " $HOME ;  "#;
+    assert_eq!(
+        bridge.send_input(&target, json!({"command": command}), ""),
+        (204, String::new())
+    );
+    expected.extend_from_slice(command.as_bytes());
+    expected.push(b'\r');
+    tmux.assert_reader_bytes("reader", &expected);
+    assert_eq!(bridge.read(&target, terminal_header).0, 200);
     tmux.send_reader_probe(&target);
     expected.extend_from_slice(b"probe");
     tmux.assert_reader_bytes("reader", &expected);
@@ -1929,7 +1967,7 @@ fn pane_input_enforces_payload_and_mutation_request_limits() {
         &["new-session", "-d", "-s", "work", "-n", "target"],
         "reader",
     );
-    let bridge = Bridge::start_with_input(&tmux);
+    let bridge = Bridge::start_with_input_args(&tmux, &[ENABLE_TERMINAL_INPUT]);
     let target = pane_target(&bridge.workspace(), "target");
     for input in [
         json!(null),
@@ -2049,7 +2087,7 @@ fn pane_input_rejects_stale_and_ineligible_topology_without_retargeting() {
         tmux.start_reader(&["new-window", "-d", "-t", "work:", "-n", "target"], target);
     };
     setup("focus-reader", "original-reader");
-    let bridge = Bridge::start_with_input(&tmux);
+    let bridge = Bridge::start_with_input_args(&tmux, &[ENABLE_TERMINAL_INPUT]);
     let workspace = bridge.workspace();
     let target = pane_target(&workspace, "target");
     let focus = pane_target(&workspace, "focus");
@@ -2133,7 +2171,7 @@ fn pane_input_rejects_input_disabled_modal_and_dead_panes() {
         &["new-window", "-d", "-t", "work:", "-n", "target"],
         "reader",
     );
-    let bridge = Bridge::start_with_input(&tmux);
+    let bridge = Bridge::start_with_input_args(&tmux, &[ENABLE_TERMINAL_INPUT]);
     let workspace = bridge.workspace();
     let target = pane_target(&workspace, "target");
     let reject = |input: Value, scenario: &str| {
@@ -2192,7 +2230,7 @@ fn pane_input_cannot_trigger_configured_send_keys_hooks() {
         &["new-window", "-d", "-t", "work:", "-n", "target"],
         "reader",
     );
-    let bridge = Bridge::start_with_input(&tmux);
+    let bridge = Bridge::start_with_input_args(&tmux, &[ENABLE_TERMINAL_INPUT]);
     let target = pane_target(&bridge.workspace(), "target");
     let wid = target["windowId"].as_str().unwrap();
     let focus = || tmux.run(&["display-message", "-p", "-t", "work:", "#{window_name}"]);
@@ -2236,7 +2274,7 @@ fn pane_input_ignores_the_attached_read_only_tmux_client() {
         &["new-window", "-d", "-t", "work:", "-n", "target"],
         "reader",
     );
-    let bridge = Bridge::start_with_input(&tmux);
+    let bridge = Bridge::start_with_input_args(&tmux, &[ENABLE_TERMINAL_INPUT]);
     let target = pane_target(&bridge.workspace(), "target");
     // Control mode provides an attached client without requiring a test-side PTY.
     let mut client = tmux
@@ -2302,7 +2340,7 @@ fn pane_input_deadline_is_uncertain_without_replaying_a_delivered_write() {
     );
     let bridge = Bridge::start_with_tmux_wrapper(
         &tmux,
-        &[ENABLE_PANE_INPUT],
+        &[ENABLE_TERMINAL_INPUT],
         r#"#!/bin/sh
 PATH=${PATH#*:}; export PATH
 case "$*" in

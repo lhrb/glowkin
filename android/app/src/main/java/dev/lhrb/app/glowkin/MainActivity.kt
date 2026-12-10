@@ -111,7 +111,7 @@ class MainActivity : ComponentActivity() {
                                 if (backStack.last() == Agents && !recovering) connection.startAgent(shown, anchor)
                             },
                             onSelectPane = { _, target ->
-                                if (backStack.last() == Agents && !recovering && connection.selectPane(state, target)) {
+                                if (backStack.last() == Agents && !recovering && connection.selectPane(shown, target)) {
                                     backStack.add(PaneDetail(target.windowId, target.paneId))
                                 }
                             },
@@ -178,6 +178,21 @@ class MainActivity : ComponentActivity() {
         val title = workspace?.takeIf {
             chosen != null && it.target == chosen.target.session && state.snapshot?.revision == chosen.revision
         }?.windows?.firstOrNull { it.id == destination.windowId && it.paneId == destination.paneId }?.name
+        val terminal = pane?.terminal
+        if (chosen != null && terminal != null) {
+            TerminalScreen(
+                title = title ?: "Terminal",
+                pane = terminal,
+                showInput = state.endpoint == chosen.endpoint && state.snapshot?.revision == chosen.revision &&
+                    state.snapshot?.terminalInputEnabled == true,
+                canInput = !mutating && chosen.allowsTerminalInput(state),
+                onEdit = { connection.editTerminalDraft(chosen, it) },
+                onSubmit = { connection.submitTerminal(chosen) },
+                onKey = { connection.sendTerminalKey(chosen, it) },
+                onBack = onBack,
+            )
+            return
+        }
         DestinationScaffold(
             topBar = { AppHeader(title ?: "Pi conversation", onBack, onConnection) },
         ) { modifier ->

@@ -1,6 +1,6 @@
 package dev.lhrb.app.glowkin
 
-import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -12,49 +12,67 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.text.input.TextFieldLineLimits
-import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.TerminalPane
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.TerminalStatus
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.terminalCommandError
+import dev.lhrb.app.glowkin.features.connection.domain.ChangeOutcome
+import dev.lhrb.app.glowkin.features.connection.domain.TerminalInputKey
 import dev.lhrb.app.glowkin.ui.theme.PlexMono
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun TerminalScreen(
     title: String,
-    output: String,
-    command: TextFieldState,
+    pane: TerminalPane,
+    showInput: Boolean,
+    canInput: Boolean,
+    onEdit: (String) -> Unit,
     onSubmit: () -> Unit,
-    onKey: (TerminalKey) -> Unit,
+    onKey: (TerminalInputKey) -> Unit,
     onBack: () -> Unit,
-    modifier: Modifier = Modifier,
 ) {
     val colors = MaterialTheme.colorScheme
     val terminalText = MaterialTheme.typography.bodyMedium.copy(fontFamily = PlexMono)
+    val inputEnabled = canInput && pane.status == TerminalStatus.LIVE
+    val scroll = rememberScrollState()
+    LaunchedEffect(scroll) {
+        var previousMax = 0
+        snapshotFlow { scroll.value to scroll.maxValue }.collect { (offset, max) ->
+            // Follow growth only from the old tail. Keep the viewport still during scrollback.
+            if (max != Int.MAX_VALUE) {
+                if (max > previousMax && offset == previousMax && !scroll.isScrollInProgress) scroll.scrollTo(max)
+                previousMax = max
+            }
+        }
+    }
     Scaffold(
-        modifier = modifier.fillMaxSize().imePadding(),
+        modifier = Modifier.fillMaxSize().imePadding(),
         topBar = {
             TopAppBar(
                 title = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
@@ -67,73 +85,95 @@ internal fun TerminalScreen(
         },
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
+            val status = when (pane.status) {
+                TerminalStatus.LOADING -> "Reading terminal…"
+                TerminalStatus.LIVE -> if (showInput) null else "Read-only terminal."
+                TerminalStatus.REFRESHING -> "Refreshing terminal…"
+                TerminalStatus.UNAVAILABLE -> "Terminal temporarily unavailable."
+                TerminalStatus.TARGET_UNAVAILABLE -> "The original pane is unavailable."
+                TerminalStatus.WAITING_FOR_PI ->
+                    "Pi detected, but the bridge hasn’t verified structured chat. If Pi exited, go back and reopen the terminal."
+            }
+            status?.let {
+                Text(it, Modifier.padding(horizontal = 16.dp, vertical = 4.dp), color = colors.onSurfaceVariant)
+            }
+            val sendFeedback = when (pane.sendOutcome) {
+                ChangeOutcome.UNCERTAIN -> "Delivery uncertain. Check the terminal before sending again."
+                ChangeOutcome.REJECTED -> "Input rejected by the bridge."
+                ChangeOutcome.TARGET_UNAVAILABLE -> "Input not sent. The original pane is unavailable or no longer accepts terminal input."
+                ChangeOutcome.NOT_CONNECTED -> "Input not sent. Bridge disconnected."
+                ChangeOutcome.RECONCILIATION_REQUIRED -> "Input not sent. The bridge is busy."
+                ChangeOutcome.APPLIED, null -> null
+            }
+            sendFeedback?.let {
+                Text(it, Modifier.padding(horizontal = 16.dp, vertical = 4.dp), color = colors.error)
+            }
             Column(
-                Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())
+                Modifier.weight(1f).fillMaxWidth()
+                    .verticalScroll(scroll)
                     .padding(horizontal = 16.dp, vertical = 8.dp),
             ) {
-                if (output.isNotEmpty()) {
-                    SelectionContainer {
-                        Text(output, style = terminalText, color = colors.onSurface)
-                    }
+                pane.output?.let { output ->
+                    SelectionContainer { Text(output, style = terminalText) }
                 }
-                BasicTextField(
-                    state = command,
-                    modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Terminal command" },
-                    textStyle = terminalText.copy(color = colors.onSurface),
-                    lineLimits = TextFieldLineLimits.SingleLine,
-                    keyboardOptions = KeyboardOptions(
-                        keyboardType = KeyboardType.Ascii,
-                        autoCorrectEnabled = false,
-                        imeAction = ImeAction.Go,
-                    ),
-                    onKeyboardAction = { onSubmit() },
-                    cursorBrush = SolidColor(colors.primary),
-                    decorator = { input ->
-                        Row(Modifier.fillMaxWidth().padding(vertical = 14.dp)) {
-                            Text("$", Modifier.padding(end = 8.dp), color = colors.primary, style = terminalText)
-                            Box(Modifier.weight(1f)) {
-                                if (command.text.isEmpty()) {
-                                    Text(
-                                        "Type a command",
-                                        Modifier.clearAndSetSemantics {},
-                                        color = colors.onSurfaceVariant,
-                                        style = terminalText,
-                                    )
-                                }
-                                input()
-                            }
-                        }
-                    },
-                )
             }
-            TerminalKeys(onKey)
+            if (showInput) {
+                val error = remember(pane.draft) { terminalCommandError(pane.draft) }
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    OutlinedTextField(
+                        value = pane.draft,
+                        onValueChange = onEdit,
+                        modifier = Modifier.weight(1f),
+                        enabled = inputEnabled,
+                        label = { Text("Command") },
+                        textStyle = terminalText,
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Done),
+                        isError = error != null,
+                        supportingText = error?.let { { Text(it) } },
+                    )
+                    Button(
+                        onClick = onSubmit,
+                        enabled = inputEnabled && pane.draft.isNotEmpty() && error == null,
+                        modifier = Modifier.padding(top = 8.dp),
+                    ) { Text("Submit") }
+                }
+                TerminalKeys(inputEnabled, pane.draft.isEmpty(), onKey)
+            }
         }
     }
 }
 
-internal enum class TerminalKey(val label: String, val description: String = label) {
-    ESC("ESC", "Escape"), SLASH("/", "Slash"), DASH("-", "Hyphen"), HOME("HOME", "Home"),
-    UP("↑", "Up arrow"), END("END", "End"), TAB("TAB", "Tab"), CTRL("CTRL", "Control"),
-    ALT("ALT", "Alt"), LEFT("←", "Left arrow"), DOWN("↓", "Down arrow"), RIGHT("→", "Right arrow"),
-}
-
 @Composable
-private fun TerminalKeys(onKey: (TerminalKey) -> Unit) {
+private fun TerminalKeys(enabled: Boolean, emptyDraft: Boolean, onKey: (TerminalInputKey) -> Unit) {
     Surface(color = MaterialTheme.colorScheme.surfaceContainerLow) {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val columns = if (maxWidth >= 288.dp) 6 else 3
+            val columns = if (maxWidth >= 336.dp) 6 else 3
             Column {
-                TerminalKey.entries.chunked(columns).forEach { keys ->
+                TerminalInputKey.entries.chunked(columns).forEach { keys ->
                     Row {
                         keys.forEach { key ->
+                            val (label, description) = when (key) {
+                                TerminalInputKey.ENTER -> "Enter" to "Enter"
+                                TerminalInputKey.ESCAPE -> "Esc" to "Escape"
+                                TerminalInputKey.UP -> "↑" to "Up arrow"
+                                TerminalInputKey.DOWN -> "↓" to "Down arrow"
+                                TerminalInputKey.LEFT -> "←" to "Left arrow"
+                                TerminalInputKey.RIGHT -> "→" to "Right arrow"
+                            }
                             TextButton(
                                 onClick = { onKey(key) },
+                                enabled = enabled && (key != TerminalInputKey.ENTER || emptyDraft),
                                 modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                                 contentPadding = PaddingValues(0.dp),
                             ) {
                                 Text(
-                                    key.label,
-                                    Modifier.clearAndSetSemantics { contentDescription = key.description },
+                                    label,
+                                    Modifier.clearAndSetSemantics { contentDescription = description },
                                     style = MaterialTheme.typography.labelMedium,
                                 )
                             }

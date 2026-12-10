@@ -16,21 +16,22 @@ In the harness Alacritty sandbox, screenshot paste and tmux share `/glowkin/tmux
 Run the bridge from inside that sandbox:
 
 ```sh
-./server/run-server.sh --bind 192.168.178.20 --tmux-socket /glowkin/tmux.sock
+./server/run-server.sh --bind 192.168.178.20
 ```
 
-Replace the bind address with your PC's address on a trusted network. Omit
-`--tmux-socket` to use the default tmux socket.
+The script uses `/glowkin/tmux.sock` and enables pane input, starting Pi, Pi commands, new sessions, Git changes, and Pi history. Without `--bind` it listens only on `127.0.0.1`. For phone access, use your PC's address on a trusted network only: the bridge has no authentication.
+
+For a different tmux socket or fewer capabilities, run the bridge directly with `cargo run --release --locked --manifest-path server/Cargo.toml -- --help` to see its options. The direct bridge defaults are unchanged.
+
+## View and control a terminal from Android
+
+Update Android and the bridge, then tap a row under **Terminals** to see its tmux pane. The view is read-only unless you start the bridge with `--enable-terminal-input`, which is independent of Pi chat input. For example, `./server/run-server.sh --bind 192.168.178.20 --enable-terminal-input`. Only opt in on a trusted network: reachable peers can send commands to tmux panes.
+
+If you start Pi in the pane and the bridge verifies its chat registration, Android moves the window into the agent list and opens chat in place of Terminal. See the [API contract](docs/workspace-pane-mode-api.md#terminal-v1).
 
 ## Run Pi prompts and skills from Android
 
-Use the updated `pi-chat` extension and start the bridge with:
-
-```sh
-./server/run-server.sh --enable-pi-commands
-```
-
-The script also enables pane input, which commands require. Keep your existing bind and tmux socket arguments. Enable this only on a trusted network: the bridge has no authentication.
+Use the updated `pi-chat` extension. `run-server.sh` enables Pi commands and the required pane input.
 
 In an open chat, type `/` or tap **+ → Commands**. Select a prompt or skill, add optional arguments, and tap **Send**. This does not change the shared PC draft. See the [API contract](docs/pi-commands-api.md).
 
@@ -46,43 +47,31 @@ Update Android, the bridge, and the `pi-chat` extension. No new bridge flag is r
 
 ## Stop a Pi run from chat
 
-Update Android, the bridge, and the `pi-chat` extension. Start the bridge as usual with pane input enabled (`run-server.sh` enables it by default). Keep your existing bind and tmux socket arguments. Enable pane input only on a trusted network.
+Update Android, the bridge, and the `pi-chat` extension. Start the bridge as usual with pane input enabled (`run-server.sh` enables it by default). Enable pane input only on a trusted network.
 
 Send a prompt from Android, then tap **Stop** next to the working indicator. Pi runs its normal Escape action and restores queued messages to the draft. The phone keeps the chat open and shows when Pi is no longer working. See the [API contract](docs/pi-stop-api.md).
 
 ## Start a fresh Pi session from chat
 
-Update the bridge and `pi-chat` extension, then start the bridge with:
-
-```sh
-./server/run-server.sh --enable-pi-new-session
-```
-
-Keep your existing bind and tmux socket arguments. The script also enables the required pane input. Enable this only on a trusted network: the bridge has no authentication.
+Update the bridge and `pi-chat` extension. `run-server.sh` enables new sessions and the required pane input.
 
 When Pi is idle and the shared draft is empty, tap **+ → New session**. This starts a fresh conversation in the same pane without deleting the old session. Tap **Reopen chat** to read the current session after Pi accepts the request. See the [API contract](docs/pi-new-session-api.md).
 
 ## Browse and continue Pi conversation history
 
-Update Android, the bridge, and the `pi-chat` extension. Restart Pi with the updated extension and start the bridge with:
-
-```sh
-./server/run-server.sh --enable-pi-history
-```
-
-Keep your existing bind and tmux socket arguments. Enable this only on a trusted network: the unauthenticated bridge exposes inactive conversation branches as well as the current one. Continuing from a point also requires pane input, which the script enables.
+Update Android, the bridge, and the `pi-chat` extension. Restart Pi with the updated extension. `run-server.sh` enables history and the pane input required to continue from a point. Use only on a trusted network: the unauthenticated bridge exposes inactive conversation branches as well as the current one.
 
 Open a live chat and tap **History**. Select a point and tap **Continue from here**, with or without a summary. Pi must be idle and the shared draft empty. This changes the conversation, not your files. See the [API contract](docs/pi-history-api.md).
 
 ## Review and commit Git changes from Android
 
-Update Android and the bridge. Start the bridge with `--enable-git-changes`, keeping your existing bind and tmux socket arguments. The flag is off by default and independent of pane input. It lets reachable peers read diffs and create local commits, so enable it only on a trusted network. No Pi extension update is needed.
+Update Android and the bridge. `run-server.sh` enables Git changes, letting reachable peers read diffs and create local commits. Use only on a trusted network. No Pi extension update is needed.
 
 Open a live Pi chat and tap **Changes**. Review the diffs, select whole files, enter a commit message, and tap **Commit**. The bridge resolves the worktree from the pane on the PC and does not push. See the [API contract](docs/git-changes-api.md).
 
 ## Start Pi through the bridge
 
-Enable `--enable-start-agent` on the PC bridge to allow reachable peers to start Pi. It is off by default and independent of `--enable-pane-input`. Use only on a trusted network: the bridge has no authentication. To opt in without the pane-input flag that `run-server.sh` adds, run the bridge directly:
+`run-server.sh` lets reachable peers start Pi. Use only on a trusted network: the bridge has no authentication. To enable agent launch without pane input or the other launcher capabilities, run the bridge directly:
 
 ```sh
 cargo run --release --locked --manifest-path server/Cargo.toml -- --enable-start-agent

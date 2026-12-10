@@ -12,6 +12,7 @@ mod http;
 #[derive(Default)]
 pub(crate) struct Capabilities {
     pub(crate) pane_input: bool,
+    pub(crate) terminal_input: bool,
     pub(crate) pi_commands: bool,
     pub(crate) pi_history: bool,
     pub(crate) pi_new_session: bool,

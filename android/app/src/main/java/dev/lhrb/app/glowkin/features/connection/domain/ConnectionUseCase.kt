@@ -7,6 +7,7 @@ data class Snapshot(
     val revision: String,
     val workspace: Workspace? = null,
     val startAgentEnabled: Boolean = false,
+    val terminalInputEnabled: Boolean = false,
 )
 
 sealed interface Workspace {
