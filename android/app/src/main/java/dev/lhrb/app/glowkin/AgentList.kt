@@ -138,16 +138,7 @@ internal fun AgentList(
                     }
                 }
                 items(section.windows, key = rowKey) { window ->
-                    Column {
-                        AgentWindowRow(window, state, onSelectPane)
-                        if (section.terminal && window.folder != null && state.snapshot?.startAgentEnabled == true) {
-                            TextButton(
-                                onClick = { onStartAgent(window) },
-                                enabled = !mutating && state.startAgentTarget(window) != null,
-                                modifier = Modifier.padding(start = 26.dp),
-                            ) { Text("New agent here") }
-                        }
-                    }
+                    AgentWindowRow(window, state, onSelectPane)
                 }
             } else {
                 item(key = section.key) {
