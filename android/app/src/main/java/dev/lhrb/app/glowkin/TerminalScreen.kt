@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -12,6 +13,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
@@ -36,6 +38,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.TerminalPane
@@ -114,11 +117,20 @@ internal fun TerminalScreen(
                     .padding(horizontal = 16.dp, vertical = 8.dp),
             ) {
                 pane.output?.let { output ->
-                    SelectionContainer { Text(output, style = terminalText) }
+                    val visibleOutput = remember(output) {
+                        // tmux pads the capture to the pane height. Follow text, not empty rows.
+                        val lastContent = output.indexOfLast { !it.isWhitespace() }
+                        if (lastContent == -1) "" else {
+                            val lineEnd = output.indexOf('\n', lastContent + 1)
+                            if (lineEnd == -1) output else output.substring(0, lineEnd)
+                        }
+                    }
+                    SelectionContainer { Text(visibleOutput, style = terminalText) }
                 }
             }
             if (showInput) {
                 val error = remember(pane.draft) { terminalCommandError(pane.draft) }
+                val canRun = inputEnabled && pane.draft.isNotEmpty() && error == null
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -132,15 +144,20 @@ internal fun TerminalScreen(
                         label = { Text("Command") },
                         textStyle = terminalText,
                         singleLine = true,
-                        keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Done),
+                        keyboardOptions = KeyboardOptions(
+                            capitalization = KeyboardCapitalization.None,
+                            autoCorrectEnabled = false,
+                            imeAction = ImeAction.Send,
+                        ),
+                        keyboardActions = KeyboardActions(onSend = { if (canRun) onSubmit() }),
                         isError = error != null,
-                        supportingText = error?.let { { Text(it) } },
+                        supportingText = { Text(error ?: "Draft until you tap Run or Send.") },
                     )
                     Button(
                         onClick = onSubmit,
-                        enabled = inputEnabled && pane.draft.isNotEmpty() && error == null,
+                        enabled = canRun,
                         modifier = Modifier.padding(top = 8.dp),
-                    ) { Text("Submit") }
+                    ) { Text("Run") }
                 }
                 TerminalKeys(inputEnabled, pane.draft.isEmpty(), onKey)
             }
@@ -152,7 +169,7 @@ internal fun TerminalScreen(
 private fun TerminalKeys(enabled: Boolean, emptyDraft: Boolean, onKey: (TerminalInputKey) -> Unit) {
     Surface(color = MaterialTheme.colorScheme.surfaceContainerLow) {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val columns = if (maxWidth >= 336.dp) 6 else 3
+            val columns = if (maxWidth >= 280.dp) 4 else 3
             Column {
                 TerminalInputKey.entries.chunked(columns).forEach { keys ->
                     Row {
@@ -160,6 +177,7 @@ private fun TerminalKeys(enabled: Boolean, emptyDraft: Boolean, onKey: (Terminal
                             val (label, description) = when (key) {
                                 TerminalInputKey.ENTER -> "Enter" to "Enter"
                                 TerminalInputKey.ESCAPE -> "Esc" to "Escape"
+                                TerminalInputKey.CTRL_C -> "Ctrl+C" to "Control C"
                                 TerminalInputKey.UP -> "↑" to "Up arrow"
                                 TerminalInputKey.DOWN -> "↓" to "Down arrow"
                                 TerminalInputKey.LEFT -> "←" to "Left arrow"
@@ -178,6 +196,7 @@ private fun TerminalKeys(enabled: Boolean, emptyDraft: Boolean, onKey: (Terminal
                                 )
                             }
                         }
+                        if (keys.size < columns) Spacer(Modifier.weight((columns - keys.size).toFloat()))
                     }
                 }
             }

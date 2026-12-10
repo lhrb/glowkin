@@ -1856,6 +1856,7 @@ fn terminal_input_preserves_literal_bytes_and_locks_during_pi_registration() {
     );
     let bridge = Bridge::start_with_input_args(&tmux, &[ENABLE_TERMINAL_INPUT]);
     let workspace = bridge.workspace();
+    assert_eq!(window_named(&workspace, "target")["mode"], "terminal");
     let target = pane_target(&workspace, "target");
     let focused = pane_target(&workspace, "focus");
     let focus = || {
@@ -1901,6 +1902,7 @@ fn terminal_input_preserves_literal_bytes_and_locks_during_pi_registration() {
         ("left", b"\x1b[D"),
         ("right", b"\x1b[C"),
         ("backspace", b"\x7f"),
+        ("ctrl-c", b"\x03"),
         ("ctrl-o", b"\x0f"),
     ] {
         assert_eq!(
@@ -1925,6 +1927,7 @@ fn terminal_input_preserves_literal_bytes_and_locks_during_pi_registration() {
     for input in [
         json!({"text": "blocked"}),
         json!({"key": "enter"}),
+        json!({"key": "ctrl-c"}),
         json!({"command": "blocked"}),
     ] {
         assert_eq!(bridge.send_input(&target, input, ""), (409, String::new()));

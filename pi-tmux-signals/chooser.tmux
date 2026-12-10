@@ -18,5 +18,8 @@ set-hook -g client-attached[18765] { if-shell -F '#{E:@glowkin-pi-can-acknowledg
 # Match complete pane IDs in this window. The first matching state wins.
 set-option -s @glowkin-pi-chooser-suffix '#{?#{E:@glowkin-pi-lease-live},#{?#{E:@glowkin-pi-window-unread},#[default] ●,}#{?#{P:#{?#{m:*|#{pane_id}:permission|*,#{@glowkin-pi-signals}},1,}},#[default] [permission],#{P:#{?#{m:*|#{pane_id}:needs_input|*,#{@glowkin-pi-signals}},1,}},#[default] [needs input],#{P:#{?#{m:*|#{pane_id}:busy|*,#{@glowkin-pi-signals}},1,}},#[default] [busy],#{P:#{?#{m:*|#{pane_id}:done|*,#{@glowkin-pi-signals}},1,}},#[default] [done],#{P:#{?#{m:*|#{pane_id}:idle|*,#{@glowkin-pi-signals}},1,}},#[default] [idle],},}'
 
+# Window rows use their active pane. Match a complete pane ID in the topic snapshot.
+set-option -s @glowkin-pi-chooser-topic '#{?#{&&:#{E:@glowkin-pi-lease-live},#{m:*|#{pane_id}_*,#{@glowkin-pi-topics}}}, · #{s/^.*[|]#{pane_id}_([^|]*)[|].*$/\1/:@glowkin-pi-topics},}'
+
 # Keep the stock chooser format, arguments, and selection command.
-bind-key -T prefix w choose-tree -Zw -F '#{E:tree_mode_format}#{?window_format,#{E:@glowkin-pi-chooser-suffix},}'
+bind-key -T prefix w choose-tree -Zw -F '#{E:tree_mode_format}#{?window_format,#{E:@glowkin-pi-chooser-suffix}#{E:@glowkin-pi-chooser-topic},}'

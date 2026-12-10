@@ -7,4 +7,4 @@ sealed interface TerminalRead {
     data object Unavailable : TerminalRead
 }
 
-enum class TerminalInputKey { ENTER, ESCAPE, UP, DOWN, LEFT, RIGHT }
+enum class TerminalInputKey { ENTER, ESCAPE, CTRL_C, UP, DOWN, LEFT, RIGHT }

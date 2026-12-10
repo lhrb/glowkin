@@ -27,6 +27,8 @@ For a different tmux socket or fewer capabilities, run the bridge directly with 
 
 Update Android and the bridge, then tap a row under **Terminals** to see its tmux pane. The view is read-only unless you start the bridge with `--enable-terminal-input`, which is independent of Pi chat input. For example, `./server/run-server.sh --bind 192.168.178.20 --enable-terminal-input`. Only opt in on a trusted network: reachable peers can send commands to tmux panes.
 
+A pane stays under **Terminals** while it runs a foreground program such as a dev server. Reopen it to see its text output, or tap **Ctrl+C** to send an interrupt when input is enabled.
+
 If you start Pi in the pane and the bridge verifies its chat registration, Android moves the window into the agent list and opens chat in place of Terminal. See the [API contract](docs/workspace-pane-mode-api.md#terminal-v1).
 
 ## Run Pi prompts and skills from Android

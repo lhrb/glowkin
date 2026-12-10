@@ -23,4 +23,6 @@ Existing windows and names passed with `new-window -n` or `new-session -n`
 are left alone. You can rename any window with
 `Ctrl+b ,`. The extension does not require Pi or Pi signals.
 
+For automatic Pi conversation topics beside herd names in `Ctrl+b w`, see [Pi signals](../pi-tmux-signals/README.md).
+
 Verify on a private server with `bash tmux-herd-names/tests/verify.sh`.

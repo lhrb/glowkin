@@ -110,6 +110,7 @@ pub(crate) enum PaneKey {
     Left,
     Right,
     Backspace,
+    CtrlC,
     CtrlO,
 }
 

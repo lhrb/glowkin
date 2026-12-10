@@ -85,7 +85,7 @@ class HttpSnapshotTransportTest {
 
     @Test fun terminalInputUsesTaggedCommandsAndKeysWithoutReplay() {
         val requests = mutableListOf<String>()
-        serve(listOf(503 to "", 403 to "", 409 to "", 204 to ""), requests, extraHeaders = { index ->
+        serve(listOf(503 to "", 403 to "", 409 to "", 204 to "", 204 to ""), requests, extraHeaders = { index ->
             if (index == 0) "Retry-After: 0\r\n" else ""
         }) { endpoint ->
             val transport = transport(timeoutMillis = 1000)
@@ -93,8 +93,11 @@ class HttpSnapshotTransportTest {
             assertEquals(ChangeOutcome.REJECTED, transport.sendTerminalKey(endpoint, target, TerminalInputKey.ESCAPE))
             assertEquals(ChangeOutcome.TARGET_UNAVAILABLE, transport.sendTerminalKey(endpoint, target, TerminalInputKey.DOWN))
             assertEquals(ChangeOutcome.APPLIED, transport.sendTerminalKey(endpoint, target, TerminalInputKey.ENTER))
+            assertEquals(ChangeOutcome.APPLIED, transport.sendTerminalKey(endpoint, target, TerminalInputKey.CTRL_C))
         }
-        val inputs = listOf("""{"command":"echo π"}""", """{"key":"escape"}""", """{"key":"down"}""", """{"key":"enter"}""")
+        val inputs = listOf(
+            """{"command":"echo π"}""", """{"key":"escape"}""", """{"key":"down"}""", """{"key":"enter"}""", """{"key":"ctrl-c"}""",
+        )
         assertEquals(inputs.size, requests.size)
         for ((request, input) in requests.zip(inputs)) {
             assertEquals("POST /v1/workspace/send-input HTTP/1.1", request.lineSequence().first())

@@ -18,10 +18,24 @@ struct Source {
     instance: String,
 }
 
-fn read_signal(reader: &mut impl BufRead) -> Option<(Source, &'static str)> {
+#[derive(Debug, Eq, PartialEq)]
+struct Signal {
+    source: Source,
+    state: &'static str,
+    topic: Option<String>,
+}
+
+const MAX_TOPIC_BYTES: usize = 64;
+// Pane, instance, longest state, topic, and three tabs plus newline.
+const MAX_FRAME_BYTES: u64 = 11 + 32 + 16 + MAX_TOPIC_BYTES as u64 + 4;
+
+fn read_signal(reader: &mut impl BufRead) -> Option<Signal> {
     // Cap the frame before allocating or validating. Invalid streams are closed.
     let mut frame = Vec::new();
-    reader.take(64).read_until(b'\n', &mut frame).ok()?;
+    reader
+        .take(MAX_FRAME_BYTES)
+        .read_until(b'\n', &mut frame)
+        .ok()?;
     let mut fields = str::from_utf8(&frame).ok()?.strip_suffix('\n')?.split('\t');
     let pane = fields.next()?;
     let instance = fields.next()?;
@@ -33,8 +47,16 @@ fn read_signal(reader: &mut impl BufRead) -> Option<(Source, &'static str)> {
         "done" => "done",
         _ => return None,
     };
+    let topic = fields.next();
     let digits = pane.strip_prefix('%')?;
     if fields.next().is_some()
+        || topic.is_some_and(|topic| {
+            topic.is_empty()
+                || topic.len() > MAX_TOPIC_BYTES
+                || !topic.chars().all(|c| {
+                    c.is_alphabetic() || c.is_numeric() || matches!(c, ' ' | '.' | '_' | '/' | '-')
+                })
+        })
         || digits.is_empty()
         || digits.len() > 10
         || !digits.bytes().all(|b| b.is_ascii_digit())
@@ -45,21 +67,21 @@ fn read_signal(reader: &mut impl BufRead) -> Option<(Source, &'static str)> {
     {
         return None;
     }
-    Some((
-        Source {
+    Some(Signal {
+        source: Source {
             pane: pane.into(),
             instance: instance.into(),
         },
         state,
-    ))
+        topic: topic.map(String::from),
+    })
 }
 
 enum Event {
     Signal {
         connection: u64,
         first: bool,
-        source: Source,
-        state: &'static str,
+        signal: Signal,
     },
     Closed {
         connection: u64,
@@ -71,19 +93,18 @@ enum Event {
 fn read_stream(connection: u64, stream: UnixStream, events: SyncSender<Event>) {
     let mut reader = BufReader::new(stream);
     let mut claimed = None;
-    while let Some((source, state)) = read_signal(&mut reader) {
+    while let Some(signal) = read_signal(&mut reader) {
         let first = claimed.is_none();
         if first {
-            claimed = Some(source.clone());
-        } else if claimed.as_ref() != Some(&source) {
+            claimed = Some(signal.source.clone());
+        } else if claimed.as_ref() != Some(&signal.source) {
             break;
         }
         if events
             .send(Event::Signal {
                 connection,
                 first,
-                source,
-                state,
+                signal,
             })
             .is_err()
         {
@@ -105,26 +126,25 @@ struct PaneConnection {
 struct Panes(HashMap<String, PaneConnection>);
 
 impl Panes {
-    fn observe(&mut self, event: Event) -> io::Result<Option<(Source, &'static str)>> {
+    fn observe(&mut self, event: Event) -> io::Result<Option<Signal>> {
         let output = match event {
             Event::Signal {
                 connection,
                 first,
-                source,
-                state,
+                signal,
             } => {
-                let owner = self.0.get(&source.pane);
+                let owner = self.0.get(&signal.source.pane);
                 if first && owner.is_none_or(|old| old.id < connection) {
                     self.0.insert(
-                        source.pane.clone(),
+                        signal.source.pane.clone(),
                         PaneConnection {
                             id: connection,
                             active: true,
                         },
                     );
-                    Some((source, state))
+                    Some(signal)
                 } else if !first && owner.is_some_and(|old| old.active && old.id == connection) {
-                    Some((source, state))
+                    Some(signal)
                 } else {
                     None
                 }
@@ -134,7 +154,11 @@ impl Panes {
                 if let Some(owner) = owner.filter(|old| old.active && old.id == connection) {
                     // Keep the watermark so a delayed first frame can't resurrect an old stream.
                     owner.active = false;
-                    Some((source, "gone"))
+                    Some(Signal {
+                        source,
+                        state: "gone",
+                        topic: None,
+                    })
                 } else {
                     None
                 }
@@ -204,13 +228,17 @@ fn receive(
                 Err(_) => break,
             },
         };
-        if let Some((source, state)) = panes.observe(event)? {
+        if let Some(signal) = panes.observe(event)? {
             if let Some(stdout) = &mut stdout {
-                writeln!(stdout, "{}\t{}\t{state}", source.pane, source.instance)?;
+                writeln!(
+                    stdout,
+                    "{}\t{}\t{}",
+                    signal.source.pane, signal.source.instance, signal.state
+                )?;
                 stdout.flush()?;
             }
             if let Some(chooser) = &mut chooser {
-                chooser.observe(source, state);
+                chooser.observe(signal);
             }
         }
     }
@@ -265,21 +293,44 @@ mod tests {
         for state in ["idle", "busy", "done", "needs_input", "needs_permission"] {
             let valid = format!("%1234567890\t{OLD}\t{state}\n");
             assert_eq!(
-                read_signal(&mut valid.as_bytes()).map(|(_, state)| state),
-                Some(state)
+                read_signal(&mut valid.as_bytes()).map(|signal| (signal.state, signal.topic)),
+                Some((state, None))
             );
         }
         for invalid in [
             format!("%0\t{OLD}\tidle"),
             format!("%0\t{OLD}\tgone\n"),
-            format!("%0\t{OLD}\tidle\textra\n"),
+            format!("%0\t{OLD}\tidle\textra\tfield\n"),
             format!("%0\t{OLD}\tneeds input\n"),
-            format!("%0\t{OLD}\tneeds_input\tprovider-key\n"),
             format!("%0\t{OLD}\t{}\n", "x".repeat(64)),
             format!("\x1b[0m\t{OLD}\tidle\n"),
             "%0\tsession/path\tidle\n".into(),
         ] {
             assert!(read_signal(&mut invalid.as_bytes()).is_none());
+        }
+    }
+
+    #[test]
+    fn accepts_only_bounded_topics_with_allowed_characters() {
+        let max_topic = "é".repeat(32);
+        for topic in ["Fix Android_2 / reconnect.v1-Ⅳ", &max_topic] {
+            let frame = format!("%1234567890\t{OLD}\tneeds_permission\t{topic}\n");
+            assert_eq!(
+                read_signal(&mut frame.as_bytes()).and_then(|signal| signal.topic),
+                Some(topic.into())
+            );
+        }
+        for topic in [
+            "",
+            &"é".repeat(33),
+            "#{pane_id}",
+            "a|b",
+            "x';",
+            "x\r",
+            "x\x1b",
+        ] {
+            let frame = format!("%0\t{OLD}\tidle\t{topic}\n");
+            assert!(read_signal(&mut frame.as_bytes()).is_none());
         }
     }
 
@@ -298,49 +349,64 @@ mod tests {
             pane: "%1".into(),
             instance: OLD.into(),
         };
-        let signal = |connection, first, source: &Source, state| Event::Signal {
-            connection,
-            first,
-            source: source.clone(),
-            state,
-        };
+        let signal =
+            |connection, first, source: &Source, state, topic: Option<&str>| Event::Signal {
+                connection,
+                first,
+                signal: Signal {
+                    source: source.clone(),
+                    state,
+                    topic: topic.map(String::from),
+                },
+            };
         let closed = |connection, source: &Source| Event::Closed {
             connection,
             source: source.clone(),
         };
-        let mut observe = |event| panes.observe(event).unwrap();
+        let mut observe = |event| {
+            panes
+                .observe(event)
+                .unwrap()
+                .map(|signal| (signal.source, signal.state, signal.topic))
+        };
         assert_eq!(
-            observe(signal(0, true, &original, "done")),
-            Some((original.clone(), "done"))
+            observe(signal(0, true, &original, "done", Some("Original"))),
+            Some((original.clone(), "done", Some("Original".into())))
         );
         assert_eq!(
-            observe(signal(1, true, &other, "idle")),
-            Some((other.clone(), "idle"))
+            observe(signal(1, true, &other, "idle", None)),
+            Some((other.clone(), "idle", None))
         );
         assert_eq!(
-            observe(signal(3, true, &replacement, "idle")),
-            Some((replacement.clone(), "idle"))
+            observe(signal(3, true, &replacement, "idle", None)),
+            Some((replacement.clone(), "idle", None))
         );
         assert_eq!(
-            observe(signal(0, false, &original, "needs_permission")),
+            observe(signal(
+                0,
+                false,
+                &original,
+                "needs_permission",
+                Some("Late")
+            )),
             None
         );
         assert_eq!(observe(closed(0, &original)), None);
         assert_eq!(
             observe(closed(3, &replacement)),
-            Some((replacement.clone(), "gone"))
+            Some((replacement.clone(), "gone", None))
         );
-        assert_eq!(observe(signal(2, true, &original, "done")), None);
-        assert_eq!(observe(signal(2, false, &original, "idle")), None);
+        assert_eq!(observe(signal(2, true, &original, "done", None)), None);
+        assert_eq!(observe(signal(2, false, &original, "idle", None)), None);
         assert_eq!(observe(closed(2, &original)), None);
         assert_eq!(
-            observe(signal(4, true, &replacement, "busy")),
-            Some((replacement, "busy"))
+            observe(signal(4, true, &replacement, "busy", None)),
+            Some((replacement, "busy", None))
         );
         assert_eq!(
-            observe(signal(1, false, &other, "busy")),
-            Some((other.clone(), "busy"))
+            observe(signal(1, false, &other, "busy", None)),
+            Some((other.clone(), "busy", None))
         );
-        assert_eq!(observe(closed(1, &other)), Some((other, "gone")));
+        assert_eq!(observe(closed(1, &other)), Some((other, "gone", None)));
     }
 }

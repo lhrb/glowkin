@@ -1298,6 +1298,7 @@ fn input_command(body: &[u8]) -> Option<PaneInputCommand> {
             "left" => PaneKey::Left,
             "right" => PaneKey::Right,
             "backspace" => PaneKey::Backspace,
+            "ctrl-c" => PaneKey::CtrlC,
             "ctrl-o" => PaneKey::CtrlO,
             _ => return None,
         }),
@@ -1808,6 +1809,7 @@ mod tests {
             "left",
             "right",
             "backspace",
+            "ctrl-c",
             "ctrl-o",
         ] {
             let command = parse_input(&format!(r#"{{"key":"{name}"}}"#)).unwrap();
@@ -1820,6 +1822,7 @@ mod tests {
                     | ("left", PaneInput::Key(PaneKey::Left))
                     | ("right", PaneInput::Key(PaneKey::Right))
                     | ("backspace", PaneInput::Key(PaneKey::Backspace))
+                    | ("ctrl-c", PaneInput::Key(PaneKey::CtrlC))
                     | ("ctrl-o", PaneInput::Key(PaneKey::CtrlO))
             ));
         }
@@ -1844,6 +1847,8 @@ mod tests {
             r#"{"key":{"enter":null}}"#,
             r#"{"key":"Enter"}"#,
             r#"{"key":"ctrl+o"}"#,
+            r#"{"key":"ctrl_c"}"#,
+            r#"{"key":"C-c"}"#,
             r#"{"Key":"enter"}"#,
             r#"{"key":"enter","text":"x"}"#,
             r#"{"key":"enter","key":"escape"}"#,

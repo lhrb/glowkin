@@ -1,4 +1,4 @@
-use crate::Source;
+use crate::{Signal, Source};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs::Metadata;
@@ -9,6 +9,7 @@ use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const OPTION: &str = "@glowkin-pi-signals";
+const TOPICS_OPTION: &str = "@glowkin-pi-topics";
 const RENEW: Duration = Duration::from_secs(2);
 const LEASE_SECONDS: u64 = 6;
 
@@ -16,6 +17,7 @@ struct PaneState {
     instance: String,
     label: &'static str,
     attention_event: Option<u128>,
+    topic: Option<String>,
 }
 
 pub(crate) struct Chooser {
@@ -23,6 +25,7 @@ pub(crate) struct Chooser {
     generation: String,
     next_server_check: Option<Instant>,
     states: HashMap<String, PaneState>,
+    topics_dirty: bool,
     pending: HashMap<String, bool>,
     last_event: u128,
     next_refresh: Instant,
@@ -43,6 +46,7 @@ impl Chooser {
             generation,
             next_server_check: expected.map(|_| Instant::now()),
             states: HashMap::new(),
+            topics_dirty: true, // Clear any snapshot left by the preceding receiver.
             pending: HashMap::new(),
             last_event: 0,
             next_refresh: Instant::now(),
@@ -50,24 +54,35 @@ impl Chooser {
         })
     }
 
-    pub(crate) fn observe(&mut self, source: Source, state: &'static str) {
+    pub(crate) fn observe(&mut self, signal: Signal) {
+        let Signal {
+            source,
+            state,
+            topic,
+        } = signal;
         let Source { pane, instance } = source;
         let attention = matches!(state, "done" | "needs_input" | "needs_permission");
         if state == "gone" {
-            if self.states.remove(&pane).is_none() {
+            let Some(old) = self.states.remove(&pane) else {
                 return;
-            }
+            };
+            self.topics_dirty |= old.topic.is_some();
         } else {
             let label = if state == "needs_permission" {
                 "permission"
             } else {
                 state
             };
-            if self
-                .states
-                .get(&pane)
-                .is_some_and(|old| old.instance == instance && old.label == label)
-            {
+            let old = self.states.get_mut(&pane);
+            let topic_changed =
+                old.as_ref().and_then(|old| old.topic.as_deref()) != topic.as_deref();
+            self.topics_dirty |= topic_changed;
+            if let Some(old) = old.filter(|old| old.instance == instance && old.label == label) {
+                if topic_changed {
+                    old.topic = topic;
+                    // A title change is not a state transition or a new unread event.
+                    self.refresh();
+                }
                 return;
             }
             let attention_event = attention.then(|| {
@@ -83,6 +98,7 @@ impl Chooser {
                     instance,
                     label,
                     attention_event,
+                    topic,
                 },
             );
         }
@@ -104,10 +120,9 @@ impl Chooser {
         // path cannot inherit a stopped receiver's registration.
         let changed =
             i128::from(endpoint.ctime()) * 1_000_000_000 + i128::from(endpoint.ctime_nsec());
+        let value = format!("{encoded}:{}:{}:{changed}", endpoint.dev(), endpoint.ino());
         self.update(&format!(
-            "set-option -s @glowkin-pi-socket {encoded}:{}:{}:{changed}",
-            endpoint.dev(),
-            endpoint.ino()
+            "set-option -s @glowkin-pi-topic-endpoint {value} ; set-option -s @glowkin-pi-socket {value}"
         ))
     }
 
@@ -137,6 +152,7 @@ impl Chooser {
         match self.publish() {
             Ok(()) => {
                 self.pending.clear();
+                self.topics_dirty = false;
                 self.failed = false;
             }
             Err(err) if !self.failed => {
@@ -149,8 +165,26 @@ impl Chooser {
     }
 
     fn publish(&self) -> io::Result<()> {
-        let command = if self.states.is_empty() {
-            format!("set-option -suq {OPTION}")
+        // Write topics first so retrying a failed topic write can't recreate an acknowledged dot.
+        let mut command = String::new();
+        if self.topics_dirty {
+            let mut topics = String::new();
+            for (pane, state) in &self.states {
+                if let Some(topic) = &state.topic {
+                    write!(topics, "|{pane}_{topic}").expect("writing to a String cannot fail");
+                }
+            }
+            if topics.is_empty() {
+                write!(command, "set-option -suq {TOPICS_OPTION} ; ")
+                    .expect("writing to a String cannot fail");
+            } else {
+                // The validated topic alphabet excludes tmux syntax and the record delimiter.
+                write!(command, "set-option -s {TOPICS_OPTION} '{topics}|' ; ")
+                    .expect("writing to a String cannot fail");
+            }
+        }
+        if self.states.is_empty() {
+            write!(command, "set-option -suq {OPTION}").expect("writing to a String cannot fail");
         } else {
             // The lease hides labels if the receiver stops without seeing disconnects.
             let epoch = SystemTime::now()
@@ -195,8 +229,9 @@ impl Chooser {
                     .expect("writing to a String cannot fail");
                 }
             }
-            format!("set-option -sF {OPTION} '{snapshot}'")
-        };
+            write!(command, "set-option -sF {OPTION} '{snapshot}'")
+                .expect("writing to a String cannot fail");
+        }
         self.update(&command)
     }
 

@@ -80,16 +80,16 @@ open_chooser() {
   view send-keys C-b w
 }
 chooser_is() {
-  local row
+  local row suffix="${3:+ · $3}"
   row=$(view capture-pane -p | grep -m1 -E ': observed([* -]|$)') || return 1
-  if [[ -n $1 ]]; then [[ $row == *" [$1]" ]]; else [[ $row != *' ['* ]]; fi || return 1
+  if [[ -n $1 ]]; then [[ $row == *" [$1]$suffix" ]]; else [[ $row != *' ['* && $row != *' · '* ]]; fi || return 1
   case ${2:-} in
-    unread) [[ $row == *" ● [$1]" ]] ;;
+    unread) [[ $row == *" ● [$1]$suffix" ]] ;;
     seen) [[ $row != *' ● '* ]] ;;
   esac
 }
 expect_chooser() {
-  if ! wait_for chooser_is "$@"; then view capture-pane -p >&2; fail "Expected chooser label '${1:-none}' ${2:-}."; fi
+  if ! wait_for chooser_is "$@"; then view capture-pane -p >&2; fail "Expected chooser label '${1:-none}' ${2:-}${3:+ with topic '$3'}."; fi
 }
 close_chooser() {
   local target
@@ -100,7 +100,7 @@ close_chooser() {
   wait_for viewer_gone || fail "Viewer $target did not stop."
 }
 submit() {
-  client "$1" send-keys -t startup:observed -l 'offline run'
+  client "$1" send-keys -t startup:observed -l "${2:-Can you look at this?}"
   client "$1" send-keys -t startup:observed Enter
 }
 server_stopped() { ! work list-sessions >/dev/null 2>&1; }
@@ -156,6 +156,15 @@ expect_chooser idle
 submit "$configured"
 mark_wait first running
 expect_chooser busy
+touch "$root/first/release"
+mark_wait first settled
+expect_chooser done unread
+: > "$root/first/trace"
+rm -- "$root/first/release"
+
+submit "$configured" 'Can you fix Android reconnect?'
+mark_wait first running
+expect_chooser busy '' 'Fix Android reconnect'
 submit "$unconfigured"
 mark_wait nested running
 touch "$root/nested/release"
@@ -163,37 +172,47 @@ mark_wait nested settled
 client "$unconfigured" send-keys -t startup:observed C-d
 nested_dead() { [[ $(client "$unconfigured" display-message -p -t startup:observed '#{pane_dead}') == 1 ]]; }
 wait_for nested_dead || fail 'Unconfigured Pi did not exit.'
-expect_chooser busy
+expect_chooser busy '' 'Fix Android reconnect'
 no_opt_in
 touch "$root/first/release"
 mark_wait first settled
-expect_chooser done unread
+expect_chooser done unread 'Fix Android reconnect'
 work select-pane -t startup:observed -T 'unread-preview-canary'
 view send-keys Up
 previewed_observed() { view capture-pane -p | grep -qF '0:unread-preview-canary'; }
 wait_for previewed_observed || fail 'Chooser did not preview the observed window.'
 [[ $(work list-clients -F '#{window_name}') == plain ]] || fail 'Preview changed the current window.'
-expect_chooser done unread
+expect_chooser done unread 'Fix Android reconnect'
 view send-keys Enter
 selected_observed() { [[ $(work list-clients -F '#{window_name}') == observed ]]; }
 wait_for selected_observed || fail 'Chooser did not select the observed window.'
 view send-keys C-b w
-expect_chooser done seen
+expect_chooser done seen 'Fix Android reconnect'
 view send-keys q
 chooser_closed() { [[ $(work display-message -p -t startup:observed '#{pane_in_mode}') == 0 ]]; }
 wait_for chooser_closed || fail 'Chooser did not close before running Pi in the current window.'
+submit "$configured" /new
+no_topic() {
+  local topic
+  topic=$(work display-message -p -t startup:observed '#{E:@glowkin-pi-chooser-topic}') && [[ -z $topic ]]
+}
+wait_for no_topic || fail '/new did not clear the chooser topic.'
 : > "$root/first/trace"
 rm -- "$root/first/release"
-submit "$configured"
+submit "$configured" 'Can you fix Linux startup?'
 mark_wait first running
 active_busy() { [[ $(work display-message -p -t startup:observed '#{E:@glowkin-pi-chooser-suffix}') == '#[default] [busy]' ]]; }
 wait_for active_busy || fail 'Current window did not show busy without a dot.'
 touch "$root/first/release"
 mark_wait first settled
 view send-keys C-b w
-expect_chooser done seen
+expect_chooser done seen 'Fix Linux startup'
 close_chooser
-printf 'Fresh non-default server: chooser preview preserved unread completion; selection kept [done] but cleared the dot. An active Pi run finished without a dot. The nested unconfigured server stayed independent.\n'
+work send-keys -t startup:observed C-d
+open_chooser "$configured"
+expect_chooser ''
+close_chooser
+printf 'Fresh non-default server: preview preserved unread completion; selection cleared the dot. Vague prompts left no topic; useful prompts set one. /new and disconnect cleared it. The nested server stayed independent.\n'
 
 # Restart at once: no socket cleanup, rebuild, setup, or config changes in between.
 stop

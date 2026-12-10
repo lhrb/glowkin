@@ -662,6 +662,7 @@ fn input_key(key: PaneKey) -> &'static str {
         PaneKey::Left => "Left",
         PaneKey::Right => "Right",
         PaneKey::Backspace => "BSpace",
+        PaneKey::CtrlC => "C-c",
         PaneKey::CtrlO => "C-o",
     }
 }
@@ -842,11 +843,7 @@ fn mode_hint(command: &[u8], marker: &[u8]) -> Option<ModeHint> {
     if !marker.is_empty() {
         PiInstanceId::new(marker.strip_prefix("exited:")?)?;
     }
-    matches!(
-        command,
-        b"sh" | b"bash" | b"dash" | b"zsh" | b"fish" | b"ksh" | b"ash" | b"nu" | b"tcsh" | b"csh"
-    )
-    .then_some(ModeHint::Terminal)
+    Some(ModeHint::Terminal)
 }
 
 fn leased_signals(bytes: &[u8]) -> Option<(&str, &str)> {
@@ -968,15 +965,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn inventories_shells_and_keeps_unverified_pi_unknown() {
+    fn inventories_nonempty_commands_and_keeps_unverified_pi_unknown() {
         let marker = "0123456789abcdef0123456789abcdef";
         let rows = format!(
-            "/first\tbash\t\t1\t2\t$3\t@1\t%1\twork\tterm\n\
-             /second\tbash\texited:{marker}\t1\t2\t$3\t@2\t%2\twork\treturned\n\
-             /first\tbash\tbroken\t1\t2\t$3\t@3\t%3\twork\tbad marker\n\
-             /first\tnode\tactive:{marker}\t1\t2\t$3\t@4\t%4\twork\tpi candidate\n\
-             /first\tnode\t\t1\t2\t$3\t@5\t%5\twork\tunknown command\n\
-             /first\tbash\t\t1\t2\t$3\t@6\t\twork\tsplit\n\
+            "/first\tbash\t\t1\t2\t$3\t@1\t%1\twork\tshell\n\
+             /second\tnode\texited:{marker}\t1\t2\t$3\t@2\t%2\twork\texited Pi\n\
+             /first\tsleep\t\t1\t2\t$3\t@3\t%3\twork\tnon-shell\n\
+             /first\tnode\tactive:broken\t1\t2\t$3\t@4\t%4\twork\tbad marker\n\
+             /first\tnode\tactive:{marker}\t1\t2\t$3\t@5\t%5\twork\tpi candidate\n\
+             /first\tsleep\t\t1\t2\t$3\t@6\t\twork\tsplit\n\
              \t\tactive:{marker}\t1\t2\t$3\t@7\t%7\twork\tdead\n"
         );
         let (Workspace::Ready(session), candidates) =
@@ -987,14 +984,14 @@ mod tests {
         assert_eq!(session.windows[0].folder.as_ref().unwrap().name, "first");
         assert_eq!(session.windows[1].folder.as_ref().unwrap().name, "second");
         assert!(
-            session.windows[..2]
+            session.windows[..3]
                 .iter()
                 .all(|w| matches!(w.mode, Some(PaneMode::Terminal)))
         );
-        assert!(session.windows[2..].iter().all(|w| w.mode.is_none()));
+        assert!(session.windows[3..].iter().all(|w| w.mode.is_none()));
         assert_eq!(
             candidates,
-            [None, None, None, Some(marker.to_owned()), None, None, None]
+            [None, None, None, None, Some(marker.to_owned()), None, None]
         );
     }
 

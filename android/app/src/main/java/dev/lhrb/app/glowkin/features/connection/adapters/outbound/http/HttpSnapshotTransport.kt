@@ -53,7 +53,7 @@ internal class HttpSnapshotTransport @Inject constructor(private val http: Bridg
         sendTerminalInput(endpoint, target, TerminalInputDto(command = text))
 
     fun sendTerminalKey(endpoint: Endpoint, target: PaneTarget, key: TerminalInputKey): ChangeOutcome =
-        sendTerminalInput(endpoint, target, TerminalInputDto(key = key.name.lowercase()))
+        sendTerminalInput(endpoint, target, TerminalInputDto(key = key.name.lowercase().replace('_', '-')))
 
     private fun sendTerminalInput(endpoint: Endpoint, target: PaneTarget, input: TerminalInputDto): ChangeOutcome =
         when (mutate { api.sendTerminalInput(endpoint.workspaceUrl("send-input"), target.request(null).copy(input = input)) }?.code()) {

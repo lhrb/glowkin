@@ -9,9 +9,42 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 type RunState = "idle" | "busy" | "done";
 type Attention = "needs_input" | "needs_permission";
 type Signal = RunState | Attention;
-type SocketSource = string | (() => Promise<string | undefined>);
+type Endpoint = { path: string; identity: string; topics: boolean };
+type SocketSource = string | (() => Promise<Endpoint | undefined>);
 
 const runFile = promisify(execFile);
+
+const topicLeadIn = /^(?:(?:hi|hello|hey(?: there)?|please|kindly|okay|ok|thanks|thank you|would you mind|(?:can|could|would|will) you|i (?:need|want|would like) you to|i d like you to|let s)(?: |$))+/i;
+const vagueReply = /^(?:yes|no|sure|sounds good|go ahead|proceed|continue|help(?: me)?|look)$/i;
+const genericTask = /^(?:(?:look at|take a look(?: at)?|check|review|fix|do|handle|help (?:me )?with|continue with)(?: |$))?(?:this|that|it|these|those|something|anything)?$/i;
+
+function taskTopic(input: string): string | undefined {
+  // Clip before regex work and discard any word the scan limit may have split.
+  const prefix = input.slice(0, 1024);
+  const sample = prefix.length === input.length ? prefix : prefix.replace(/\S+$/u, "");
+  if (/^\s*\/\S/u.test(sample)) return; // Don't title from skill/template commands.
+  for (const part of sample.split(/[\r\n\u2028\u2029!?;]+|\.(?=\s|$)/u)) {
+    const words = part.normalize("NFC")
+      .replace(/\b(can)['’]t\b/gi, "$1 not")
+      .replace(/\bwon['’]t\b/gi, "will not")
+      .replace(/\b(do|does|did|is|are|was|were|could|would|should|must|has|have|had)n['’]t\b/gi, "$1 not")
+      .replace(/\p{M}/gu, "")
+      .replace(/[^\p{L}\p{N}._/-]+/gu, " ")
+      .trim()
+      .replace(topicLeadIn, "");
+    let topic = "";
+    for (const word of words.split(" ")) {
+      const next = topic ? `${topic} ${word}` : word;
+      if (Buffer.byteLength(next) > 64) break;
+      topic = next;
+    }
+    const task = topic.replace(/ (?:please|for me)$/i, "");
+    if (/\p{L}/u.test(task) && !vagueReply.test(task) && !genericTask.test(task)) {
+      // Capitalize the initial ASCII word without altering paths or the byte count.
+      return topic.replace(/^[a-z](?=[a-zA-Z]*(?: |$))/, (letter) => letter.toUpperCase());
+    }
+  }
+}
 
 function isSocketPath(path: string): boolean {
   return isAbsolute(path) && !path.includes("\0") && Buffer.byteLength(path) <= 107;
@@ -25,17 +58,17 @@ async function tmuxDiscovery(tmux: string) {
   async function lookup() {
     try {
       const { stdout } = await runFile("tmux", ["-N", "-S", socket, "display-message", "-p",
-        "#{pid}:#{start_time}\t#{@glowkin-pi-socket}"], { timeout: 1000, maxBuffer: 4096 });
-      const [generation, endpoint] = stdout.trimEnd().split("\t");
-      if (!generation.startsWith(`${pid}:`) || !endpoint) return;
-      return { generation, endpoint };
+        "#{pid}:#{start_time}\t#{@glowkin-pi-socket}\t#{@glowkin-pi-topic-endpoint}"], { timeout: 1000, maxBuffer: 4096 });
+      const [generation, endpoint, topicEndpoint, extra] = stdout.replace(/\n$/, "").split("\t");
+      if (!generation.startsWith(`${pid}:`) || !endpoint || extra !== undefined) return;
+      return { generation, endpoint, topics: topicEndpoint === endpoint };
     } catch {
       return;
     }
   }
   const initial = await lookup();
   if (!initial) return; // No opt-in: no publisher or retry timer.
-  return async () => {
+  return async (): Promise<Endpoint | undefined> => {
     const current = await lookup();
     if (!current || current.generation !== initial.generation) return;
     const [encoded, ...identity] = current.endpoint.split(":");
@@ -43,7 +76,9 @@ async function tmuxDiscovery(tmux: string) {
     const path = Buffer.from(encoded, "hex").toString("utf8");
     if (!isSocketPath(path)) return;
     const endpoint = await lstat(path, { bigint: true }).catch(() => undefined);
-    if (endpoint?.isSocket() && identity.join(":") === `${endpoint.dev}:${endpoint.ino}:${endpoint.ctimeNs}`) return path;
+    if (endpoint?.isSocket() && identity.join(":") === `${endpoint.dev}:${endpoint.ino}:${endpoint.ctimeNs}`) {
+      return { path, identity: current.endpoint, topics: current.topics };
+    }
   };
 }
 
@@ -54,13 +89,17 @@ function openPublisher(pane: string, path: SocketSource) {
   let retry: NodeJS.Timeout | undefined;
   let stopped = false;
   let state: Signal = "idle";
-  let sent: Signal | undefined;
+  let topic: string | undefined;
+  let topics = false;
+  let sent: string | undefined;
   let writable = false;
 
   function flush() {
-    if (!socket || !writable || sent === state) return;
-    sent = state;
-    writable = socket.write(`${pane}\t${instance}\t${state}\n`);
+    if (!socket || !writable) return;
+    const frame = `${pane}\t${instance}\t${state}${topics && topic ? `\t${topic}` : ""}\n`;
+    if (sent === frame) return;
+    sent = frame;
+    writable = socket.write(frame);
   }
 
   function scheduleRetry() {
@@ -71,7 +110,8 @@ function openPublisher(pane: string, path: SocketSource) {
 
   async function connect() {
     try {
-      const endpointPath = typeof path === "string" ? path : await path();
+      const discovered = typeof path === "function" ? await path() : undefined;
+      const endpointPath = typeof path === "string" ? path : discovered?.path;
       if (!endpointPath) {
         scheduleRetry();
         return;
@@ -99,11 +139,15 @@ function openPublisher(pane: string, path: SocketSource) {
       });
       connection.on("connect", async () => {
         // The stable path may have been rebound while connect was in flight.
-        if (typeof path === "function" && await path() !== endpointPath) {
-          connection.destroy();
-          return;
+        if (discovered && typeof path === "function") {
+          const current = await path();
+          if (current?.identity !== discovered.identity || current.topics !== discovered.topics) {
+            connection.destroy();
+            return;
+          }
         }
         if (stopped || socket !== connection) return;
+        topics = discovered?.topics ?? false;
         writable = true;
         flush();
       });
@@ -121,8 +165,9 @@ function openPublisher(pane: string, path: SocketSource) {
   void connect();
   return {
     instance,
-    publish(next: Signal) {
+    publish(next: Signal, nextTopic: string | undefined) {
       state = next;
+      topic = nextTopic;
       flush();
     },
     close() {
@@ -139,6 +184,8 @@ export default function (pi: ExtensionAPI) {
   if (manualPath !== undefined && !isSocketPath(manualPath)) return;
 
   let publisher: ReturnType<typeof openPublisher> | undefined;
+  let captureTopic = manualPath === undefined && process.env.GLOWKIN_PI_TOPICS !== "0";
+  let topic: string | undefined;
   let shutDown = false;
   let run: RunState = "idle";
   let stoppedNormally = false;
@@ -152,7 +199,12 @@ export default function (pi: ExtensionAPI) {
     return attention.size ? "needs_input" : run;
   }
 
-  const publish = () => publisher?.publish(visibleState());
+  const publish = () => publisher?.publish(visibleState(), topic);
+  pi.on("input", (event, ctx) => {
+    if (!captureTopic || shutDown || topic || ctx.mode !== "tui" || event.source !== "interactive") return;
+    topic = taskTopic(event.text);
+    if (topic) publish();
+  });
   const unsubscribe = pi.events.on("glowkin:attention", (event) => {
     if (!event || typeof event !== "object" || Array.isArray(event)) return;
     const provider: unknown = Object.getOwnPropertyDescriptor(event, "provider")?.value;
@@ -187,6 +239,10 @@ export default function (pi: ExtensionAPI) {
     }
     void tmuxDiscovery(tmux).then((discover) => {
       if (discover && !shutDown) attach(discover);
+      if (!discover) {
+        captureTopic = false;
+        topic = undefined;
+      }
     });
   });
   pi.on("session_shutdown", () => {
