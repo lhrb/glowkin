@@ -12,9 +12,9 @@ Start with stock Compose Material 3 and `GlowkinTheme`; neither decides the layo
 
 ## Worked example: Agent entry
 
-**Goal:** Find a candidate tmux window and open its Pi conversation. The inventory does not confirm Pi is running.
+**Goal:** Find a candidate pane and open its Pi conversation. The inventory does not confirm Pi is running.
 
-**Reading order:** `List title and secondary actions → inline notice when needed → window list`. The list is the focal point. In chat, the conversation and shared draft take priority.
+**Reading order:** `List title and secondary actions → inline notice when needed → pane list`. The list is the focal point. In chat, the conversation and shared draft take priority.
 
 **Interactions:** Tap an eligible agent row to check for Pi chat, or a Terminal row to view its pane output. Give an ineligible row a short reason without a tap action. Keep Connection available without competing with the list. Surface recovery next to the blocker.
 
@@ -23,7 +23,7 @@ Start with stock Compose Material 3 and `GlowkinTheme`; neither decides the layo
 - Keep stale rows visible but inactive. Distinguish missing inventory, no sessions, multiple sessions, unreadable tmux, and an empty session. Give each an actionable next step.
 - Show chat setup or bridge update guidance when structured chat is missing. Distinguish temporary unavailability from confirmed exit. An opened chat stays bound to the original pane and Pi instance. Never fall back to terminal output or raw input. An opened Terminal stays bound to its pane. Verified Pi registration replaces it with structured chat without carrying over the terminal draft.
 
-**Component picks:** Use a title bar, inline notice text, and a scrolling list with one row per window.
+**Component picks:** Use a title bar, inline notice text, and a scrolling list with one row per pane. Keep single-pane labels unchanged and distinguish split siblings.
 
 ## Implementation defaults
 

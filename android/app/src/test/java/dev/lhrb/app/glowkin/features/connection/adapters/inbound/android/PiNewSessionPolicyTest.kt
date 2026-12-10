@@ -9,7 +9,7 @@ class PiNewSessionPolicyTest {
     private val endpoint = Endpoint.parse("localhost", 8080)
     private val session = SessionTarget("session", "generation")
     private val target = PaneTarget(session, "window", "pane")
-    private val window = WorkspaceWindow("window", "name", "pane")
+    private val window = WorkspacePane("window", "name", "pane")
     private val workspace = Workspace.Ready(session, "name", listOf(window))
     private val state = ConnectionState(endpoint, ConnectionStatus.CONNECTED, Snapshot("bridge", workspace))
     private val chat = PiChatSnapshot("pi", "draft", "", emptyList(), null, PiActivity.IDLE, false, true)
@@ -45,7 +45,7 @@ class PiNewSessionPolicyTest {
         for (blocked in listOf(
             state.copy(stale = true), state.copy(needsReconciliation = true),
             state.copy(snapshot = Snapshot("restarted", workspace)),
-            state.copy(snapshot = Snapshot("bridge", workspace.copy(windows = emptyList()))),
+            state.copy(snapshot = Snapshot("bridge", workspace.copy(panes = emptyList()))),
         )) assertNull(pane.newSessionDraft(blocked, busy = false))
 
         assertNull(pane.newSessionDraft(state, busy = true))
@@ -97,7 +97,7 @@ class PiNewSessionPolicyTest {
             assertEquals("old local draft", selection.sync.view.recovery)
             selection.route = PiPaneRoute.Exited
             val unavailable = current.copy(snapshot = null)
-            val replacementPane = current.copy(snapshot = Snapshot("new-bridge", workspace.copy(windows = listOf(window.copy(paneId = "other")))))
+            val replacementPane = current.copy(snapshot = Snapshot("new-bridge", workspace.copy(panes = listOf(window.copy(paneId = "other")))))
             val replacementSession = current.copy(snapshot = Snapshot("new-bridge", workspace.copy(target = session.copy(generation = "other"))))
             assertNull(selection.freshChatForReopen(unavailable))
             assertNull(selection.freshChatForReopen(replacementPane))

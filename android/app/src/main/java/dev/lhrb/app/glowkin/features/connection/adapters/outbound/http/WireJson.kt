@@ -8,15 +8,15 @@ internal class WireProtocolException : IOException("Invalid bridge response")
 internal fun invalidProtocol(): Nothing = throw WireProtocolException()
 
 internal enum class WireShape {
-    SNAPSHOT, WORKSPACE, SESSION, WINDOWS, WINDOW, FOLDER, CHAT, MESSAGES, MESSAGE, TOOL_RUNS, TOOL_RUN,
+    SNAPSHOT, WORKSPACE, SESSION, PANES, PANE, FOLDER, CHAT, MESSAGES, MESSAGE, TOOL_RUNS, TOOL_RUN,
     WORK, WORK_TOOL, SUBAGENTS, SUBAGENT, DRAFT, COMMANDS, COMMAND_ITEMS, COMMAND, GIT_CHANGES, GIT_FILES, GIT_FILE,
     HISTORY, HISTORY_NODES, HISTORY_NODE, HISTORY_NAVIGATION, MODEL_SETTINGS, MODELS, MODEL, OTHER;
 
     fun child(field: String): WireShape = when {
         this == SNAPSHOT && field == "workspace" -> WORKSPACE
         this == WORKSPACE && field == "session" -> SESSION
-        this == SESSION && field == "windows" -> WINDOWS
-        this == WINDOW && field == "folder" -> FOLDER
+        this == SESSION && field == "panes" -> PANES
+        this == PANE && field == "folder" -> FOLDER
         this == CHAT && field == "messages" -> MESSAGES
         this == CHAT && field == "toolRuns" -> TOOL_RUNS
         this == CHAT && field == "work" -> WORK
@@ -32,7 +32,7 @@ internal enum class WireShape {
     }
 
     fun item(): WireShape = when (this) {
-        WINDOWS -> WINDOW
+        PANES -> PANE
         MESSAGES -> MESSAGE
         TOOL_RUNS -> TOOL_RUN
         SUBAGENTS -> SUBAGENT
@@ -52,7 +52,7 @@ internal enum class WireShape {
     fun forbidsNull(field: String): Boolean = when (this) {
         SNAPSHOT -> field == "workspace" || field == "paneInputEnabled"
         WORKSPACE -> field == "session"
-        WINDOW -> field == "paneId"
+        PANE -> field == "paneId" || field == "windowId" || field == "name" || field == "eligible"
         CHAT -> field == "sendEpoch" || field == "model" || field == "stopRevision" || field == "work"
         MESSAGE -> field == "toolState" || field == "outcome"
         WORK -> field == "tool" || field == "promptTitle" || field == "subagents"
@@ -63,7 +63,7 @@ internal enum class WireShape {
     }
 }
 
-private val SnapshotFields = setOf("protocolVersion", "revision", "workspace", "paneInputEnabled", "startAgentEnabled", "terminalInputEnabled", "closeWindowEnabled")
+private val SnapshotFields = setOf("protocolVersion", "revision", "workspace", "paneInputEnabled", "startAgentEnabled", "terminalInputEnabled")
 private val SubagentNonNullFields = setOf("task", "toolUses", "stopReason", "turnsUsed", "turnLimit", "waitingForAnswer")
 private val JsonToken = Pattern.compile(
     """\G[ \r\n\t]*(("(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*+")(?:[ \r\n\t]*(:))?|[{}\[\],]|(?:true|false|null|-?(?:0|[1-9][0-9]*+)(?:\.[0-9]++)?(?:[eE][+-]?[0-9]++)?)(?=[\],} \r\n\t]|\z))""",
@@ -97,7 +97,7 @@ internal fun Json.checkWireJson(raw: String, shape: WireShape): String {
             if (scope == null || scope.next !in FieldPositions) invalidProtocol()
             val key = decodeFromString<String>(matcher.group(2))
             if (scope.shape.checksDuplicate(key) && !scope.seen.add(key)) {
-                // Ambiguous optional folder metadata must not hide an otherwise valid window.
+                // Ambiguous optional folder metadata must not hide an otherwise valid pane.
                 if (scope.shape != WireShape.FOLDER) invalidProtocol()
                 scope.discard = true
             }

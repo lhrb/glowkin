@@ -67,14 +67,13 @@ internal data class SnapshotDto(
     val paneInputEnabled: JsonElement? = null,
     val startAgentEnabled: JsonElement = JsonPrimitive(false),
     val terminalInputEnabled: JsonElement = JsonPrimitive(false),
-    val closeWindowEnabled: JsonElement = JsonPrimitive(false),
 ) {
     fun toDomain(): Snapshot {
         if (protocolVersion.isString || protocolVersion.content != "1") invalidProtocol()
         paneInputEnabled?.strictBoolean() // Legacy v1 capability, not a chat input policy.
         return Snapshot(
             revision.requireId(), workspace?.toDomain(), startAgentEnabled.strictBoolean(),
-            terminalInputEnabled.strictBoolean(), closeWindowEnabled.strictBoolean(),
+            terminalInputEnabled.strictBoolean(),
         )
     }
 }
@@ -96,34 +95,37 @@ internal data class WorkspaceDto(val status: String, val session: SessionDto? = 
 
 @Serializable
 @JsonIgnoreUnknownKeys
-internal data class SessionDto(val id: String, val generation: String, val name: String, val windows: List<WindowDto>) {
-    fun toDomain() = Workspace.Ready(SessionTarget(id.requireId(), generation.requireId()), name, windows.map(WindowDto::toDomain))
+internal data class SessionDto(val id: String, val generation: String, val name: String, val panes: List<PaneDto>) {
+    fun toDomain() = Workspace.Ready(SessionTarget(id.requireId(), generation.requireId()), name, panes.map(PaneDto::toDomain))
 }
 
 @Serializable
 @JsonIgnoreUnknownKeys
-internal data class WindowDto(
-    val id: String,
+internal data class PaneDto(
+    val windowId: String,
     val name: String,
-    val paneId: String? = null,
+    val paneId: String,
+    val eligible: JsonElement = JsonPrimitive(true),
     val folder: JsonElement? = null,
     val activity: JsonElement? = null,
     val unread: JsonElement? = null,
     val mode: JsonElement? = null,
     val topic: JsonElement? = null,
 ) {
-    fun toDomain() = WorkspaceWindow(
-        id.requireId(), name, paneId?.requireId(), folder.toFolder(),
-        activity.toActivity().takeIf { paneId != null }, unread?.booleanOrNull() ?: false,
-        mode = if (paneId == null) WindowMode.UNKNOWN else mode.toWindowMode(),
-        topic = topic.stringOrNull(),
+    fun toDomain() = WorkspacePane(
+        windowId.requireTmuxId('@'), name, paneId.requireTmuxId('%'), folder.toFolder(),
+        activity.toActivity(), unread?.booleanOrNull() ?: false,
+        mode = mode.toPaneMode(), topic = topic.stringOrNull(), eligible = eligible.strictBoolean(),
     )
 }
 
-private fun JsonElement?.toWindowMode(): WindowMode = when (stringOrNull()) {
-    "terminal" -> WindowMode.TERMINAL
-    "pi" -> WindowMode.PI
-    else -> WindowMode.UNKNOWN
+private fun String.requireTmuxId(prefix: Char) =
+    takeIf { length > 1 && first() == prefix && drop(1).all { it in '0'..'9' } } ?: invalidProtocol()
+
+private fun JsonElement?.toPaneMode(): PaneMode = when (stringOrNull()) {
+    "terminal" -> PaneMode.TERMINAL
+    "pi" -> PaneMode.PI
+    else -> PaneMode.UNKNOWN
 }
 
 private fun JsonElement?.toFolder(): WorkspaceFolder? {

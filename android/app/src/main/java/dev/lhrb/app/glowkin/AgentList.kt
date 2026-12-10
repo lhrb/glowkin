@@ -1,12 +1,6 @@
 package dev.lhrb.app.glowkin
 
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.expandHorizontally
-import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.Orientation
-import androidx.compose.foundation.gestures.draggable
-import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -23,7 +17,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -40,7 +33,6 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -52,9 +44,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -62,13 +52,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import dev.lhrb.app.glowkin.features.connection.domain.ChangeOutcome
-import dev.lhrb.app.glowkin.features.connection.domain.CloseWindowTarget
 import dev.lhrb.app.glowkin.features.connection.domain.ConnectionState
 import dev.lhrb.app.glowkin.features.connection.domain.PaneActivity
 import dev.lhrb.app.glowkin.features.connection.domain.PaneTarget
-import dev.lhrb.app.glowkin.features.connection.domain.WindowMode
+import dev.lhrb.app.glowkin.features.connection.domain.PaneMode
 import dev.lhrb.app.glowkin.features.connection.domain.Workspace
-import dev.lhrb.app.glowkin.features.connection.domain.WorkspaceWindow
+import dev.lhrb.app.glowkin.features.connection.domain.WorkspacePane
 import dev.lhrb.app.glowkin.ui.theme.Phosphor
 import dev.lhrb.app.glowkin.ui.theme.PlexMono
 import dev.lhrb.app.glowkin.ui.theme.terminalMetadata
@@ -119,32 +108,20 @@ internal fun AgentList(
     actionError: String?,
     listState: LazyListState,
     onRefresh: () -> Unit,
-    onSelectPane: (WorkspaceWindow, PaneTarget) -> Unit,
-    onStartAgent: (WorkspaceWindow) -> Unit,
+    onSelectPane: (PaneTarget) -> Unit,
+    onStartAgent: (WorkspacePane) -> Unit,
     modifier: Modifier = Modifier,
-    onCloseWindow: ((CloseWindowTarget, String) -> Unit)? = null,
 ) {
     val workspace = state.snapshot?.workspace as? Workspace.Ready
-    val windows = workspace?.windows.orEmpty()
-    val sections = remember(windows) { windowSections(windows) }
-    // A malformed snapshot can repeat IDs. Keep every standalone row with positional keys in that case.
-    val rowKey: ((WorkspaceWindow) -> String)? = remember(windows) {
-        if (windows.distinctBy { it.id }.size == windows.size) ({ "window:${it.id}" }) else null
+    val panes = workspace?.panes.orEmpty()
+    val sections = remember(panes) { paneSections(panes) }
+    val siblingCounts = remember(panes) { panes.groupingBy { it.windowId }.eachCount() }
+    // Keep malformed duplicate rows visible, but their targets cannot be opened.
+    val rowKey: ((WorkspacePane) -> String)? = remember(panes) {
+        if (panes.distinctBy { it.rowKey }.size == panes.size) ({ it.rowKey }) else null
     }
-    var revealed by remember { mutableStateOf<CloseWindowTarget?>(null) }
-    val windowRow: @Composable (WorkspaceWindow) -> Unit = { window ->
-        val close = state.closeWindowTarget(window)?.takeIf { !mutating && onCloseWindow != null }
-        val isRevealed = close != null && revealed == close
-        SwipeCloseRow(
-            revealed = isRevealed,
-            onReveal = close?.let { target -> { show -> revealed = if (show) target else null } },
-            onClose = close?.let { target -> { revealed = null; onCloseWindow?.invoke(target, window.name) } },
-        ) { closeAction ->
-            AgentWindowRow(window, state, { selected, target ->
-                revealed = null
-                onSelectPane(selected, target)
-            }, isRevealed, closeAction)
-        }
+    val paneRow: @Composable (WorkspacePane) -> Unit = { pane ->
+        AgentPaneRow(pane, pane.label(siblingCounts.getValue(pane.windowId) > 1), state, onSelectPane)
     }
     LazyColumn(
         state = listState,
@@ -164,12 +141,12 @@ internal fun AgentList(
                         )
                     }
                 }
-                items(section.windows, key = rowKey) { window -> windowRow(window) }
+                items(section.panes, key = rowKey) { pane -> paneRow(pane) }
             } else {
                 item(key = section.key) {
-                    // Folder keys are snapshot-local. Anchor disclosure to the session and group's first window.
-                    key(state.snapshot?.revision, workspace?.target, section.windows.first().id) {
-                        FolderCard(label, section.windows, state, windowRow, onStartAgent, mutating)
+                    // Folder keys are snapshot-local. Anchor disclosure to the session and group's first pane.
+                    key(state.snapshot?.revision, workspace?.target, section.panes.first().rowKey) {
+                        FolderCard(label, section.panes, state, rowKey, paneRow, onStartAgent, mutating)
                     }
                 }
             }
@@ -198,25 +175,25 @@ private fun AgentListNotice(state: ConnectionState, mutating: Boolean, actionErr
                 ChangeOutcome.TARGET_UNAVAILABLE -> Text("Could not start an agent. Check the project window and Pi on the PC.")
                 ChangeOutcome.REJECTED -> Text("The PC bridge rejected the launch. Check that starting agents is enabled.")
                 ChangeOutcome.UNCERTAIN -> Text(if (state.needsReconciliation) {
-                    "Launch not confirmed. Wait for a fresh window list and check the PC before trying again."
+                    "Launch not confirmed. Wait for a fresh pane list and check the PC before trying again."
                 } else {
-                    "Launch not confirmed. Check the window list and the PC before trying again."
+                    "Launch not confirmed. Check the pane list and the PC before trying again."
                 })
                 else -> Unit
             }
             val guidance = when (workspace) {
                 is Workspace.Ready -> when {
-                    workspace.windows.isEmpty() -> "No tmux windows reported. Start Pi in a window on the PC."
-                    workspace.windows.all { it.mode == WindowMode.TERMINAL } -> null
-                    else -> "Choose a tmux window to check for Pi chat."
+                    workspace.panes.isEmpty() -> "No tmux panes reported. Start Pi in a pane on the PC."
+                    workspace.panes.all { it.mode == PaneMode.TERMINAL } -> null
+                    else -> "Choose a tmux pane to check for Pi chat."
                 }
-                Workspace.NoSession -> "Start a tmux session on the PC and run Pi in a window."
+                Workspace.NoSession -> "Start a tmux session on the PC and run Pi in a pane."
                 Workspace.MultipleSessions -> "Glowkin supports one tmux session at a time. Manage sessions on the PC."
                 Workspace.Unavailable -> "Cannot read tmux. Check that tmux and a session are running on the PC."
                 null -> if (state.snapshot == null) {
-                    "No window list. Open Settings → Connection to reconnect."
+                    "No pane list. Open Settings → Connection to reconnect."
                 } else {
-                    "This bridge does not report tmux windows. Update the PC bridge to open Pi chat."
+                    "This bridge does not report tmux panes. Update the PC bridge to open Pi chat."
                 }
             }
             if (guidance != null) Text(guidance, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -228,14 +205,15 @@ private fun AgentListNotice(state: ConnectionState, mutating: Boolean, actionErr
 @Composable
 private fun FolderCard(
     label: String,
-    windows: List<WorkspaceWindow>,
+    panes: List<WorkspacePane>,
     state: ConnectionState,
-    windowRow: @Composable (WorkspaceWindow) -> Unit,
-    onStartAgent: (WorkspaceWindow) -> Unit,
+    rowKey: ((WorkspacePane) -> String)?,
+    paneRow: @Composable (WorkspacePane) -> Unit,
+    onStartAgent: (WorkspacePane) -> Unit,
     mutating: Boolean,
 ) {
     var expanded by rememberSaveable { mutableStateOf(true) }
-    val isProject = windows.first().folder != null
+    val isProject = panes.first().folder != null
     OutlinedCard(
         modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
         colors = CardDefaults.outlinedCardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
@@ -258,7 +236,7 @@ private fun FolderCard(
             Column(Modifier.weight(1f)) {
                 Text(label, style = MaterialTheme.typography.titleLarge.copy(fontFamily = PlexMono))
                 Text(
-                    if (windows.size == 1) "1 window" else "${windows.size} windows",
+                    if (panes.size == 1) "1 pane" else "${panes.size} panes",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -271,14 +249,16 @@ private fun FolderCard(
             Icon(painterResource(R.drawable.ic_agent_disclosure), null, Modifier.rotate(rotation))
         }
         if (expanded) {
-            for (window in windows) {
-                HorizontalDivider(Modifier.padding(horizontal = 12.dp), color = MaterialTheme.colorScheme.outlineVariant)
-                windowRow(window)
+            for ((index, pane) in panes.withIndex()) {
+                key(rowKey?.invoke(pane) ?: index) {
+                    HorizontalDivider(Modifier.padding(horizontal = 12.dp), color = MaterialTheme.colorScheme.outlineVariant)
+                    paneRow(pane)
+                }
             }
         }
         if (expanded && isProject && state.snapshot?.startAgentEnabled == true) {
             HorizontalDivider(Modifier.padding(horizontal = 12.dp), color = MaterialTheme.colorScheme.outlineVariant)
-            val anchor = windows.firstOrNull { state.startAgentTarget(it) != null }
+            val anchor = panes.firstOrNull { state.startAgentTarget(it) != null }
             val enabled = !mutating && anchor != null
             Box(
                 Modifier.fillMaxWidth()
@@ -297,57 +277,17 @@ private fun FolderCard(
 }
 
 @Composable
-private fun SwipeCloseRow(
-    revealed: Boolean,
-    onReveal: ((Boolean) -> Unit)?,
-    onClose: (() -> Unit)?,
-    content: @Composable (CustomAccessibilityAction?) -> Unit,
-) {
-    var travel by remember { mutableFloatStateOf(0f) }
-    val threshold = with(LocalDensity.current) { 40.dp.toPx() }
-    val dragState = rememberDraggableState { travel += it }
-    Row(
-        Modifier.fillMaxWidth().draggable(
-            dragState, Orientation.Horizontal, enabled = onReveal != null,
-            reverseDirection = LocalLayoutDirection.current == LayoutDirection.Rtl,
-            onDragStarted = { travel = 0f },
-            onDragStopped = {
-                if (travel <= -threshold) onReveal?.invoke(true)
-                if (travel >= threshold) onReveal?.invoke(false)
-            },
-        ),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Box(Modifier.weight(1f)) {
-            content(onClose?.takeUnless { revealed }?.let { CustomAccessibilityAction("Close window…") { it(); true } })
-        }
-        AnimatedVisibility(visible = revealed, enter = expandHorizontally(), exit = shrinkHorizontally()) {
-            TextButton(
-                onClick = { if (revealed) onClose?.invoke() },
-                enabled = revealed && onClose != null,
-                modifier = Modifier.heightIn(min = 48.dp).padding(end = 4.dp),
-                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
-            ) {
-                Icon(painterResource(R.drawable.ic_close), contentDescription = null, modifier = Modifier.size(18.dp))
-                Text("Close window…", modifier = Modifier.padding(start = 4.dp))
-            }
-        }
-    }
-}
-
-@Composable
-private fun AgentWindowRow(
-    window: WorkspaceWindow,
+private fun AgentPaneRow(
+    pane: WorkspacePane,
+    label: String,
     state: ConnectionState,
-    onSelectPane: (WorkspaceWindow, PaneTarget) -> Unit,
-    closeRevealed: Boolean,
-    closeAction: CustomAccessibilityAction?,
+    onSelectPane: (PaneTarget) -> Unit,
 ) {
-    val terminal = window.mode == WindowMode.TERMINAL
-    val target = if (terminal) state.paneTarget(window) else state.chatTarget(window)
-    val unread = window.unread && !state.stale
-    val topic = window.topic.takeUnless { state.stale }
-    val activity = window.activity.takeIf { target != null }
+    val terminal = pane.mode == PaneMode.TERMINAL
+    val target = if (terminal) state.paneTarget(pane) else state.chatTarget(pane)
+    val unread = pane.unread && !state.stale
+    val topic = pane.topic.takeUnless { state.stale }
+    val activity = pane.activity.takeIf { target != null }
     val status = when (activity) {
         PaneActivity.BUSY -> "Working"
         PaneActivity.IDLE -> "Idle"
@@ -356,26 +296,25 @@ private fun AgentWindowRow(
         PaneActivity.PERMISSION -> "Permission"
         null -> when {
             state.stale -> "Stale"
-            target != null && window.mode == WindowMode.PI -> "Pi chat"
+            target != null && pane.mode == PaneMode.PI -> "Pi chat"
             target != null && !terminal -> "Can check"
             target != null -> null
-            window.paneId == null -> "No target"
+            !pane.eligible -> "Blocked"
             else -> "Unavailable"
         }
     }
     val statusColor = if (target != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-    val stackStatus = closeRevealed || LocalDensity.current.fontScale > 1.2f
-    val openLabel = when (window.mode) {
-        WindowMode.TERMINAL -> "Open terminal"
-        WindowMode.PI -> "Open Pi chat"
-        WindowMode.UNKNOWN -> "Check for Pi chat"
+    val stackStatus = LocalDensity.current.fontScale > 1.2f
+    val openLabel = when (pane.mode) {
+        PaneMode.TERMINAL -> "Open terminal"
+        PaneMode.PI -> "Open Pi chat"
+        PaneMode.UNKNOWN -> "Check for Pi chat"
     }
     val action = if (target == null) Modifier else Modifier.clickable(role = Role.Button, onClickLabel = openLabel) {
-        onSelectPane(window, target)
+        onSelectPane(target)
     }
     val rowSemantics = Modifier.semantics(mergeDescendants = true) {
         if (unread) stateDescription = "Unread"
-        if (closeAction != null) customActions = listOf(closeAction)
     }
     Column(
         Modifier.fillMaxWidth().then(action).then(rowSemantics)
@@ -388,8 +327,8 @@ private fun AgentWindowRow(
         ) {
             Icon(painterResource(R.drawable.ic_agent_window), null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
             if (unread) Box(Modifier.size(8.dp).background(MaterialTheme.colorScheme.primary, CircleShape))
-            Text(window.name, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-            if (!stackStatus && status != null) AgentWindowStatus(status, activity, statusColor, Modifier.width(104.dp))
+            Text(label, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+            if (!stackStatus && status != null) AgentPaneStatus(status, activity, statusColor, Modifier.width(104.dp))
         }
         if (topic != null) {
             Text(
@@ -401,9 +340,9 @@ private fun AgentWindowRow(
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        if (stackStatus && status != null) AgentWindowStatus(status, activity, statusColor, Modifier.padding(start = 26.dp, top = 4.dp))
+        if (stackStatus && status != null) AgentPaneStatus(status, activity, statusColor, Modifier.padding(start = 26.dp, top = 4.dp))
         if (terminal) {
-            window.folder?.let {
+            pane.folder?.let {
                 Text(
                     it.name,
                     Modifier.padding(start = 26.dp, top = 4.dp),
@@ -412,9 +351,9 @@ private fun AgentWindowRow(
                 )
             }
         }
-        if (window.paneId == null) {
+        if (!pane.eligible) {
             Text(
-                "No eligible pane. Run Pi in a single-pane window.",
+                "An active tmux hook blocks this pane.",
                 Modifier.padding(start = 26.dp, top = 4.dp),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -424,7 +363,7 @@ private fun AgentWindowRow(
 }
 
 @Composable
-private fun AgentWindowStatus(
+private fun AgentPaneStatus(
     status: String,
     activity: PaneActivity?,
     color: Color,
@@ -444,18 +383,22 @@ private fun AgentWindowStatus(
     }
 }
 
+private val WorkspacePane.rowKey get() = "pane:$windowId:$paneId"
+
+internal fun WorkspacePane.label(hasSiblings: Boolean) = if (hasSiblings) "$name ($paneId)" else name
+
 private const val TerminalsHeading = "Terminals"
 
-internal data class WindowSection(
+internal data class PaneSection(
     val heading: String?,
-    val windows: List<WorkspaceWindow>,
+    val panes: List<WorkspacePane>,
     val terminal: Boolean = false,
 ) {
     val key: String? get() = if (terminal) "terminals" else heading?.let { "group:$it" }
 }
 
-internal fun windowSections(windows: List<WorkspaceWindow>): List<WindowSection> {
-    val (terminals, candidates) = windows.partition { it.mode == WindowMode.TERMINAL }
+internal fun paneSections(panes: List<WorkspacePane>): List<PaneSection> {
+    val (terminals, candidates) = panes.partition { it.mode == PaneMode.TERMINAL }
     val grouped = candidates.groupBy { it.folder?.key }.toMutableMap()
     val ungrouped = grouped.remove(null).orEmpty()
     // Folder keys belong to this snapshot, so order project groups and suffixes by first appearance.
@@ -473,9 +416,9 @@ internal fun windowSections(windows: List<WorkspaceWindow>): List<WindowSection>
                 do { label = "$name (${suffix++})" } while (!usedLabels.add(label))
                 nextSuffix[name] = suffix
             }
-            add(WindowSection(label, rows))
+            add(PaneSection(label, rows))
         }
-        if (ungrouped.isNotEmpty()) add(WindowSection(ungroupedLabel, ungrouped))
-        if (terminals.isNotEmpty()) add(WindowSection(TerminalsHeading, terminals, terminal = true))
+        if (ungrouped.isNotEmpty()) add(PaneSection(ungroupedLabel, ungrouped))
+        if (terminals.isNotEmpty()) add(PaneSection(TerminalsHeading, terminals, terminal = true))
     }
 }

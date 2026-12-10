@@ -29,13 +29,7 @@ Update Android and the bridge, then tap a row under **Terminals** to see its tmu
 
 A pane stays under **Terminals** while it runs a foreground program such as a dev server. Reopen it to see its text output, or tap **Ctrl+C** to send an interrupt when input is enabled.
 
-If you start Pi in the pane and the bridge verifies its chat registration, Android moves the window into the agent list and opens chat in place of Terminal. See the [API contract](docs/workspace-pane-mode-api.md#terminal-v1).
-
-## Close an agent window from Android
-
-Use tmux 3.8 or newer and start the updated bridge with `--enable-close-window`, for example `./server/run-server.sh --bind 192.168.178.20 --enable-close-window`. Only enable it on a trusted network: any peer that can reach the bridge can close eligible tmux windows.
-
-In chat, tap **⋮ → Close window…**. In the agent list, swipe a verified Pi row left to reveal the same action. Confirm to stop Pi and close its terminal. The bridge refuses stale targets, split windows, and closes that could trigger configured tmux hooks.
+If you start Pi in the pane and the bridge verifies its chat registration, Android moves the pane into the agent list and opens chat in place of Terminal. Split panes appear as separate rows and open independently. See the [API contract](docs/workspace-pane-mode-api.md#terminal-v1).
 
 ## Run Pi prompts and skills from Android
 
@@ -85,7 +79,7 @@ Open a live Pi chat and tap **Changes**. Review the diffs, select whole files, e
 cargo run --release --locked --manifest-path server/Cargo.toml -- --enable-start-agent
 ```
 
-Send `POST /v1/workspace/start-agent` with `Content-Type: application/json` and a `Content-Length` of at most 256 bytes. Use the exact IDs from `GET /v1/connection/snapshot` for a live single-pane window with a project folder in the sole tmux session:
+Send `POST /v1/workspace/start-agent` with `Content-Type: application/json` and a `Content-Length` of at most 256 bytes. Use the exact IDs from `GET /v1/connection/snapshot` for a live pane with a project folder in the sole tmux session:
 
 ```json
 {"sessionId":"$0","generation":"1234-1712345678","windowId":"@2","paneId":"%3"}

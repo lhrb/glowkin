@@ -8,9 +8,9 @@ class TerminalPaneTest {
     private val endpoint = Endpoint.parse("localhost", 8080)
     private val session = SessionTarget("session", "generation")
     private val target = PaneTarget(session, "window", "pane")
-    private val window = WorkspaceWindow("window", "shell", "pane", mode = WindowMode.TERMINAL)
+    private val window = WorkspacePane("window", "shell", "pane", mode = PaneMode.TERMINAL)
 
-    private fun state(window: WorkspaceWindow = this.window, input: Boolean = true) = ConnectionState(
+    private fun state(window: WorkspacePane = this.window, input: Boolean = true) = ConnectionState(
         endpoint, ConnectionStatus.CONNECTED, Snapshot(
             "bridge", Workspace.Ready(session, "workspace", listOf(window)), terminalInputEnabled = input,
         ),
@@ -18,8 +18,8 @@ class TerminalPaneTest {
 
     @Test fun onlyKnownTerminalsOpenRawButAForegroundProgramDoesNotInvalidateAnOpenTerminal() {
         val terminal = state()
-        val unknown = state(window.copy(mode = WindowMode.UNKNOWN))
-        val pi = state(window.copy(mode = WindowMode.PI))
+        val unknown = state(window.copy(mode = PaneMode.UNKNOWN))
+        val pi = state(window.copy(mode = PaneMode.PI))
         assertFalse(PaneSelection.forOpen(unknown, unknown, target)!!.terminal)
         assertFalse(PaneSelection.forOpen(pi, pi, target)!!.terminal)
         assertNull(PaneSelection.forOpen(terminal, unknown, target))
@@ -45,7 +45,32 @@ class TerminalPaneTest {
             workspace = workspace.copy(target = session.copy(generation = "new")),
         ))))
         assertFalse(chosen.allowsTerminalInput(state(window.copy(paneId = "another"))))
-        assertFalse(chosen.allowsTerminalInput(state(window.copy(id = "another"))))
+        assertFalse(chosen.allowsTerminalInput(state(window.copy(windowId = "another"))))
+    }
+
+    @Test fun siblingsRouteIndependentlyAndBlockedPanesCannotOpenOrStayLive() {
+        val shown = state()
+        val snapshot = shown.snapshot!!
+        val workspace = snapshot.workspace as Workspace.Ready
+        val pi = window.copy(paneId = "other", mode = PaneMode.PI)
+        val piTarget = target.copy(paneId = pi.paneId)
+        val current = shown.copy(snapshot = snapshot.copy(workspace = workspace.copy(panes = listOf(pi, window))))
+        val terminal = PaneSelection.forOpen(current, current, target)!!
+        val chat = PaneSelection.forOpen(current, current, piTarget)!!
+        assertTrue(terminal.terminal)
+        assertFalse(chat.terminal)
+        assertTrue(terminal.allowsTerminalInput(current))
+        assertFalse(chat.allowsTerminalInput(current))
+        assertEquals(piTarget, current.chatTarget(pi))
+        assertNull(current.chatTarget(window))
+
+        val blocked = window.copy(eligible = false)
+        val updated = current.copy(snapshot = snapshot.copy(workspace = workspace.copy(panes = listOf(pi, blocked))))
+        assertNull(updated.paneTarget(blocked))
+        assertNull(PaneSelection.forOpen(current, updated, target))
+        assertFalse(terminal.matches(updated))
+        assertFalse(terminal.allowsTerminalInput(updated))
+        assertTrue(chat.matches(updated))
     }
 
     @Test fun transientFailureKeepsOutputAndDraftUntilAFreshRead() {

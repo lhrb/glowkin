@@ -282,16 +282,6 @@ internal class HttpSnapshotTransport @Inject constructor(private val http: Bridg
             else -> ChangeOutcome.UNCERTAIN
         }
 
-    fun closeWindow(target: CloseWindowTarget): ChangeOutcome = when (mutate {
-        api.closeWindow(target.endpoint.workspaceUrl("close-window"),
-            target.pane.request(target.instanceId).copy(bridgeRevision = target.bridgeRevision))
-    }?.code()) {
-        204 -> ChangeOutcome.APPLIED
-        409 -> ChangeOutcome.TARGET_UNAVAILABLE
-        400, 403, 404 -> ChangeOutcome.REJECTED
-        else -> ChangeOutcome.UNCERTAIN
-    }
-
     private fun mutate(request: suspend () -> Response<Unit>): Response<Unit>? = try {
         runBlocking { request().discardError() }
     } catch (_: IOException) {

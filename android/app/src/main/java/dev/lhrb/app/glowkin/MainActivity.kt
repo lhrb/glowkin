@@ -17,7 +17,6 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.input.KeyboardType
@@ -49,7 +48,6 @@ class MainActivity : ComponentActivity() {
     private var mutating by mutableStateOf(false)
     private var preview by mutableStateOf(PanePreview())
     private var recovering by mutableStateOf(true)
-    private var stopCount by mutableIntStateOf(0)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -66,9 +64,6 @@ class MainActivity : ComponentActivity() {
     private fun AppNavigation() {
         val backStack = rememberNavBackStack(Agents)
         var reconnectRequested by remember { mutableStateOf(false) }
-        var closeRequest by remember { mutableStateOf<CloseWindowPrompt?>(null) }
-        var closing by remember { mutableStateOf(false) }
-        var closeFailure by remember { mutableStateOf<String?>(null) }
         val active = backStack.last()
         val view = LocalView.current
         val goBack: () -> Unit = {
@@ -94,19 +89,6 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        val askToClose: (CloseWindowTarget, String) -> Unit = { target, name ->
-            SoftwareKeyboardControllerCompat(view).hide()
-            closeFailure = null
-            closeRequest = CloseWindowPrompt(target, name)
-        }
-
-        LaunchedEffect(stopCount) {
-            // Stopping the Activity invalidates the controller's completion callback.
-            if (closing) {
-                closing = false
-                closeFailure = closeWindowFailure(ChangeOutcome.UNCERTAIN)
-            }
-        }
         LaunchedEffect(state.status, reconnectRequested) {
             if (reconnectRequested && state.status == ConnectionStatus.CONNECTED) {
                 reconnectRequested = false
@@ -125,11 +107,10 @@ class MainActivity : ComponentActivity() {
                         AgentList(
                             shown, mutating, storageError, rememberLazyListState(),
                             onRefresh = connection::retry,
-                            onCloseWindow = askToClose,
                             onStartAgent = { anchor ->
                                 if (backStack.last() == Agents && !recovering) connection.startAgent(shown, anchor)
                             },
-                            onSelectPane = { _, target ->
+                            onSelectPane = { target ->
                                 if (backStack.last() == Agents && !recovering && connection.selectPane(shown, target)) {
                                     backStack.add(PaneDetail(target.windowId, target.paneId))
                                 }
@@ -169,7 +150,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 entry<PaneDetail> { destination ->
-                    PaneDestination(destination, onBack = goBack, onConnection = openConnection, onCloseWindow = askToClose)
+                    PaneDestination(destination, onBack = goBack, onConnection = openConnection)
                 }
             },
         )
@@ -183,33 +164,6 @@ class MainActivity : ComponentActivity() {
             entries = if (connectionGate) entries.takeLast(1) else entries,
             onBack = goBack,
         )
-        closeRequest?.let { request ->
-            val dismiss = { if (!closing) closeRequest = null }
-            AlertDialog(
-                onDismissRequest = dismiss,
-                title = { Text("Close ‘${request.name}’?") },
-                text = { Text(closeFailure ?: if (closing) "Closing window…" else "This will stop Pi and close its terminal.") },
-                confirmButton = {
-                    if (closeFailure == null) {
-                        TextButton(enabled = !closing && !mutating, onClick = {
-                            closing = true
-                            val origin = backStack.last()
-                            connection.closeWindow(request.target) { outcome ->
-                                closing = false
-                                closeFailure = closeWindowFailure(outcome)
-                                if (outcome == ChangeOutcome.APPLIED) {
-                                    closeRequest = null
-                                    if (origin is PaneDetail && backStack.last() == origin) goBack()
-                                }
-                            }
-                        }) { Text("Close window", color = if (!closing && !mutating) MaterialTheme.colorScheme.error else Color.Unspecified) }
-                    }
-                },
-                dismissButton = {
-                    TextButton(onClick = dismiss, enabled = !closing) { Text(if (closeFailure == null) "Cancel" else "Dismiss") }
-                },
-            )
-        }
     }
 
     @Composable
@@ -217,7 +171,6 @@ class MainActivity : ComponentActivity() {
         destination: PaneDetail,
         onBack: () -> Unit,
         onConnection: () -> Unit,
-        onCloseWindow: (CloseWindowTarget, String) -> Unit,
     ) {
         val pane = preview.takeIf {
             val target = it.selection?.target
@@ -225,9 +178,11 @@ class MainActivity : ComponentActivity() {
         }
         val chosen = pane?.selection
         val workspace = state.snapshot?.workspace as? Workspace.Ready
-        val title = workspace?.takeIf {
-            chosen != null && it.target == chosen.target.session && state.snapshot?.revision == chosen.revision
-        }?.windows?.firstOrNull { it.id == destination.windowId && it.paneId == destination.paneId }?.name
+        val title = if (chosen != null && state.snapshot?.revision == chosen.revision) {
+            workspace?.findPane(chosen.target)?.let { row ->
+                row.label(workspace.panes.count { it.windowId == row.windowId } > 1)
+            }
+        } else null
         val terminal = pane?.terminal
         if (chosen != null && terminal != null) {
             TerminalScreen(
@@ -243,16 +198,10 @@ class MainActivity : ComponentActivity() {
             )
             return
         }
-        val closeTarget = pane?.closeWindowTarget(state)
         DestinationScaffold(
             topBar = {
                 AppHeader(title ?: "Pi conversation", onBack) {
-                    PaneActions(
-                        onConnection = onConnection,
-                        onClose = closeTarget?.takeUnless { mutating }?.let { target ->
-                            { onCloseWindow(target, title ?: "Pi window") }
-                        },
-                    )
+                    PaneActions(onConnection)
                 }
             },
         ) { modifier ->
@@ -509,7 +458,6 @@ class MainActivity : ComponentActivity() {
     override fun onStart() { super.onStart(); connection.start(::renderConnection) }
     override fun onStop() {
         connection.stop()
-        stopCount++
         super.onStop()
     }
 }
@@ -538,32 +486,16 @@ private fun AppHeader(title: String, onBack: (() -> Unit)?, actions: @Composable
 }
 
 @Composable
-private fun PaneActions(onConnection: () -> Unit, onClose: (() -> Unit)?) {
+private fun PaneActions(onConnection: () -> Unit) {
     var expanded by remember { mutableStateOf(false) }
     Box {
         IconButton(onClick = { expanded = true }) {
             Icon(painterResource(R.drawable.ic_more_vert), contentDescription = "Conversation actions")
         }
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-            DropdownMenuItem(
-                text = { Text("Close window…") },
-                enabled = onClose != null,
-                onClick = { expanded = false; onClose?.invoke() },
-            )
             DropdownMenuItem(text = { Text("Connection") }, onClick = { expanded = false; onConnection() })
         }
     }
-}
-
-private data class CloseWindowPrompt(val target: CloseWindowTarget, val name: String)
-
-private fun closeWindowFailure(outcome: ChangeOutcome): String? = when (outcome) {
-    ChangeOutcome.APPLIED -> null
-    ChangeOutcome.TARGET_UNAVAILABLE -> "The window or Pi instance changed. Refresh the agent list before trying again."
-    ChangeOutcome.REJECTED -> "The bridge rejected the close. Check that closing windows is enabled on the PC."
-    ChangeOutcome.UNCERTAIN, ChangeOutcome.RECONCILIATION_REQUIRED ->
-        "Could not confirm the close. Check the agent list or the PC before trying again."
-    ChangeOutcome.NOT_CONNECTED -> "The bridge is not connected. Reconnect before trying again."
 }
 
 @Composable

@@ -28,13 +28,14 @@ pub(crate) enum Workspace {
 pub(crate) struct Session {
     pub target: Target,
     pub name: String,
-    pub windows: Vec<Window>,
+    pub panes: Vec<Pane>,
 }
 
-pub(crate) struct Window {
-    pub id: String,
+pub(crate) struct Pane {
+    pub window_id: String,
+    pub pane_id: String,
     pub name: String,
-    pub pane_id: Option<String>,
+    pub eligible: bool,
     pub folder: Option<Folder>,
     pub activity: Option<PaneActivity>,
     pub unread: bool,

@@ -218,18 +218,14 @@ fn encode_snapshot(
         "protocolVersion": 1,
         "revision": snapshot.revision,
         "startAgentEnabled": capabilities.start_agent,
-        "workspace": workspace_json(workspace, true),
+        "workspace": workspace_json(workspace),
     });
     let mut encoded = body.to_string();
     if encoded.len() > SNAPSHOT_BODY_LIMIT {
-        body["workspace"] = workspace_json(workspace, false);
+        body["workspace"] = workspace_json(&Workspace::Unavailable);
         encoded = body.to_string();
-        if encoded.len() > SNAPSHOT_BODY_LIMIT {
-            body["workspace"] = workspace_json(&Workspace::Unavailable, false);
-            encoded = body.to_string();
-        }
     }
-    // Fit the advertisement only after choosing the same inventory older clients received.
+    // The advertisement cannot displace the required inventory.
     body["paneInputEnabled"] = json!(capabilities.pane_input);
     let advertised = body.to_string();
     if advertised.len() <= SNAPSHOT_BODY_LIMIT {
@@ -239,13 +235,13 @@ fn encode_snapshot(
     }
     // Folder data may use only the budget left after the baseline response.
     if let Workspace::Ready(session) = workspace
-        && session.windows.iter().any(|window| window.folder.is_some())
+        && session.panes.iter().any(|pane| pane.folder.is_some())
         && let Some(entries) = body
-            .pointer_mut("/workspace/session/windows")
+            .pointer_mut("/workspace/session/panes")
             .and_then(Value::as_array_mut)
     {
-        for (entry, window) in entries.iter_mut().zip(&session.windows) {
-            if let Some(folder) = &window.folder {
+        for (entry, pane) in entries.iter_mut().zip(&session.panes) {
+            if let Some(folder) = &pane.folder {
                 entry["folder"] = json!({"key": folder.key, "name": folder.name});
             }
         }
@@ -253,7 +249,7 @@ fn encode_snapshot(
         if with_folders.len() <= SNAPSHOT_BODY_LIMIT {
             encoded = with_folders;
         } else {
-            for entry in body["workspace"]["session"]["windows"]
+            for entry in body["workspace"]["session"]["panes"]
                 .as_array_mut()
                 .unwrap()
             {
@@ -261,19 +257,15 @@ fn encode_snapshot(
             }
         }
     }
-    // Activity cannot displace any previously supported metadata or imply a pane target.
+    // Activity cannot displace any previously supported metadata.
     if let Workspace::Ready(session) = workspace
-        && session
-            .windows
-            .iter()
-            .any(|window| window.activity.is_some())
+        && session.panes.iter().any(|pane| pane.activity.is_some())
         && let Some(entries) = body
-            .pointer_mut("/workspace/session/windows")
+            .pointer_mut("/workspace/session/panes")
             .and_then(Value::as_array_mut)
     {
-        let mut added = false;
-        for (entry, window) in entries.iter_mut().zip(&session.windows) {
-            if let Some(activity) = window.activity.filter(|_| entry.get("paneId").is_some()) {
+        for (entry, pane) in entries.iter_mut().zip(&session.panes) {
+            if let Some(activity) = pane.activity {
                 entry["activity"] = json!(match activity {
                     PaneActivity::Busy => "busy",
                     PaneActivity::Idle => "idle",
@@ -281,32 +273,29 @@ fn encode_snapshot(
                     PaneActivity::NeedsInput => "needs_input",
                     PaneActivity::Permission => "permission",
                 });
-                added = true;
             }
         }
-        if added {
-            let with_activity = body.to_string();
-            if with_activity.len() <= SNAPSHOT_BODY_LIMIT {
-                encoded = with_activity;
-            } else {
-                for entry in body["workspace"]["session"]["windows"]
-                    .as_array_mut()
-                    .unwrap()
-                {
-                    entry.as_object_mut().unwrap().remove("activity");
-                }
+        let with_activity = body.to_string();
+        if with_activity.len() <= SNAPSHOT_BODY_LIMIT {
+            encoded = with_activity;
+        } else {
+            for entry in body["workspace"]["session"]["panes"]
+                .as_array_mut()
+                .unwrap()
+            {
+                entry.as_object_mut().unwrap().remove("activity");
             }
         }
     }
-    // Unread is window-level and never takes space from existing fields.
+    // Unread never takes space from existing fields.
     if let Workspace::Ready(session) = workspace
-        && session.windows.iter().any(|window| window.unread)
+        && session.panes.iter().any(|pane| pane.unread)
         && let Some(entries) = body
-            .pointer_mut("/workspace/session/windows")
+            .pointer_mut("/workspace/session/panes")
             .and_then(Value::as_array_mut)
     {
-        for (entry, window) in entries.iter_mut().zip(&session.windows) {
-            if window.unread {
+        for (entry, pane) in entries.iter_mut().zip(&session.panes) {
+            if pane.unread {
                 entry["unread"] = json!(true);
             }
         }
@@ -314,7 +303,7 @@ fn encode_snapshot(
         if with_unread.len() <= SNAPSHOT_BODY_LIMIT {
             encoded = with_unread;
         } else {
-            for entry in body["workspace"]["session"]["windows"]
+            for entry in body["workspace"]["session"]["panes"]
                 .as_array_mut()
                 .unwrap()
             {
@@ -324,32 +313,28 @@ fn encode_snapshot(
     }
     // Mode is optional and cannot displace any previously supported field.
     if let Workspace::Ready(session) = workspace
-        && session.windows.iter().any(|window| window.mode.is_some())
+        && session.panes.iter().any(|pane| pane.mode.is_some())
         && let Some(entries) = body
-            .pointer_mut("/workspace/session/windows")
+            .pointer_mut("/workspace/session/panes")
             .and_then(Value::as_array_mut)
     {
-        let mut added = false;
-        for (entry, window) in entries.iter_mut().zip(&session.windows) {
-            if let Some(mode) = window.mode.filter(|_| entry.get("paneId").is_some()) {
+        for (entry, pane) in entries.iter_mut().zip(&session.panes) {
+            if let Some(mode) = pane.mode {
                 entry["mode"] = json!(match mode {
                     PaneMode::Terminal => "terminal",
                     PaneMode::Pi => "pi",
                 });
-                added = true;
             }
         }
-        if added {
-            let with_modes = body.to_string();
-            if with_modes.len() <= SNAPSHOT_BODY_LIMIT {
-                encoded = with_modes;
-            } else {
-                for entry in body["workspace"]["session"]["windows"]
-                    .as_array_mut()
-                    .unwrap()
-                {
-                    entry.as_object_mut().unwrap().remove("mode");
-                }
+        let with_modes = body.to_string();
+        if with_modes.len() <= SNAPSHOT_BODY_LIMIT {
+            encoded = with_modes;
+        } else {
+            for entry in body["workspace"]["session"]["panes"]
+                .as_array_mut()
+                .unwrap()
+            {
+                entry.as_object_mut().unwrap().remove("mode");
             }
         }
     }
@@ -370,13 +355,13 @@ fn encode_snapshot(
     }
     // Display-only topics use only the space left after all existing fields.
     if let Workspace::Ready(session) = workspace
-        && session.windows.iter().any(|window| window.topic.is_some())
+        && session.panes.iter().any(|pane| pane.topic.is_some())
         && let Some(entries) = body
-            .pointer_mut("/workspace/session/windows")
+            .pointer_mut("/workspace/session/panes")
             .and_then(Value::as_array_mut)
     {
-        for (entry, window) in entries.iter_mut().zip(&session.windows) {
-            if let Some(topic) = &window.topic {
+        for (entry, pane) in entries.iter_mut().zip(&session.panes) {
+            if let Some(topic) = &pane.topic {
                 entry["topic"] = json!(topic);
             }
         }
@@ -388,16 +373,16 @@ fn encode_snapshot(
     encoded
 }
 
-fn workspace_json(workspace: &Workspace, with_panes: bool) -> Value {
+fn workspace_json(workspace: &Workspace) -> Value {
     match workspace {
         Workspace::Ready(session) => {
-            let windows: Vec<_> = session
-                .windows
+            let panes: Vec<_> = session
+                .panes
                 .iter()
-                .map(|window| {
-                    let mut entry = json!({"id": window.id, "name": window.name});
-                    if with_panes && let Some(pane_id) = &window.pane_id {
-                        entry["paneId"] = json!(pane_id);
+                .map(|pane| {
+                    let mut entry = json!({"windowId": pane.window_id, "paneId": pane.pane_id, "name": pane.name});
+                    if !pane.eligible {
+                        entry["eligible"] = json!(false);
                     }
                     entry
                 })
@@ -409,7 +394,7 @@ fn workspace_json(workspace: &Workspace, with_panes: bool) -> Value {
             } = session.target;
             json!({"status": "ready", "session": {
                 "id": format!("${session_id}"), "name": session.name,
-                "generation": format!("{server_pid}-{server_start}"), "windows": windows,
+                "generation": format!("{server_pid}-{server_start}"), "panes": panes,
             }})
         }
         Workspace::NoSession => json!({"status": "no_session"}),
@@ -1432,7 +1417,7 @@ mod tests {
 
     #[test]
     fn terminal_capability_does_not_displace_preexisting_snapshot_fields() {
-        use crate::features::workspace::{Session, Window};
+        use crate::features::workspace::{Pane, Session};
 
         let snapshot = Snapshot {
             revision: INSTANCE.into(),
@@ -1454,10 +1439,11 @@ mod tests {
                     server_start: 2,
                 },
                 name: "work".into(),
-                windows: vec![Window {
-                    id: "@0".into(),
+                panes: vec![Pane {
+                    window_id: "@0".into(),
+                    pane_id: "%0".into(),
                     name,
-                    pane_id: Some("%0".into()),
+                    eligible: true,
                     folder: None,
                     activity: None,
                     unread: false,

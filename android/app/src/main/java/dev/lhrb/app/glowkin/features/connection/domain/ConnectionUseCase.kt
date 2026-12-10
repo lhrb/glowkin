@@ -8,38 +8,35 @@ data class Snapshot(
     val workspace: Workspace? = null,
     val startAgentEnabled: Boolean = false,
     val terminalInputEnabled: Boolean = false,
-    val closeWindowEnabled: Boolean = false,
 )
 
 sealed interface Workspace {
-    data class Ready(val target: SessionTarget, val name: String, val windows: List<WorkspaceWindow>) : Workspace
+    data class Ready(val target: SessionTarget, val name: String, val panes: List<WorkspacePane>) : Workspace {
+        fun findPane(target: PaneTarget): WorkspacePane? = if (this.target == target.session) {
+            panes.singleOrNull { it.windowId == target.windowId && it.paneId == target.paneId }
+        } else null
+    }
     data object NoSession : Workspace
     data object MultipleSessions : Workspace
     data object Unavailable : Workspace
 }
 
 data class SessionTarget(val id: String, val generation: String)
-data class WorkspaceWindow(
-    val id: String,
+data class WorkspacePane(
+    val windowId: String,
     val name: String,
-    val paneId: String? = null,
+    val paneId: String,
     val folder: WorkspaceFolder? = null,
     val activity: PaneActivity? = null,
     val unread: Boolean = false,
-    val mode: WindowMode = WindowMode.UNKNOWN,
+    val mode: PaneMode = PaneMode.UNKNOWN,
     val topic: String? = null,
+    val eligible: Boolean = true,
 )
-enum class WindowMode { UNKNOWN, TERMINAL, PI }
+enum class PaneMode { UNKNOWN, TERMINAL, PI }
 enum class PaneActivity { BUSY, IDLE, DONE, NEEDS_INPUT, PERMISSION }
 data class WorkspaceFolder(val key: String, val name: String)
 data class PaneTarget(val session: SessionTarget, val windowId: String, val paneId: String)
-
-internal data class CloseWindowTarget(
-    val endpoint: Endpoint,
-    val pane: PaneTarget,
-    val bridgeRevision: String,
-    val instanceId: String? = null,
-)
 
 enum class ConnectionStatus { DISCONNECTED, CONNECTING, CONNECTED }
 enum class ConnectionError { UNREACHABLE, PROTOCOL }
@@ -56,41 +53,26 @@ data class ConnectionState(
     val changeOutcome: ChangeOutcome? = null,
     val startAgentOutcome: ChangeOutcome? = null,
 ) {
-    fun paneTarget(window: WorkspaceWindow): PaneTarget? {
+    fun paneTarget(pane: WorkspacePane): PaneTarget? {
         val workspace = snapshot?.workspace as? Workspace.Ready ?: return null
-        val pane = window.paneId ?: return null
-        if (status != ConnectionStatus.CONNECTED || stale || window !in workspace.windows) return null
-        return PaneTarget(workspace.target, window.id, pane)
+        val target = PaneTarget(workspace.target, pane.windowId, pane.paneId)
+        return target.takeIf { readablePane(it) == pane }
     }
 
-    fun chatTarget(window: WorkspaceWindow): PaneTarget? =
-        if (window.mode == WindowMode.TERMINAL) null else paneTarget(window)
+    fun chatTarget(pane: WorkspacePane): PaneTarget? =
+        if (pane.mode == PaneMode.TERMINAL) null else paneTarget(pane)
 
-    fun startAgentTarget(window: WorkspaceWindow): PaneTarget? {
-        if (endpoint == null || snapshot?.startAgentEnabled != true || needsReconciliation || window.folder == null) return null
-        return paneTarget(window)
+    fun startAgentTarget(pane: WorkspacePane): PaneTarget? {
+        if (endpoint == null || snapshot?.startAgentEnabled != true || needsReconciliation || pane.folder == null) return null
+        return paneTarget(pane)
     }
 
-    internal fun closeWindowTarget(window: WorkspaceWindow): CloseWindowTarget? =
-        paneTarget(window)?.let { closeWindowTarget(it, instanceId = null) }
-
-    internal fun closeWindowTarget(pane: PaneTarget, instanceId: String?): CloseWindowTarget? {
-        val endpoint = endpoint ?: return null
-        val snapshot = snapshot ?: return null
-        if (!snapshot.closeWindowEnabled || needsReconciliation || status != ConnectionStatus.CONNECTED || stale) return null
-        val workspace = snapshot.workspace as? Workspace.Ready ?: return null
-        if (pane.session != workspace.target) return null
-        val window = workspace.windows.singleOrNull { it.id == pane.windowId || it.paneId == pane.paneId } ?: return null
-        if (window.id != pane.windowId || window.paneId != pane.paneId ||
-            (instanceId == null && window.mode != WindowMode.PI)) return null
-        return CloseWindowTarget(endpoint, pane, snapshot.revision, instanceId)
+    fun readablePane(target: PaneTarget): WorkspacePane? {
+        if (status != ConnectionStatus.CONNECTED || stale) return null
+        return (snapshot?.workspace as? Workspace.Ready)?.findPane(target)?.takeIf { it.eligible }
     }
 
-    fun canRead(target: PaneTarget): Boolean {
-        val workspace = snapshot?.workspace as? Workspace.Ready ?: return false
-        return status == ConnectionStatus.CONNECTED && !stale && workspace.target == target.session &&
-            workspace.windows.any { it.id == target.windowId && it.paneId == target.paneId }
-    }
+    fun canRead(target: PaneTarget): Boolean = readablePane(target) != null
 }
 
 /** Blocking ports belong on a worker. Invalidation never waits for an in-flight read. */
@@ -100,7 +82,6 @@ class ConnectionUseCase(private val store: EndpointStorePort, private val transp
     private var generation = 0L
     private var endpointGeneration = 0L
     private var changeInFlight = false
-    private enum class Mutation { STANDARD, START_AGENT, CLOSE_WINDOW }
     @Volatile var state = ConnectionState(endpoint = store.load())
         private set
 
@@ -149,42 +130,31 @@ class ConnectionUseCase(private val store: EndpointStorePort, private val transp
         state = state.copy(status = ConnectionStatus.DISCONNECTED, stale = state.snapshot != null, error = null)
     }
 
-    fun startAgent(shown: ConnectionState, anchor: WorkspaceWindow, send: (Endpoint, PaneTarget) -> ChangeOutcome): ChangeOutcome {
+    fun startAgent(shown: ConnectionState, anchor: WorkspacePane, send: (Endpoint, PaneTarget) -> ChangeOutcome): ChangeOutcome {
         val endpoint = shown.endpoint ?: return ChangeOutcome.NOT_CONNECTED
         val target = shown.startAgentTarget(anchor) ?: return ChangeOutcome.TARGET_UNAVAILABLE
-        return attemptChange(Mutation.START_AGENT) { current ->
+        return attemptChange(startAgent = true) { current ->
             val workspace = current.snapshot?.workspace as? Workspace.Ready
-            val window = workspace?.windows?.singleOrNull { it.id == anchor.id }
+            val pane = workspace?.findPane(target)
             if (current.endpoint == endpoint && current.snapshot?.revision == shown.snapshot?.revision &&
-                window != null && window.folder == anchor.folder && current.startAgentTarget(window) == target) {
+                pane != null && pane.folder == anchor.folder && current.startAgentTarget(pane) == target) {
                 { send(endpoint, target) }
             } else null
         }
     }
 
-    internal fun closeWindow(
-        target: CloseWindowTarget,
-        chatIsCurrent: (ConnectionState) -> Boolean,
-        send: (CloseWindowTarget) -> ChangeOutcome,
-    ): ChangeOutcome = attemptChange(Mutation.CLOSE_WINDOW) { current ->
-        if (current.closeWindowTarget(target.pane, target.instanceId) == target &&
-            (target.instanceId == null || chatIsCurrent(current))) {
-            { send(target) }
-        } else null
-    }
-
     /** Never retain the callback: only a fresh explicit edit may retry after reconciliation. */
-    fun attemptChange(send: () -> ChangeOutcome): ChangeOutcome = attemptChange(Mutation.STANDARD) { send }
+    fun attemptChange(send: () -> ChangeOutcome): ChangeOutcome = attemptChange(startAgent = false) { send }
 
     private fun attemptChange(
-        mutation: Mutation,
+        startAgent: Boolean,
         prepare: (ConnectionState) -> (() -> ChangeOutcome)?,
     ): ChangeOutcome {
         val (token, send) = synchronized(lock) {
             if (state.needsReconciliation || changeInFlight) return ChangeOutcome.RECONCILIATION_REQUIRED
             if (state.status != ConnectionStatus.CONNECTED) return ChangeOutcome.NOT_CONNECTED
             val request = prepare(state) ?: run {
-                if (mutation == Mutation.START_AGENT) state = state.copy(startAgentOutcome = ChangeOutcome.TARGET_UNAVAILABLE)
+                if (startAgent) state = state.copy(startAgentOutcome = ChangeOutcome.TARGET_UNAVAILABLE)
                 return ChangeOutcome.TARGET_UNAVAILABLE
             }
             changeInFlight = true
@@ -194,14 +164,12 @@ class ConnectionUseCase(private val store: EndpointStorePort, private val transp
         synchronized(lock) {
             if (endpointGeneration == token) {
                 changeInFlight = false
-                val updated = if (mutation == Mutation.START_AGENT) state.copy(startAgentOutcome = outcome) else state
-                val refreshRequired = outcome == ChangeOutcome.UNCERTAIN ||
-                    (mutation == Mutation.CLOSE_WINDOW && outcome == ChangeOutcome.APPLIED)
-                state = if (refreshRequired) {
-                    // Reads begun before delivery completed cannot reconcile a close or an uncertain change.
+                val updated = if (startAgent) state.copy(startAgentOutcome = outcome) else state
+                state = if (outcome == ChangeOutcome.UNCERTAIN) {
+                    // Reads begun before delivery completed cannot reconcile an uncertain change.
                     generation++
                     updated.copy(needsReconciliation = true, stale = updated.snapshot != null,
-                        changeOutcome = outcome.takeIf { mutation == Mutation.STANDARD })
+                        changeOutcome = outcome.takeIf { !startAgent })
                 } else when (outcome) {
                     ChangeOutcome.APPLIED, ChangeOutcome.TARGET_UNAVAILABLE, ChangeOutcome.REJECTED ->
                         updated.copy(changeOutcome = null)

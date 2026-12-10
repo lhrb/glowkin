@@ -33,7 +33,7 @@ class AgentListTest {
                 .getUnclippedBoundsInRoot().top
         }
         assertTrue(tops.zipWithNext().all { (before, after) -> before < after })
-        compose.onNodeWithText("Agents").assertIsDisplayed()
+        compose.onNodeWithText("Glowkin").assertIsDisplayed()
         compose.onNodeWithContentDescription("Settings").assertIsDisplayed().assertHasClickAction()
 
         list.performScrollToNode(hasText("Readable work"))
@@ -43,9 +43,9 @@ class AgentListTest {
     }
 
     @Test fun refreshShowsNewWindowsAndExplainsEmptyInventory() = withApp { server ->
-        compose.onNodeWithText("Choose a tmux window to check for Pi chat.").assertIsDisplayed()
+        compose.onNodeWithText("Choose a tmux pane to check for Pi chat.").assertIsDisplayed()
         compose.onNodeWithText("Preexisting editor").assertHasNoClickAction()
-        compose.onNodeWithText("No eligible pane. Run Pi in a single-pane window.").assertIsDisplayed()
+        compose.onNodeWithText("An active tmux hook blocks this pane.").assertIsDisplayed()
         compose.onNodeWithText("Open shell").assertDoesNotExist()
         server.pcWindow = true
         click("Refresh")
@@ -54,15 +54,15 @@ class AgentListTest {
         server.pcWindow = false
         server.empty = true
         click("Refresh")
-        awaitWindow("No tmux windows reported. Start Pi in a window on the PC.")
+        awaitWindow("No tmux panes reported. Start Pi in a pane on the PC.")
         compose.onNodeWithText("Preexisting editor").assertDoesNotExist()
     }
 
     @Test fun groupsByExactFolderKeyAndMovesRowsWithoutChangingTheirTargets() = withApp(grouped = true) { server ->
-        assertRowsInOrder("work (1)", "Preexisting editor", "Moving tests", "work (2)", "Other editor", "Ungrouped", "Split panes")
+        assertRowsInOrder("work (1)", "Preexisting editor", "Moving tests", "work (2)", "Other editor", "Ungrouped", "Hook-blocked pane")
         compose.onNode(hasText("work (1)") and isHeading()).assertIsDisplayed()
         compose.onNode(hasText("work (2)") and isHeading()).assertIsDisplayed()
-        compose.onNodeWithText("Split panes").assertHasNoClickAction()
+        compose.onNodeWithText("Hook-blocked pane").assertHasNoClickAction()
 
         click("Preexisting editor")
         awaitWindow("Exact editor chat")
@@ -75,9 +75,28 @@ class AgentListTest {
             val moving = compose.onAllNodesWithText("Moving tests").fetchSemanticsNodes().singleOrNull()
             heading != null && moving != null && heading.boundsInRoot.top < moving.boundsInRoot.top
         }
-        assertRowsInOrder("work (1)", "Preexisting editor", "work (2)", "Other editor", "Moving tests", "Ungrouped", "Split panes")
+        assertRowsInOrder("work (1)", "Preexisting editor", "work (2)", "Other editor", "Moving tests", "Ungrouped", "Hook-blocked pane")
         click("Moving tests")
         awaitWindow("Exact moving chat")
+    }
+
+    @Test fun splitRowsOpenTheirExactPanesAndHookBlockedSiblingHasNoAction() = withApp(grouped = true) { server ->
+        server.split = true
+        click("Refresh")
+        awaitWindow("Preexisting editor (%4)")
+        compose.onNodeWithText("Preexisting editor (%5)").assertHasNoClickAction()
+
+        click("Preexisting editor (%4)")
+        awaitWindow("Exact sibling chat")
+        compose.onNodeWithContentDescription("Conversation actions").performClick()
+        compose.onNodeWithText("Connection").assertIsDisplayed()
+        compose.onNodeWithText("Close window…").assertDoesNotExist()
+        compose.onNodeWithText("Close pane…").assertDoesNotExist()
+        pressBack()
+        compose.onNodeWithContentDescription("Back to agents").performClick()
+
+        click("Preexisting editor (%0)")
+        awaitWindow("Exact editor chat")
     }
 
     @Test fun activityLabelsReplaceCanCheckWithoutChangingTheExactTarget() = withApp(grouped = true) { server ->
@@ -111,8 +130,8 @@ class AgentListTest {
             awaitWindow("Stale snapshot — not current PC state")
             compose.onNodeWithText("Working").assertDoesNotExist()
             assertRowsInOrder("Stale snapshot — not current PC state", "work (1)", "Preexisting editor", "Moving tests",
-                "work (2)", "Other editor", "Ungrouped", "Split panes")
-            for (name in listOf("Preexisting editor", "Moving tests", "Other editor", "Split panes")) {
+                "work (2)", "Other editor", "Ungrouped", "Hook-blocked pane")
+            for (name in listOf("Preexisting editor", "Moving tests", "Other editor", "Hook-blocked pane")) {
                 compose.onNodeWithText(name).assertHasNoClickAction()
             }
         } finally {
@@ -128,7 +147,7 @@ class AgentListTest {
 
     @Test fun nonReadyWorkspaceExplainsTheBlockerAndOnlyOffersRefresh() = withApp { server ->
         for ((status, notice) in listOf(
-            "no_session" to "Start a tmux session on the PC and run Pi in a window.",
+            "no_session" to "Start a tmux session on the PC and run Pi in a pane.",
             "multiple_sessions" to "Glowkin supports one tmux session at a time. Manage sessions on the PC.",
             "unavailable" to "Cannot read tmux. Check that tmux and a session are running on the PC.",
         )) {
@@ -174,10 +193,10 @@ class AgentListTest {
         window.performClick()
         awaitWindow("Exact work chat")
         compose.onNodeWithText(windowName).assertIsDisplayed()
-        compose.onNodeWithText("Agents").assertDoesNotExist()
+        compose.onNodeWithText("Glowkin").assertDoesNotExist()
 
         pressBack()
-        compose.onNodeWithText("Agents").assertIsDisplayed()
+        compose.onNodeWithText("Glowkin").assertIsDisplayed()
         compose.onNodeWithText("Exact work chat").assertDoesNotExist()
         window.assertIsDisplayed()
         assertEquals(top, window.getUnclippedBoundsInRoot().top)
@@ -219,6 +238,7 @@ class AgentListTest {
 
     private class WorkspaceServer(private val longList: Boolean, private val grouped: Boolean) : AutoCloseable {
         @Volatile var moved = false
+        @Volatile var split = false
         @Volatile var editorActivity: String? = null
         @Volatile var snapshotGate: CountDownLatch? = null
         @Volatile var pcWindow = false
@@ -249,6 +269,7 @@ class AgentListTest {
                                 val json = JSONObject(reader.readBody(headers))
                                 val text = when {
                                     grouped && json.targets(0) -> "Exact editor chat"
+                                    grouped && split && json.targets(0, 4) -> "Exact sibling chat"
                                     grouped && json.targets(2) -> "Exact moving chat"
                                     longList && json.targets(25) -> "Exact work chat"
                                     else -> error("Unexpected chat target: $json")
@@ -259,7 +280,8 @@ class AgentListTest {
                             }
                             "POST /v1/workspace/stream-pi-draft HTTP/1.1" -> {
                                 val json = JSONObject(reader.readBody(headers))
-                                check((grouped && (json.targets(0) || json.targets(2))) || (longList && json.targets(25))) {
+                                check((grouped && (json.targets(0) || json.targets(2) || (split && json.targets(0, 4)))) ||
+                                    (longList && json.targets(25))) {
                                     "Unexpected draft target: $json"
                                 }
                                 "404 Not Found" to ""
@@ -280,27 +302,32 @@ class AgentListTest {
             }
         }
 
-        private fun JSONObject.targets(index: Int): Boolean =
+        private fun JSONObject.targets(window: Int, pane: Int = window): Boolean =
             getString("sessionId") == "\$0" && getString("generation") == "first-generation" &&
-                getString("windowId") == "@$index" && getString("paneId") == "%$index"
+                getString("windowId") == "@$window" && getString("paneId") == "%$pane"
 
         private fun snapshot(): String {
             if (grouped) {
                 val secondKey = "opaque " // Distinct from "opaque", despite the same display name.
                 val movingKey = if (moved) secondKey else "opaque"
                 val activityField = editorActivity?.let { ",\"activity\":\"$it\"" }.orEmpty()
+                val siblings = if (split) """
+                    {"windowId":"@0","name":"Preexisting editor","paneId":"%4","folder":{"key":"opaque","name":"work"}},
+                    {"windowId":"@0","name":"Preexisting editor","paneId":"%5","folder":{"key":"opaque","name":"work"},"eligible":false},
+                """ else ""
                 return """{"protocolVersion":1,"revision":"bridge","workspace":{"status":"ready",
-                    "session":{"id":"${'$'}0","name":"work","generation":"first-generation","windows":[
-                    {"id":"@0","name":"Preexisting editor","paneId":"%0","folder":{"key":"opaque","name":"work"}$activityField},
-                    {"id":"@1","name":"Other editor","paneId":"%1","folder":{"key":"$secondKey","name":"work"}},
-                    {"id":"@2","name":"Moving tests","paneId":"%2","folder":{"key":"$movingKey","name":"work"}},
-                    {"id":"@3","name":"Split panes"}]}}}"""
+                    "session":{"id":"${'$'}0","name":"work","generation":"first-generation","panes":[
+                    {"windowId":"@0","name":"Preexisting editor","paneId":"%0","folder":{"key":"opaque","name":"work"}$activityField},
+                    $siblings
+                    {"windowId":"@1","name":"Other editor","paneId":"%1","folder":{"key":"$secondKey","name":"work"}},
+                    {"windowId":"@2","name":"Moving tests","paneId":"%2","folder":{"key":"$movingKey","name":"work"}},
+                    {"windowId":"@3","paneId":"%3","name":"Hook-blocked pane","eligible":false}]}}}"""
             }
             val status = workspaceStatus
             if (status != "ready") {
                 return """{"protocolVersion":1,"revision":"bridge","workspace":{"status":"$status"}}"""
             }
-            val windows = buildList {
+            val names = buildList {
                 if (!empty) add("Preexisting editor")
                 if (pcWindow) add("New PC window")
                 if (longList) {
@@ -309,13 +336,13 @@ class AgentListTest {
                     repeat(24) { add("Window after ${it + 1}") }
                 }
             }
-            val inventory = windows.mapIndexed { index, name ->
-                val pane = if (name == "Readable work" || name == "New PC window") ",\"paneId\":\"%$index\"" else ""
-                """{"id":"@$index","name":"$name"$pane}"""
+            val inventory = names.mapIndexed { index, name ->
+                val eligibility = if (name == "Readable work" || name == "New PC window") "" else ",\"eligible\":false"
+                """{"windowId":"@$index","paneId":"%$index","name":"$name"$eligibility}"""
             }
             return """{"protocolVersion":1,"revision":"bridge","workspace":{"status":"ready",
                 "session":{"id":"${'$'}0","name":"work","generation":"first-generation",
-                "windows":[${inventory.joinToString()}]}}}"""
+                "panes":[${inventory.joinToString()}]}}}"""
         }
 
         private fun BufferedReader.readBody(headers: Map<String, String>): String {

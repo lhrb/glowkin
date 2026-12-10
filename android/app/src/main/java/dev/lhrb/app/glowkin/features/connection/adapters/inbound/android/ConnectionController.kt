@@ -35,15 +35,14 @@ internal class PaneSelection(
     fun matches(state: ConnectionState): Boolean =
         state.endpoint == endpoint && state.snapshot?.revision == revision && state.canRead(target)
 
-    fun freshMode(state: ConnectionState): WindowMode? {
-        if (!matches(state) || state.needsReconciliation) return null
-        val workspace = state.snapshot?.workspace as? Workspace.Ready ?: return null
-        return workspace.windows.singleOrNull { it.id == target.windowId && it.paneId == target.paneId }?.mode
+    fun freshMode(state: ConnectionState): PaneMode? {
+        if (state.endpoint != endpoint || state.snapshot?.revision != revision || state.needsReconciliation) return null
+        return state.readablePane(target)?.mode
     }
 
     fun allowsTerminalInput(state: ConnectionState): Boolean =
         terminal && state.snapshot?.terminalInputEnabled == true &&
-            freshMode(state)?.let { it != WindowMode.PI } == true
+            freshMode(state)?.let { it != PaneMode.PI } == true
 
     fun confirmsCommandRoute(state: ConnectionState, instance: String): Boolean {
         val chat = route as? PiPaneRoute.Chat ?: return false
@@ -76,14 +75,12 @@ internal class PaneSelection(
         fun forOpen(shown: ConnectionState, current: ConnectionState, target: PaneTarget): PaneSelection? {
             val endpoint = shown.endpoint ?: return null
             val revision = shown.snapshot?.revision ?: return null
-            val workspace = shown.snapshot.workspace as? Workspace.Ready ?: return null
-            val window = workspace.windows.singleOrNull { it.id == target.windowId && it.paneId == target.paneId }
-                ?: return null
-            val terminal = window.mode == WindowMode.TERMINAL
+            val pane = shown.readablePane(target) ?: return null
+            val terminal = pane.mode == PaneMode.TERMINAL
             val chosen = PaneSelection(endpoint, target, revision, opening = !terminal, terminal = terminal)
             if (chosen.freshMode(shown) == null) return null
             val latest = chosen.freshMode(current) ?: return null
-            return chosen.takeIf { terminal == (latest == WindowMode.TERMINAL) }
+            return chosen.takeIf { terminal == (latest == PaneMode.TERMINAL) }
         }
     }
 }
@@ -131,11 +128,6 @@ internal data class PanePreview(
         if (sessionActionsLocked || chat.pause != null || chat.snapshot?.instanceId != instance ||
             !chosen.confirmsCommandRoute(state, instance)) return null
         return PiWorkspaceTarget(chosen.endpoint, chosen.target, chosen.revision, instance)
-    }
-
-    fun closeWindowTarget(state: ConnectionState): CloseWindowTarget? {
-        val live = liveWorkspaceTarget(state) ?: return null
-        return state.closeWindowTarget(live.pane, live.instanceId)
     }
 
     fun modelSettingsTarget(state: ConnectionState): PiWorkspaceTarget? =
@@ -287,7 +279,7 @@ internal class ConnectionController @Inject constructor(
         }
     }
 
-    fun startAgent(shown: ConnectionState, anchor: WorkspaceWindow) {
+    fun startAgent(shown: ConnectionState, anchor: WorkspacePane) {
         val connection = useCase ?: return
         if (!foreground || !wanted || mutating || shown.startAgentTarget(anchor) == null) return
         val token = epoch
@@ -309,59 +301,6 @@ internal class ConnectionController @Inject constructor(
                     if (foreground) display(connection.state)
                 }, (readyAfter - SystemClock.elapsedRealtime()).coerceAtLeast(0L))
             }
-        }
-    }
-
-    /** Main-thread entry point. Do not deliver a completion to an invalidated screen. */
-    fun closeWindow(target: CloseWindowTarget, onOutcome: (ChangeOutcome) -> Unit) {
-        val connection = useCase
-        val state = connection?.state
-        if (!foreground || !wanted || connection == null || state?.status != ConnectionStatus.CONNECTED) {
-            onOutcome(ChangeOutcome.NOT_CONNECTED)
-            return
-        }
-        val chosen = selection.takeIf { target.instanceId != null }
-        val rejection = when {
-            inputBusy || state.needsReconciliation -> ChangeOutcome.RECONCILIATION_REQUIRED
-            target.instanceId != null && (chosen == null || sessionActionsLocked(chosen) ||
-                preview.closeWindowTarget(state) != target) -> ChangeOutcome.TARGET_UNAVAILABLE
-            state.closeWindowTarget(target.pane, target.instanceId) != target -> ChangeOutcome.TARGET_UNAVAILABLE
-            else -> null
-        }
-        if (rejection != null) {
-            onOutcome(rejection)
-            return
-        }
-
-        val token = epoch
-        mutating = true
-        display(state)
-        worker.execute {
-            var attempted = false
-            var outcome = ChangeOutcome.RECONCILIATION_REQUIRED
-            // Queue behind inventory reads and revalidate the confirmed identity at dispatch.
-            readWhenIdle {
-                if (token == epoch) {
-                    outcome = connection.closeWindow(target, chatIsCurrent = { latest ->
-                        selection === chosen && preview.closeWindowTarget(latest) == target
-                    }) {
-                        when {
-                            token != epoch -> ChangeOutcome.NOT_CONNECTED
-                            chosen != null && selection !== chosen -> ChangeOutcome.TARGET_UNAVAILABLE
-                            else -> {
-                                attempted = true
-                                transport.closeWindow(it)
-                            }
-                        }
-                    }
-                }
-            }
-            main.post {
-                mutating = false
-                if (foreground) display(connection.state)
-                if (token == epoch && foreground) onOutcome(outcome)
-            }
-            if (attempted) refresh(token)
         }
     }
 
@@ -1104,7 +1043,7 @@ internal class ConnectionController @Inject constructor(
         if (token != epoch || selection !== chosen) return
         val mode = chosen.freshMode(state)
         val read = when {
-            mode == WindowMode.PI || chosen.terminalRead == TerminalRead.PiDetected -> TerminalRead.PiDetected
+            mode == PaneMode.PI || chosen.terminalRead == TerminalRead.PiDetected -> TerminalRead.PiDetected
             mode != null -> transport.readTerminal(chosen.endpoint, chosen.target)
             state.status == ConnectionStatus.CONNECTED && !state.stale && !state.needsReconciliation -> TerminalRead.TargetUnavailable
             else -> TerminalRead.Unavailable
@@ -1114,7 +1053,7 @@ internal class ConnectionController @Inject constructor(
             if (token != epoch || !foreground || selection !== chosen) return@post
             val latest = useCase!!.state
             val terminal = preview.terminal ?: return@post
-            if (chosen.freshMode(latest) == WindowMode.PI) {
+            if (chosen.freshMode(latest) == PaneMode.PI) {
                 // Replace the raw route permanently, even if the structured open fails.
                 val chat = PaneSelection(chosen.endpoint, chosen.target, chosen.revision, opening = true)
                 if (openPane(latest, chat)) return@post

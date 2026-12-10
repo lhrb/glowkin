@@ -13,10 +13,10 @@ import dev.lhrb.app.glowkin.features.connection.domain.ConnectionStatus
 import dev.lhrb.app.glowkin.features.connection.domain.Endpoint
 import dev.lhrb.app.glowkin.features.connection.domain.SessionTarget
 import dev.lhrb.app.glowkin.features.connection.domain.Snapshot
-import dev.lhrb.app.glowkin.features.connection.domain.WindowMode
+import dev.lhrb.app.glowkin.features.connection.domain.PaneMode
 import dev.lhrb.app.glowkin.features.connection.domain.Workspace
 import dev.lhrb.app.glowkin.features.connection.domain.WorkspaceFolder
-import dev.lhrb.app.glowkin.features.connection.domain.WorkspaceWindow
+import dev.lhrb.app.glowkin.features.connection.domain.WorkspacePane
 import dev.lhrb.app.glowkin.ui.theme.GlowkinTheme
 
 @Preview(name = "Folders · light", widthDp = 390, heightDp = 740, uiMode = Configuration.UI_MODE_NIGHT_NO)
@@ -47,8 +47,8 @@ private fun AgentListPaneModesPreview() {
                     SessionTarget("\$0", "preview-session"),
                     "workbench",
                     listOf(
-                        WorkspaceWindow("@1", "Build Agent", "%1", project, mode = WindowMode.PI),
-                        WorkspaceWindow("@2", "Shell", "%2", project, mode = WindowMode.TERMINAL),
+                        WorkspacePane("@1", "Build Agent", "%1", project, mode = PaneMode.PI),
+                        WorkspacePane("@1", "Build Agent", "%2", project, mode = PaneMode.TERMINAL),
                     ),
                 ),
                 startAgentEnabled = true,
@@ -80,7 +80,7 @@ private fun AgentListPreview(state: ConnectionState, mutating: Boolean = false) 
                 actionError = null,
                 listState = rememberLazyListState(),
                 onRefresh = {},
-                onSelectPane = { _, _ -> },
+                onSelectPane = {},
                 onStartAgent = {},
                 modifier = Modifier.padding(padding).consumeWindowInsets(padding),
             )
@@ -96,13 +96,13 @@ private val previewInventory = ConnectionState(
             SessionTarget("\$0", "preview-session"),
             "workbench",
             listOf(
-                WorkspaceWindow("@1", "Build Agent", "%1", WorkspaceFolder("0", "website-redesign"), null, true),
-                WorkspaceWindow("@2", "UI Agent", "%2", WorkspaceFolder("0", "website-redesign")),
-                WorkspaceWindow("@3", "QA Agent", "%3", WorkspaceFolder("0", "website-redesign")),
-                WorkspaceWindow("@4", "Build Agent", "%4", WorkspaceFolder("1", "cli-refactor")),
-                WorkspaceWindow("@5", "Docs Agent", "%5", WorkspaceFolder("1", "cli-refactor")),
-                WorkspaceWindow("@6", "Research Agent", "%6", WorkspaceFolder("2", "mobile-sync")),
-                WorkspaceWindow("@7", "Split panes"),
+                WorkspacePane("@1", "Build Agent", "%1", WorkspaceFolder("0", "website-redesign"), null, true),
+                WorkspacePane("@2", "UI Agent", "%2", WorkspaceFolder("0", "website-redesign")),
+                WorkspacePane("@3", "QA Agent", "%3", WorkspaceFolder("0", "website-redesign")),
+                WorkspacePane("@4", "Build Agent", "%4", WorkspaceFolder("1", "cli-refactor")),
+                WorkspacePane("@5", "Docs Agent", "%5", WorkspaceFolder("1", "cli-refactor")),
+                WorkspacePane("@6", "Research Agent", "%6", WorkspaceFolder("2", "mobile-sync")),
+                WorkspacePane("@7", "Hook-blocked pane", "%7", eligible = false),
             ),
         ),
     ),

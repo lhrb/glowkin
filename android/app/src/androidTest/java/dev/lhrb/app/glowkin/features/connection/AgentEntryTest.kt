@@ -718,8 +718,8 @@ class AgentEntryTest {
         private fun snapshot(): String {
             val capability = inputCapability?.let { "\"paneInputEnabled\":$it," } ?: ""
             return """{$capability"protocolVersion":1,"revision":"$revision","workspace":{"status":"ready",
-                "session":{"id":"${'$'}0","name":"work","generation":"123-456","windows":[
-                {"id":"@1","name":"Pane A","paneId":"%1"},{"id":"@2","name":"Pane B","paneId":"%2"}]}}}"""
+                "session":{"id":"${'$'}0","name":"work","generation":"123-456","panes":[
+                {"windowId":"@1","name":"Pane A","paneId":"%1"},{"windowId":"@2","name":"Pane B","paneId":"%2"}]}}}"""
         }
 
         override fun close() {

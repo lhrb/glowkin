@@ -8,7 +8,7 @@ class PiStopRequestsTest {
     private val endpoint = Endpoint.parse("bridge.test", 8080)
     private val session = SessionTarget("session", "generation")
     private val target = PaneTarget(session, "window", "pane")
-    private val workspace = Workspace.Ready(session, "work", listOf(WorkspaceWindow("window", "Pi", "pane")))
+    private val workspace = Workspace.Ready(session, "work", listOf(WorkspacePane("window", "Pi", "pane")))
     private val state = ConnectionState(endpoint, ConnectionStatus.CONNECTED, Snapshot("bridge", workspace))
     private val run = PiStopRun("pi", "a".repeat(32))
     private val working = PiChatSnapshot(run.instanceId, "draft", "PC text", emptyList(), null,
@@ -25,7 +25,7 @@ class PiStopRequestsTest {
             shown to state.copy(needsReconciliation = true),
             shown to state.copy(endpoint = Endpoint.parse("other.test", 8080)),
             shown to state.copy(snapshot = Snapshot("restarted", workspace)),
-            shown to state.copy(snapshot = Snapshot("bridge", workspace.copy(windows = emptyList()))),
+            shown to state.copy(snapshot = Snapshot("bridge", workspace.copy(panes = emptyList()))),
             shown.copy(pause = PiChatPause.UNAVAILABLE) to state,
             shown.copy(instanceId = "other-instance") to state,
             shown.copy(snapshot = working.copy(stopRevision = null)) to state,

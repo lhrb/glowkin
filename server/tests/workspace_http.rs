@@ -67,7 +67,7 @@ fn start_agent_is_opt_in_and_launches_plain_pi_detached_in_the_exact_anchor_fold
     let workspace = bridge.workspace();
     let target = pane_target(&workspace, "anchor");
     assert_eq!(
-        window_named(&workspace, "anchor")["folder"]["name"],
+        pane_named(&workspace, "anchor")["folder"]["name"],
         "project π"
     );
     let before = tmux.panes();
@@ -98,19 +98,14 @@ fn start_agent_is_opt_in_and_launches_plain_pi_detached_in_the_exact_anchor_fold
     assert_eq!(tmux.panes(), before);
     assert!(!tmux.dir.join("launched").exists());
 
-    let pane = tmux.run(&[
+    tmux.run(&[
         "split-window",
-        "-dP",
-        "-F",
-        "#{pane_id}",
         "-t",
         "work:anchor",
+        "-c",
+        "/",
         "/bin/sleep 300",
     ]);
-    let split = tmux.panes();
-    assert_eq!(bridge.post_json(START_AGENT, &target).0, 409);
-    assert_eq!(tmux.panes(), split);
-    tmux.run(&["kill-pane", "-t", &pane]);
 
     let (status, _, body) = bridge.post_json(START_AGENT, &target);
     assert_eq!((status, body.as_str()), (204, ""));
@@ -468,10 +463,23 @@ fn pi_history_forwards_exact_target_and_validates_socket_replies() {
 fn opening_pi_chat_can_clear_only_the_observed_unread_event() {
     let tmux = Tmux::new();
     start_activity_session(&tmux);
-    tmux.run(&["new-window", "-d", "-n", "background", "/bin/sleep 300"]);
+    let split = tmux.run(&[
+        "split-window",
+        "-dP",
+        "-F",
+        "#{pane_id}",
+        "-t",
+        "work:",
+        "/bin/sleep 300",
+    ]);
     let bridge = Bridge::start(&tmux);
     let snapshot: Value = serde_json::from_str(&bridge.request("GET", SNAPSHOT, "", "").1).unwrap();
-    let target = pane_target(&snapshot["workspace"], "background");
+    let workspace = &snapshot["workspace"];
+    let sibling = panes(workspace)
+        .iter()
+        .find(|pane| pane["paneId"] == split)
+        .unwrap();
+    let target = target_for_pane(workspace, sibling);
     let pane = target["paneId"].as_str().unwrap();
     let instance = uuid::Uuid::new_v4().simple().to_string();
     tmux.run(&[
@@ -897,7 +905,17 @@ fn snapshot_groups_exact_working_directories_without_changing_pane_targets() {
         tmux.new_window_at(name, path);
     }
     fs::remove_dir(&deleted).unwrap();
-    tmux.run(&["split-window", "-d", "-t", "work:split", "/bin/sleep 300"]);
+    let split = tmux.run(&[
+        "split-window",
+        "-dP",
+        "-F",
+        "#{pane_id}",
+        "-t",
+        "work:split",
+        "-c",
+        right.to_str().unwrap(),
+        "/bin/sleep 300",
+    ]);
     tmux.run(&[
         "set-hook",
         "-g",
@@ -908,7 +926,7 @@ fn snapshot_groups_exact_working_directories_without_changing_pane_targets() {
     let bridge = Bridge::start(&tmux);
     let first = bridge.workspace();
     assert_eq!(ready_windows(&first), tmux.windows());
-    let folder = |name| window_named(&first, name)["folder"].clone();
+    let folder = |name| pane_named(&first, name)["folder"].clone();
     for name in ["moving", "left", "right", "raw", "same raw", "other raw"] {
         assert_eq!(folder(name)["name"], "project", "{name}");
         assert!(!folder(name)["key"].as_str().unwrap().is_empty());
@@ -921,18 +939,30 @@ fn snapshot_groups_exact_working_directories_without_changing_pane_targets() {
         .collect();
     assert_eq!(keys.len(), 4);
     assert!(
-        window_named(&first, "left").get("paneId").is_none(),
+        pane_named(&first, "left")["eligible"] == false,
         "folder is independent of read eligibility"
     );
+    let siblings: Vec<_> = panes(&first)
+        .iter()
+        .filter(|pane| pane["name"] == "split")
+        .collect();
+    assert_eq!(siblings.len(), 2);
+    for pane in siblings {
+        let expected = if pane["paneId"] == split {
+            "right"
+        } else {
+            "left"
+        };
+        assert_eq!(pane["folder"], folder(expected));
+    }
     for name in [
-        "split",
         "unsafe name",
         "blank",
         "invalid name",
         "deleted",
         "looks deleted",
     ] {
-        assert!(window_named(&first, name).get("folder").is_none(), "{name}");
+        assert!(pane_named(&first, name).get("folder").is_none(), "{name}");
     }
     let body = first.to_string();
     for secret in [
@@ -958,12 +988,12 @@ fn snapshot_groups_exact_working_directories_without_changing_pane_targets() {
     tmux.wait_for_screen(pane, "moved-proof");
     let next = bridge.workspace();
     assert_eq!(
-        window_named(&next, "moving")["folder"],
-        window_named(&next, "right")["folder"]
+        pane_named(&next, "moving")["folder"],
+        pane_named(&next, "right")["folder"]
     );
     assert_ne!(
-        window_named(&next, "moving")["folder"],
-        window_named(&next, "left")["folder"]
+        pane_named(&next, "moving")["folder"],
+        pane_named(&next, "left")["folder"]
     );
     assert_eq!(pane_target(&next, "moving"), target);
     let (status, screen) = bridge.read(&target, "");
@@ -1002,8 +1032,8 @@ fn snapshot_reports_only_live_signals_for_exact_eligible_panes_on_its_server() {
         &format!("{live}|%0:done|"),
     ]);
     let baseline = bridge.workspace();
-    assert_eq!(window_named(&baseline, "work")["paneId"], "%0");
-    assert!(window_named(&baseline, "work").get("activity").is_none());
+    assert_eq!(pane_named(&baseline, "work")["paneId"], "%0");
+    assert!(pane_named(&baseline, "work").get("activity").is_none());
 
     let names = [
         "idle",
@@ -1041,7 +1071,7 @@ fn snapshot_reports_only_live_signals_for_exact_eligible_panes_on_its_server() {
     set_signals(&tmux, &format!("{live}|{records}+%2_\n\t|%8:idle|"));
     tmux.run(&["set-option", "-g", "@glowkin-pi-topics", "|%0_Wrong scope|"]);
     assert!(
-        window_named(&bridge.workspace(), "work")
+        pane_named(&bridge.workspace(), "work")
             .get("topic")
             .is_none()
     );
@@ -1063,23 +1093,29 @@ fn snapshot_reports_only_live_signals_for_exact_eligible_panes_on_its_server() {
         ("input", "needs_input"),
         ("permission", "permission"),
     ] {
-        assert_eq!(
-            window_named(&snapshot, name)["activity"],
-            activity,
-            "{name}"
-        );
+        assert_eq!(pane_named(&snapshot, name)["activity"], activity, "{name}");
         assert_eq!(pane_target(&snapshot, name), pane_target(&baseline, name));
     }
-    for name in ["future", "duplicate", "split", "plain"] {
+    for name in ["future", "duplicate", "plain"] {
         assert!(
-            window_named(&snapshot, name).get("activity").is_none(),
+            pane_named(&snapshot, name).get("activity").is_none(),
             "{name}"
         );
     }
-    assert_eq!(window_named(&snapshot, "work")["topic"], topic);
-    assert_eq!(window_named(&snapshot, "idle")["topic"], max_topic);
-    assert_eq!(window_named(&snapshot, "split")["topic"], "Original split");
-    assert!(window_named(&snapshot, "split").get("paneId").is_none());
+    assert_eq!(pane_named(&snapshot, "work")["topic"], topic);
+    assert_eq!(pane_named(&snapshot, "idle")["topic"], max_topic);
+    for (id, topic, activity) in [
+        ("%7", "Original split", "busy"),
+        ("%9", "Other split", "done"),
+    ] {
+        let pane = panes(&snapshot)
+            .iter()
+            .find(|pane| pane["paneId"] == id)
+            .unwrap();
+        assert_eq!(pane["name"], "split");
+        assert_eq!(pane["topic"], topic);
+        assert_eq!(pane["activity"], activity);
+    }
     for name in [
         "done",
         "input",
@@ -1088,12 +1124,9 @@ fn snapshot_reports_only_live_signals_for_exact_eligible_panes_on_its_server() {
         "duplicate",
         "plain",
     ] {
-        assert!(
-            window_named(&snapshot, name).get("topic").is_none(),
-            "{name}"
-        );
+        assert!(pane_named(&snapshot, name).get("topic").is_none(), "{name}");
     }
-    for window in snapshot["session"]["windows"].as_array_mut().unwrap() {
+    for window in snapshot["session"]["panes"].as_array_mut().unwrap() {
         let fields = window.as_object_mut().unwrap();
         fields.remove("activity");
         fields.remove("topic");
@@ -1108,9 +1141,15 @@ fn snapshot_reports_only_live_signals_for_exact_eligible_panes_on_its_server() {
         "rename-window -t work:work hook-ran",
     ]);
     let snapshot = bridge.workspace();
-    assert_eq!(window_named(&snapshot, "split")["topic"], "Other split");
-    assert_eq!(window_named(&snapshot, "work")["topic"], topic);
-    assert!(window_named(&snapshot, "work").get("paneId").is_none());
+    assert_eq!(
+        panes(&snapshot)
+            .iter()
+            .find(|pane| pane["paneId"] == "%9")
+            .unwrap()["topic"],
+        "Other split"
+    );
+    assert_eq!(pane_named(&snapshot, "work")["topic"], topic);
+    assert_eq!(pane_named(&snapshot, "work")["eligible"], false);
     tmux.run(&["set-hook", "-gu", "after-capture-pane"]);
 
     for option in [
@@ -1166,7 +1205,7 @@ fn oversized_signal_option_does_not_displace_grouped_inventory() {
     let snapshot: Value = serde_json::from_str(&baseline.1).unwrap();
     assert_eq!(baseline.0, 200);
     assert_eq!(snapshot["paneInputEnabled"], true);
-    let work = window_named(&snapshot["workspace"], "work");
+    let work = pane_named(&snapshot["workspace"], "work");
     assert_eq!(work["paneId"], "%0");
     assert!(work.get("folder").is_some());
     let lease = SystemTime::now()
@@ -1183,10 +1222,7 @@ fn oversized_signal_option_does_not_displace_grouped_inventory() {
         ]);
     };
     set_signals("");
-    assert_eq!(
-        window_named(&bridge.workspace(), "work")["activity"],
-        "busy"
-    );
+    assert_eq!(pane_named(&bridge.workspace(), "work")["activity"], "busy");
     let live_snapshot = bridge.request("GET", SNAPSHOT, "", "");
     tmux.run(&[
         "set-option",
@@ -1221,7 +1257,7 @@ fn over_limit_tmux_folder_output_keeps_pane_ids_and_input_capability() {
     tmux.new_window_at("project", &dir);
     let bridge = Bridge::start_with_input(&tmux);
     assert_eq!(
-        window_named(&bridge.workspace(), "project")["folder"]["name"],
+        pane_named(&bridge.workspace(), "project")["folder"]["name"],
         "project"
     );
     for i in 0..20 {
@@ -1238,9 +1274,9 @@ fn over_limit_tmux_folder_output_keeps_pane_ids_and_input_capability() {
     assert_eq!(snapshot["paneInputEnabled"], true);
     let workspace = &snapshot["workspace"];
     assert_eq!(ready_windows(workspace), tmux.windows());
-    for window in workspace["session"]["windows"].as_array().unwrap() {
+    for window in panes(workspace) {
         assert!(window.get("folder").is_none());
-        let id = window["id"].as_str().unwrap();
+        let id = window["windowId"].as_str().unwrap();
         assert_eq!(
             window["paneId"],
             tmux.run(&["display-message", "-p", "-t", id, "#{pane_id}"])
@@ -1401,7 +1437,7 @@ fn rejects_multiple_missing_and_stale_targets_without_opening_elsewhere() {
 }
 
 #[test]
-fn pane_capture_checks_exact_membership_single_pane_and_server_lifetime() {
+fn pane_capture_checks_exact_membership_and_server_lifetime() {
     let tmux = Tmux::new();
     let setup = || {
         tmux.run(&[
@@ -1461,10 +1497,30 @@ fn pane_capture_checks_exact_membership_single_pane_and_server_lifetime() {
         "#{pane_id}",
         "-t",
         wid,
-        "/bin/sleep 300",
+        "printf '%s\\n' split-screen-proof; exec /bin/sleep 300",
     ]);
-    assert!(window_named(&bridge.workspace(), "target")["paneId"].is_null());
-    assert_eq!(bridge.read(&target, "").0, 409);
+    tmux.wait_for_screen(&split, "split-screen-proof");
+    let inventory = bridge.workspace();
+    let siblings: Vec<_> = panes(&inventory)
+        .iter()
+        .filter(|pane| pane["windowId"] == wid)
+        .collect();
+    assert_eq!(siblings.len(), 2);
+    let split_pane = siblings
+        .iter()
+        .find(|pane| pane["paneId"] == split)
+        .unwrap();
+    let sibling = target_for_pane(&inventory, split_pane);
+    let (status, screen) = bridge.read(&target, "");
+    assert_eq!(status, 200);
+    assert!(!screen.contains("split-screen-proof"));
+    let (status, screen) = bridge.read(&sibling, "");
+    assert_eq!(status, 200);
+    assert!(screen.contains("split-screen-proof"));
+    let focus_wid = focus["windowId"].as_str().unwrap();
+    tmux.run(&["join-pane", "-d", "-s", &split, "-t", focus_wid]);
+    assert_eq!(bridge.read(&sibling, "").0, 409);
+    tmux.run(&["join-pane", "-d", "-s", &split, "-t", wid]);
     // A replacement in the same window must not inherit the read identity.
     tmux.run(&["kill-pane", "-t", target["paneId"].as_str().unwrap()]);
     assert_eq!(bridge.read(&target, "").0, 409);
@@ -1547,10 +1603,8 @@ fn pane_capture_is_plain_visible_screen_only_and_does_not_change_focus_or_input(
         before,
         format!(
             "{}:{}",
-            workspace["session"]["windows"][0]["id"].as_str().unwrap(),
-            workspace["session"]["windows"][0]["paneId"]
-                .as_str()
-                .unwrap()
+            panes(&workspace)[0]["windowId"].as_str().unwrap(),
+            panes(&workspace)[0]["paneId"].as_str().unwrap()
         )
     );
     assert!(
@@ -1684,7 +1738,7 @@ fn pane_read_cannot_trigger_configured_tmux_hooks() {
         set.extend(&options);
         set.extend([hook, &change_focus]);
         tmux.run(&set);
-        assert!(window_named(&bridge.workspace(), "target")["paneId"].is_null());
+        assert_eq!(pane_named(&bridge.workspace(), "target")["eligible"], false);
         let (status, body) = bridge.read(&target, "");
         assert_eq!(current(), before, "pane read ran {hook} at {options:?}");
         assert_eq!(status, 409);
@@ -1729,137 +1783,74 @@ fn oversized_visible_capture_fails_without_partial_content_and_recovers() {
 }
 
 #[test]
-fn optional_snapshot_fields_preserve_legacy_inventory_at_both_limits() {
-    const LEGACY: &str =
-        "#{pid}\t#{start_time}\t#{session_id}\t#{window_id}\t#{session_name}\t#{window_name}";
-    const WITH_PANES: &str = "#{pid}\t#{start_time}\t#{session_id}\t#{window_id}\t#{pane_id}\t#{session_name}\t#{window_name}";
-    for (json_limit, panes_fit, capability_fits) in [
-        (false, false, true),
-        (true, false, false),
-        (true, true, false),
-        (true, true, true),
-    ] {
-        let tmux = Tmux::new();
-        let name = if json_limit {
-            "\"".repeat(2500)
-        } else {
-            "w".repeat(5000)
-        };
+fn optional_snapshot_metadata_leaves_exact_pane_ids_at_the_response_limit() {
+    let tmux = Tmux::new();
+    start_activity_session(&tmux);
+    let name = "\"".repeat(2500);
+    for _ in 0..11 {
         tmux.run(&[
-            "new-session",
+            "new-window",
             "-d",
-            "-s",
-            "work",
+            "-t",
+            "work:",
             "-n",
             &name,
             "/bin/sleep 300",
         ]);
-        for _ in 0..10 {
-            tmux.run(&[
-                "new-window",
-                "-d",
-                "-t",
-                "work:",
-                "-n",
-                &name,
-                "/bin/sleep 300",
-            ]);
-        }
-        let last = tmux.run(&[
-            "new-window",
-            "-d",
-            "-P",
-            "-F",
-            "#{window_id}",
-            "-t",
-            "work:",
-            "-n",
-            "z",
-            "/bin/sleep 300",
-        ]);
-        if !json_limit {
-            // tmux repeats the session name per row; JSON includes it only once.
-            tmux.run(&["rename-session", "-t", "work", &"s".repeat(80)]);
-        }
-        let bridge = Bridge::start_with_input(&tmux);
-        let (_, body) = bridge.request("GET", SNAPSHOT, "", "");
-        let mut snapshot: Value = serde_json::from_str(&body).unwrap();
-        snapshot.as_object_mut().unwrap().remove("paneInputEnabled");
-        for window in snapshot["workspace"]["session"]["windows"]
-            .as_array_mut()
-            .unwrap()
-        {
-            let window = window.as_object_mut().unwrap();
-            assert!(
-                window.remove("folder").is_some(),
-                "fixture needs folder metadata"
-            );
-            if !panes_fit {
-                assert!(window.remove("paneId").is_some());
-            }
-        }
-        let bytes = |format| tmux.run(&["list-windows", "-a", "-F", format]).len() + 1;
-        let legacy_size = if json_limit {
-            snapshot.to_string().len()
-        } else {
-            bytes(LEGACY)
-        };
-        let headroom = if json_limit && capability_fits {
-            r#","paneInputEnabled":true"#.len()
-        } else {
-            8
-        };
-        tmux.run(&[
-            "rename-window",
-            "-t",
-            &last,
-            &"z".repeat(65536 - legacy_size - headroom + 1),
-        ]);
-        if json_limit {
-            assert!(bytes(WITH_PANES) < 65536);
-        } else {
-            assert_eq!(bytes(LEGACY), 65536 - 8);
-            assert!(bytes(WITH_PANES) > 65536);
-        }
-        let lease = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-            + 60;
-        tmux.run(&[
-            "set-option",
-            "-s",
-            "@glowkin-pi-signals",
-            &format!("{lease}|%0:busy|"),
-        ]);
-        let baseline = bridge.request("GET", SNAPSHOT, "", "");
-        tmux.run(&["set-option", "-s", "@glowkin-pi-topics", "|%0_Title|"]);
-        let (status, body) = bridge.request("GET", SNAPSHOT, "", "");
-        assert_eq!((status, &body), (baseline.0, &baseline.1));
-        assert_eq!(status, 200);
-        assert!(body.len() <= 65536);
-        let snapshot: Value = serde_json::from_str(&body).unwrap();
-        if json_limit {
-            assert_eq!(body.len(), if capability_fits { 65536 } else { 65536 - 8 });
-        }
-        if capability_fits {
-            assert_eq!(snapshot["paneInputEnabled"], true);
-        } else {
-            assert!(snapshot.get("paneInputEnabled").is_none());
-        }
-        let workspace = &snapshot["workspace"];
-        assert_eq!(ready_windows(workspace), tmux.windows());
-        assert!(
-            workspace["session"]["windows"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|w| w.get("paneId").is_some() == panes_fit
-                    && w.get("folder").is_none()
-                    && w.get("activity").is_none())
-        );
-        assert_eq!(bridge.open(&open_target(workspace), None), 204);
     }
+    let last = tmux.run(&[
+        "new-window",
+        "-d",
+        "-P",
+        "-F",
+        "#{window_id}",
+        "-t",
+        "work:",
+        "-n",
+        "z",
+        "/bin/sleep 300",
+    ]);
+    let bridge = Bridge::start_with_input(&tmux);
+    let (_, body) = bridge.request("GET", SNAPSHOT, "", "");
+    let mut minimal: Value = serde_json::from_str(&body).unwrap();
+    for pane in minimal["workspace"]["session"]["panes"]
+        .as_array_mut()
+        .unwrap()
+    {
+        let pane = pane.as_object_mut().unwrap();
+        assert!(pane.remove("folder").is_some());
+        pane.remove("mode");
+    }
+    tmux.run(&[
+        "rename-window",
+        "-t",
+        &last,
+        &"z".repeat(65536 - minimal.to_string().len() + 1),
+    ]);
+    let lease = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 60;
+    tmux.run(&[
+        "set-option",
+        "-s",
+        "@glowkin-pi-signals",
+        &format!("{lease}|%0:busy|"),
+    ]);
+    tmux.run(&["set-option", "-s", "@glowkin-pi-topics", "|%0_Title|"]);
+
+    let (status, body) = bridge.request("GET", SNAPSHOT, "", "");
+    assert_eq!(status, 200);
+    assert!(body.len() <= 65536);
+    let snapshot: Value = serde_json::from_str(&body).unwrap();
+    let workspace = &snapshot["workspace"];
+    assert_eq!(ready_windows(workspace), tmux.windows());
+    assert!(panes(workspace).iter().all(|p| p["paneId"].is_string()
+        && p.get("folder").is_none()
+        && p.get("activity").is_none()
+        && p.get("topic").is_none()));
+    assert_eq!(bridge.read(&pane_target(workspace, "work"), "").0, 200);
 }
 
 #[test]
@@ -1920,7 +1911,7 @@ fn terminal_input_preserves_literal_bytes_and_locks_during_pi_registration() {
     );
     let bridge = Bridge::start_with_input_args(&tmux, &[ENABLE_TERMINAL_INPUT]);
     let workspace = bridge.workspace();
-    assert_eq!(window_named(&workspace, "target")["mode"], "terminal");
+    assert_eq!(pane_named(&workspace, "target")["mode"], "terminal");
     let target = pane_target(&workspace, "target");
     let focused = pane_target(&workspace, "focus");
     let focus = || {
@@ -2179,8 +2170,26 @@ fn pane_input_rejects_stale_and_ineligible_topology_without_retargeting() {
 
     let wid = target["windowId"].as_str().unwrap();
     let split = tmux.start_reader(&["split-window", "-d", "-t", wid], "replacement-reader");
-    reject(&target, "split window");
-    tmux.assert_reader_received_only_probe(&target, "original-reader");
+    let mut sibling = target.clone();
+    sibling["paneId"] = json!(split);
+    for (destination, reader, text) in [
+        (&target, "original-reader", "original only"),
+        (&sibling, "replacement-reader", "replacement only"),
+    ] {
+        assert_eq!(
+            bridge.send_input(destination, json!({"text": text}), "").0,
+            204
+        );
+        tmux.assert_reader_bytes(reader, text.as_bytes());
+    }
+    tmux.run(&["set-option", "-w", "-t", wid, "synchronize-panes", "on"]);
+    reject(&target, "synchronized panes");
+    reject(&sibling, "synchronized panes");
+    tmux.run(&["set-option", "-w", "-t", wid, "synchronize-panes", "off"]);
+    tmux.send_reader_probe(&target);
+    tmux.send_reader_probe(&sibling);
+    tmux.assert_reader_bytes("original-reader", b"original onlyprobe");
+    tmux.assert_reader_bytes("replacement-reader", b"replacement onlyprobe");
     tmux.assert_reader_received_only_probe(&focus, "focus-reader");
     tmux.run(&["kill-pane", "-t", target["paneId"].as_str().unwrap()]);
     reject(&target, "replaced pane in the same window");
@@ -2199,7 +2208,8 @@ fn pane_input_rejects_stale_and_ineligible_topology_without_retargeting() {
     let moved = pane_target(&workspace, "target");
     assert_eq!(moved["paneId"], split);
     assert_ne!(moved["sessionId"], replacement["sessionId"]);
-    tmux.assert_reader_received_only_probe(&moved, "replacement-reader");
+    tmux.send_reader_probe(&moved);
+    tmux.assert_reader_bytes("replacement-reader", b"replacement onlyprobeprobe");
     tmux.assert_reader_received_only_probe(&pane_target(&workspace, "other"), "other-reader");
     tmux.run(&["kill-window", "-t", wid]);
     reject(&moved, "window gone");
@@ -2272,7 +2282,7 @@ fn pane_input_rejects_input_disabled_modal_and_dead_panes() {
     }
     let before = tmux.panes();
     assert!(
-        window_named(&bridge.workspace(), "target")
+        pane_named(&bridge.workspace(), "target")
             .get("folder")
             .is_none()
     );
@@ -2451,24 +2461,27 @@ exec tmux -S "$GLOWKIN_TEST_SOCKET" "$@"
     assert_eq!(attempts(), "first\nnext\n");
 }
 
-fn window_named<'a>(workspace: &'a Value, name: &str) -> &'a Value {
-    workspace["session"]["windows"]
+fn panes(workspace: &Value) -> &[Value] {
+    workspace["session"]["panes"]
         .as_array()
-        .unwrap()
+        .expect("ready workspace panes")
+}
+
+fn pane_named<'a>(workspace: &'a Value, name: &str) -> &'a Value {
+    panes(workspace)
         .iter()
-        .find(|window| window["name"] == name)
-        .expect("listed window")
+        .find(|pane| pane["name"] == name)
+        .expect("listed pane")
 }
 
 fn pane_target(workspace: &Value, name: &str) -> Value {
+    target_for_pane(workspace, pane_named(workspace, name))
+}
+
+fn target_for_pane(workspace: &Value, pane: &Value) -> Value {
     let mut target = open_target(workspace);
-    let window = window_named(workspace, name);
-    target["windowId"] = window["id"].clone();
-    target["paneId"] = json!(
-        window["paneId"]
-            .as_str()
-            .expect("single-pane ID in inventory")
-    );
+    target["windowId"] = json!(pane["windowId"].as_str().unwrap());
+    target["paneId"] = json!(pane["paneId"].as_str().unwrap());
     target
 }
 
@@ -2491,24 +2504,15 @@ fn open_target(workspace: &Value) -> Value {
 
 fn ready_windows(workspace: &Value) -> BTreeMap<String, String> {
     open_target(workspace);
-    let windows = workspace["session"]["windows"]
-        .as_array()
-        .expect("ready workspace windows");
-    let by_id: BTreeMap<_, _> = windows
+    panes(workspace)
         .iter()
-        .map(|window| {
+        .map(|pane| {
             (
-                window["id"].as_str().unwrap().to_owned(),
-                window["name"].as_str().unwrap().to_owned(),
+                pane["windowId"].as_str().unwrap().to_owned(),
+                pane["name"].as_str().unwrap().to_owned(),
             )
         })
-        .collect();
-    assert_eq!(
-        by_id.len(),
-        windows.len(),
-        "duplicate window IDs: {windows:?}"
-    );
-    by_id
+        .collect()
 }
 
 struct Tmux {

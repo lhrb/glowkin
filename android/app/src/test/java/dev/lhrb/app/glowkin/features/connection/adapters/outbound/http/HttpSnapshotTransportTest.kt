@@ -60,40 +60,6 @@ class HttpSnapshotTransportTest {
         }
     }
 
-    @Test fun closeWindowUsesOptionalInstanceAndDoesNotReplayUncertainDelivery() {
-        val requests = mutableListOf<String>()
-        val statuses = listOf(503, 204, 409, 403, 400, 404, 405)
-        val outcomes = listOf(ChangeOutcome.UNCERTAIN, ChangeOutcome.APPLIED, ChangeOutcome.TARGET_UNAVAILABLE,
-            ChangeOutcome.REJECTED, ChangeOutcome.REJECTED, ChangeOutcome.REJECTED, ChangeOutcome.UNCERTAIN)
-        serve(statuses.map { it to "" }, requests, extraHeaders = { index ->
-            if (index == 0) "Retry-After: 0\r\n" else ""
-        }) { endpoint ->
-            val transport = transport(timeoutMillis = 1000)
-            for ((index, outcome) in outcomes.withIndex()) {
-                val instance = "original".takeIf { index > 0 }
-                assertEquals(outcome, transport.closeWindow(CloseWindowTarget(endpoint, target, "bridge", instance)))
-            }
-        }
-        assertEquals(statuses.size, requests.size)
-        for ((index, request) in requests.withIndex()) {
-            assertEquals("POST /v1/workspace/close-window HTTP/1.1", request.lineSequence().first())
-            val instance = ", \"instanceId\":\"original\"".takeIf { index > 0 }.orEmpty()
-            val expected = terminalTargetJson.dropLast(1) + """, "bridgeRevision":"bridge"$instance}"""
-            assertEquals(Json.parseToJsonElement(expected), Json.parseToJsonElement(request.substringAfter("\r\n\r\n")))
-        }
-    }
-
-    @Test fun snapshotReadsCloseWindowCapabilityAndDefaultsToFalse() {
-        val responses = listOf("", ",\"closeWindowEnabled\":false", ",\"closeWindowEnabled\":true")
-            .map { 200 to """{"protocolVersion":1,"revision":"r"$it}""" }
-        serve(responses) { endpoint ->
-            val transport = transport(timeoutMillis = 1000)
-            for (enabled in listOf(false, false, true)) {
-                assertEquals(enabled, transport.fetch(endpoint).closeWindowEnabled)
-            }
-        }
-    }
-
     @Test fun terminalReadChecksTheTargetAndPreservesBoundedPlainText() {
         val requests = mutableListOf<String>()
         val output = "π".repeat(32 * 1024 - 1) + " \n"
@@ -151,13 +117,13 @@ class HttpSnapshotTransportTest {
             """{"key":"id","name":false}""",
             """{"key":"id","key":"other","name":"folder"}""",
         )
-        val windows = values.mapIndexed { index, value ->
+        val panes = values.mapIndexed { index, value ->
             val folder = value?.let { ",\"folder\":$it" }.orEmpty()
-            """{"id":"@$index","name":"window $index","paneId":"%$index"$folder}"""
+            """{"windowId":"@$index","name":"window $index","paneId":"%$index"$folder}"""
         }
         val body = """{"protocolVersion":1,"revision":"r","paneInputEnabled":true,"workspace":{
             "status":"ready","session":{"id":"${'$'}0","generation":"g","name":"session",
-            "windows":[${windows.joinToString()}]}}}"""
+            "panes":[${panes.joinToString()}]}}}"""
         serve(listOf(200 to body)) { endpoint ->
             val snapshot = transport(timeoutMillis = 1000).fetch(endpoint)
             val workspace = snapshot.workspace as Workspace.Ready
@@ -167,66 +133,91 @@ class HttpSnapshotTransportTest {
                     root -> WorkspaceFolder("root", "/")
                     else -> null
                 }
-                WorkspaceWindow("@$index", "window $index", "%$index", folder)
-            }, workspace.windows)
+                WorkspacePane("@$index", "window $index", "%$index", folder)
+            }, workspace.panes)
         }
     }
 
-    @Test fun optionalActivityOnlyAnnotatesRowsWithPaneIds() {
+    @Test fun optionalActivityIsMappedPerPane() {
         val observed = listOf(
             "busy" to PaneActivity.BUSY, "idle" to PaneActivity.IDLE, "done" to PaneActivity.DONE,
             "needs_input" to PaneActivity.NEEDS_INPUT, "permission" to PaneActivity.PERMISSION,
         ).map { (wire, domain) -> "\"$wire\"" to domain }
         val values = observed + listOf(null, "\"working\"", "null", "123", "false", "{}", "[]").map { it to null }
-        val windows = values.mapIndexed { index, (wire, _) ->
+        val panes = values.mapIndexed { index, (wire, _) ->
             val activity = wire?.let { ",\"activity\":$it" }.orEmpty()
-            """{"id":"@$index","name":"window $index","paneId":"%$index"$activity}"""
-        } + """{"id":"@split","name":"split","activity":"busy"}"""
+            """{"windowId":"@$index","name":"window $index","paneId":"%$index"$activity}"""
+        }
         val body = """{"protocolVersion":1,"revision":"r","workspace":{
             "status":"ready","session":{"id":"${'$'}0","generation":"g","name":"session",
-            "windows":[${windows.joinToString()}]}}}"""
+            "panes":[${panes.joinToString()}]}}}"""
         serve(listOf(200 to body)) { endpoint ->
             val workspace = transport(timeoutMillis = 1000).fetch(endpoint).workspace as Workspace.Ready
             val expected = values.mapIndexed { index, (_, activity) ->
-                WorkspaceWindow("@$index", "window $index", "%$index", activity = activity)
-            } + WorkspaceWindow("@split", "split")
-            assertEquals(expected, workspace.windows)
+                WorkspacePane("@$index", "window $index", "%$index", activity = activity)
+            }
+            assertEquals(expected, workspace.panes)
         }
     }
 
-    @Test fun optionalTopicAnnotatesWindowsWithoutChangingNamesOrPaneIds() {
+    @Test fun siblingPanesPreserveWindowNameAndIndependentMetadata() {
         val body = """{"protocolVersion":1,"revision":"r","workspace":{
-            "status":"ready","session":{"id":"${'$'}0","generation":"g","name":"session","windows":[
-                {"id":"@1","name":"chat","paneId":"%1","mode":"pi","topic":"Review π changes"},
-                {"id":"@2","name":"split","topic":"Update tests"},
-                {"id":"@3","name":"legacy","paneId":"%3"},
-                {"id":"@4","name":"shell","paneId":"%4","mode":"terminal","topic":42}
+            "status":"ready","session":{"id":"${'$'}0","generation":"g","name":"session","panes":[
+                {"windowId":"@1","name":"build π","paneId":"%1","mode":"pi","topic":"Review π changes","unread":true},
+                {"windowId":"@1","name":"build π","paneId":"%2","topic":"Update tests","eligible":false},
+                {"windowId":"@3","name":"legacy","paneId":"%3"},
+                {"windowId":"@4","name":"shell","paneId":"%4","mode":"terminal","topic":42}
             ]}}}"""
         serve(listOf(200 to body)) { endpoint ->
             val workspace = transport(timeoutMillis = 1000).fetch(endpoint).workspace as Workspace.Ready
             assertEquals(listOf(
-                WorkspaceWindow("@1", "chat", "%1", mode = WindowMode.PI, topic = "Review π changes"),
-                WorkspaceWindow("@2", "split", topic = "Update tests"),
-                WorkspaceWindow("@3", "legacy", "%3"),
-                WorkspaceWindow("@4", "shell", "%4", mode = WindowMode.TERMINAL),
-            ), workspace.windows)
+                WorkspacePane("@1", "build π", "%1", unread = true, mode = PaneMode.PI, topic = "Review π changes"),
+                WorkspacePane("@1", "build π", "%2", topic = "Update tests", eligible = false),
+                WorkspacePane("@3", "legacy", "%3"),
+                WorkspacePane("@4", "shell", "%4", mode = PaneMode.TERMINAL),
+            ), workspace.panes)
         }
     }
 
-    @Test fun optionalModePreservesLegacyAndIneligibleWindows() {
+    @Test fun optionalModeDefaultsToUnknownAndDoesNotOverrideEligibility() {
         val body = """{"protocolVersion":1,"revision":"r","workspace":{
-            "status":"ready","session":{"id":"${'$'}0","generation":"g","name":"session","windows":[
-                {"id":"@1","name":"shell","paneId":"%1","mode":"terminal","folder":{"key":"1","name":"repo"}},
-                {"id":"@2","name":"chat","paneId":"%2","mode":"pi"},
-                {"id":"@3","name":"legacy","paneId":"%3"},
-                {"id":"@4","name":"future","paneId":"%4","mode":"future"},
-                {"id":"@5","name":"malformed","paneId":"%5","mode":{}},
-                {"id":"@6","name":"split","mode":"terminal"}
+            "status":"ready","session":{"id":"${'$'}0","generation":"g","name":"session","panes":[
+                {"windowId":"@1","name":"shell","paneId":"%1","mode":"terminal","folder":{"key":"1","name":"repo"}},
+                {"windowId":"@2","name":"chat","paneId":"%2","mode":"pi"},
+                {"windowId":"@3","name":"legacy","paneId":"%3"},
+                {"windowId":"@4","name":"future","paneId":"%4","mode":"future"},
+                {"windowId":"@5","name":"malformed","paneId":"%5","mode":{}},
+                {"windowId":"@6","name":"blocked","paneId":"%6","mode":"terminal","eligible":false}
             ]}}}"""
         serve(listOf(200 to body)) { endpoint ->
-            val windows = (transport(timeoutMillis = 1000).fetch(endpoint).workspace as Workspace.Ready).windows
-            assertEquals(listOf(WindowMode.TERMINAL, WindowMode.PI) + List(4) { WindowMode.UNKNOWN }, windows.map { it.mode })
-            assertEquals(WorkspaceFolder("1", "repo"), windows.first().folder)
+            val panes = (transport(timeoutMillis = 1000).fetch(endpoint).workspace as Workspace.Ready).panes
+            assertEquals(listOf(PaneMode.TERMINAL, PaneMode.PI) + List(3) { PaneMode.UNKNOWN } + PaneMode.TERMINAL,
+                panes.map { it.mode })
+            assertFalse(panes.last().eligible)
+            assertEquals(WorkspaceFolder("1", "repo"), panes.first().folder)
+        }
+    }
+
+    @Test fun readyInventoryRequiresPanesWithExactIdsAndBooleanEligibility() {
+        val valid = """{"windowId":"@1","paneId":"%2","name":"build"}"""
+        val inventories = listOf(
+            """"windows":[$valid]""",
+            """"panes":[{"id":"@1","paneId":"%2","name":"build"}]""",
+            """"panes":[{"windowId":"@1","name":"build"}]""",
+            """"panes":[{"windowId":"@1","paneId":"%2"}]""",
+            """"panes":[${valid.replace("@1", "%1")}]""",
+            """"panes":[${valid.replace("%2", "@2")}]""",
+            """"panes":[${valid.dropLast(1)},"eligible":"false"}]""",
+            """"panes":[${valid.dropLast(1)},"eligible":null}]""",
+            """"panes":[${valid.dropLast(1)},"eligible":false,"eligible":true}]""",
+        )
+        val responses = inventories.map { inventory ->
+            200 to """{"protocolVersion":1,"revision":"r","workspace":{"status":"ready",
+                "session":{"id":"${'$'}0","generation":"g","name":"session",$inventory}}}"""
+        }
+        serve(responses) { endpoint ->
+            val transport = transport(timeoutMillis = 1000)
+            repeat(responses.size) { expectFailure(ConnectionError.PROTOCOL) { transport.fetch(endpoint) } }
         }
     }
 

@@ -97,6 +97,27 @@ class ConnectionUseCaseTest {
         assertEquals(Snapshot("next-poll"), connection.state.snapshot)
     }
 
+    @Test fun `split siblings open separately and moving one invalidates only its original target`() {
+        val session = SessionTarget("$0", "generation")
+        val first = WorkspacePane("@1", "agent", "%1")
+        val sibling = first.copy(paneId = "%2")
+        fun snapshot(vararg panes: WorkspacePane) = Snapshot("revision", Workspace.Ready(session, "work", panes.toList()))
+        val transport = FakeTransport().apply { fetch = { snapshot(first, sibling) } }
+        val connection = ConnectionUseCase(MemoryStore(Endpoint.parse("pc", 8787)), transport)
+        connection.connect()
+        val firstTarget = PaneTarget(session, "@1", "%1")
+        val siblingTarget = PaneTarget(session, "@1", "%2")
+        assertEquals(firstTarget, connection.state.chatTarget(first))
+        assertEquals(siblingTarget, connection.state.chatTarget(sibling))
+
+        val moved = sibling.copy(windowId = "@2")
+        transport.fetch = { snapshot(first, moved) }
+        connection.poll()
+        assertTrue(connection.state.canRead(firstTarget))
+        assertFalse(connection.state.canRead(siblingTarget))
+        assertEquals(PaneTarget(session, "@2", "%2"), connection.state.chatTarget(moved))
+    }
+
     @Test fun `initial unreachable or incompatible bridge never becomes connected`() {
         for (error in listOf(ConnectionError.UNREACHABLE, ConnectionError.PROTOCOL)) {
             val endpoint = Endpoint.parse("pc", 8787)
@@ -138,21 +159,25 @@ class ConnectionUseCaseTest {
     @Test fun `start agent validates the displayed project and requires fresh inventory after uncertainty`() {
         val endpoint = Endpoint.parse("pc", 8787)
         val session = SessionTarget("\$0", "generation")
-        val anchor = WorkspaceWindow("@1", "agent", "%1", WorkspaceFolder("folder", "project"))
-        val workspace = Workspace.Ready(session, "work", listOf(anchor))
+        val anchor = WorkspacePane("@1", "agent", "%1", WorkspaceFolder("folder", "project"))
+        val sibling = anchor.copy(paneId = "%2")
+        val workspace = Workspace.Ready(session, "work", listOf(sibling, anchor))
         var snapshot = Snapshot("bridge", workspace, startAgentEnabled = true)
         val transport = FakeTransport().apply { fetch = { snapshot } }
         val connection = ConnectionUseCase(MemoryStore(endpoint), transport)
         connection.connect()
         val shown = connection.state
         assertNull(shown.startAgentTarget(anchor.copy(folder = null)))
-        assertNull(shown.startAgentTarget(anchor.copy(paneId = null)))
+        assertNull(shown.startAgentTarget(anchor.copy(paneId = "%3")))
         val rejectSend: (Endpoint, PaneTarget) -> ChangeOutcome = { _, _ -> error("must not launch") }
         val original = snapshot
         for (changed in listOf(
             original.copy(startAgentEnabled = false),
             original.copy(revision = "new-bridge"),
-            original.copy(workspace = workspace.copy(windows = listOf(anchor.copy(folder = WorkspaceFolder("other", "other"))))),
+            original.copy(workspace = workspace.copy(panes = listOf(sibling))),
+            original.copy(workspace = workspace.copy(panes = listOf(sibling, anchor.copy(windowId = "@2")))),
+            original.copy(workspace = workspace.copy(panes = listOf(sibling, anchor.copy(eligible = false)))),
+            original.copy(workspace = workspace.copy(panes = listOf(sibling, anchor.copy(folder = WorkspaceFolder("other", "other"))))),
         )) {
             snapshot = changed
             connection.poll()
@@ -163,7 +188,7 @@ class ConnectionUseCaseTest {
         var sends = 0
         val result = connection.startAgent(shown, anchor) { address, target ->
             assertEquals(endpoint, address)
-            assertEquals(PaneTarget(session, anchor.id, "%1"), target)
+            assertEquals(PaneTarget(session, anchor.windowId, anchor.paneId), target)
             sends++
             assertEquals(ChangeOutcome.RECONCILIATION_REQUIRED, connection.startAgent(shown, anchor, rejectSend))
             ChangeOutcome.UNCERTAIN
@@ -175,61 +200,6 @@ class ConnectionUseCaseTest {
         assertEquals(1, sends)
         assertEquals(ChangeOutcome.UNCERTAIN, connection.state.startAgentOutcome)
         assertNotNull(connection.state.startAgentTarget(anchor))
-    }
-
-    @Test fun `list close requires an unambiguous verified Pi window in fresh enabled inventory`() {
-        val endpoint = Endpoint.parse("pc", 8787)
-        val session = SessionTarget("session", "generation")
-        val window = WorkspaceWindow("window", "agent", "pane", mode = WindowMode.PI)
-        val workspace = Workspace.Ready(session, "work", listOf(window))
-        val snapshot = Snapshot("bridge", workspace, closeWindowEnabled = true)
-        val state = ConnectionState(endpoint, ConnectionStatus.CONNECTED, snapshot)
-        assertEquals(CloseWindowTarget(endpoint, PaneTarget(session, "window", "pane"), "bridge"), state.closeWindowTarget(window))
-        assertNull(state.copy(stale = true).closeWindowTarget(window))
-        assertNull(state.copy(needsReconciliation = true).closeWindowTarget(window))
-        assertNull(state.copy(snapshot = snapshot.copy(closeWindowEnabled = false)).closeWindowTarget(window))
-        for (ineligible in listOf(window.copy(mode = WindowMode.UNKNOWN), window.copy(mode = WindowMode.TERMINAL), window.copy(paneId = null))) {
-            val changed = state.copy(snapshot = snapshot.copy(workspace = workspace.copy(windows = listOf(ineligible))))
-            assertNull(changed.closeWindowTarget(ineligible))
-        }
-        val duplicate = state.copy(snapshot = snapshot.copy(workspace = workspace.copy(windows = listOf(window, window))))
-        assertNull(duplicate.closeWindowTarget(window))
-    }
-
-    @Test fun `close blocks resubmission after applied or uncertain delivery until a newer inventory read`() {
-        val window = WorkspaceWindow("window", "agent", "pane", mode = WindowMode.PI)
-        val workspace = Workspace.Ready(SessionTarget("session", "generation"), "work", listOf(window))
-        val snapshot = Snapshot("bridge", workspace, closeWindowEnabled = true)
-        for (outcome in listOf(ChangeOutcome.APPLIED, ChangeOutcome.UNCERTAIN)) {
-            val transport = FakeTransport().apply { fetch = { snapshot } }
-            val connection = ConnectionUseCase(MemoryStore(Endpoint.parse("pc", 8787)), transport)
-            connection.connect()
-            val target = checkNotNull(connection.state.closeWindowTarget(window))
-            val started = CountDownLatch(1)
-            val release = CountDownLatch(1)
-            transport.fetch = {
-                started.countDown()
-                check(release.await(5, TimeUnit.SECONDS))
-                snapshot
-            }
-            val oldRead = thread { connection.poll() }
-            try {
-                assertTrue(started.await(5, TimeUnit.SECONDS))
-                assertEquals(outcome, connection.closeWindow(target, { error("not a chat close") }) { outcome })
-            } finally {
-                release.countDown()
-                oldRead.join(5000)
-            }
-            assertFalse(oldRead.isAlive)
-            assertNull(connection.state.closeWindowTarget(window))
-            assertNull(connection.state.changeOutcome)
-            val mustNotSend: (CloseWindowTarget) -> ChangeOutcome = { error("must not close again") }
-            assertEquals(ChangeOutcome.RECONCILIATION_REQUIRED, connection.closeWindow(target, { false }, mustNotSend))
-            transport.fetch = { snapshot.copy(workspace = workspace.copy(windows = emptyList())) }
-            connection.poll()
-            assertFalse(connection.state.needsReconciliation)
-            assertEquals(ChangeOutcome.TARGET_UNAVAILABLE, connection.closeWindow(target, { false }, mustNotSend))
-        }
     }
 
     @Test fun `transport failure after change invocation is uncertain and never replayed`() {

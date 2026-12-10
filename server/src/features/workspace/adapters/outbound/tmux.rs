@@ -18,9 +18,9 @@ use tokio::{
 };
 
 use super::{
-    CloseError, Folder, InputError, LiteralText, OpenError, PaneActivity, PaneInput,
+    CloseError, Folder, InputError, LiteralText, OpenError, Pane, PaneActivity, PaneInput,
     PaneInputCommand, PaneKey, PaneMode, PaneTarget, PiChatError, PiInstanceId, ReadError, Session,
-    Target, UnreadToken, Window, Workspace, read_pi_chat,
+    Target, UnreadToken, Workspace, read_pi_chat,
 };
 
 const DEADLINE: Duration = Duration::from_secs(2);
@@ -32,9 +32,8 @@ const SIGNALS: &str = "@glowkin-pi-signals";
 const PI_ACTIVE: &str = "#{m:active:?*,#{@glowkin-chat}}";
 // tmux executes after-capture-pane even with -p. Refuse hooks rather than
 // running arbitrary PC actions or temporarily changing tmux configuration.
-const PANE_READ_ELIGIBLE: &str = "#{&&:#{==:#{window_panes},1},#{==:#{after-capture-pane},}}";
-const FOLDER_FIELD: &str =
-    "#{?#{&&:#{==:#{window_panes},1},#{==:#{pane_dead},0}},#{q:pane_current_path},}\t";
+const PANE_READ_ELIGIBLE: &str = "#{==:#{after-capture-pane},}";
+const FOLDER_FIELD: &str = "#{?#{==:#{pane_dead},0},#{q:pane_current_path},}\t";
 const MODE_FIELDS: &str =
     "#{?#{==:#{pane_dead},0},#{q:pane_current_command},}\t#{q:@glowkin-chat}\t";
 const MODE_BUDGET: Duration = Duration::from_millis(400);
@@ -66,7 +65,7 @@ impl Tmux {
             (false, false, false),
         ] {
             if let Ok(out) = self
-                .list_windows(true, true, with_signals, with_modes, with_topics)
+                .list_panes(true, with_signals, with_modes, with_topics)
                 .await
                 && out.status.success()
                 && let Some((mut workspace, candidates)) = parse_inventory_with_metadata(
@@ -82,20 +81,10 @@ impl Tmux {
                 return workspace;
             }
         }
-        // Folder failures (including output overflow) must not cost pane IDs.
-        let (out, has_panes) = match self.list_windows(true, false, false, false, false).await {
-            Err(error) if error.kind() == io::ErrorKind::FileTooLarge => {
-                // Optional pane IDs must not displace a previously listable inventory.
-                (
-                    self.list_windows(false, false, false, false, false).await,
-                    false,
-                )
-            }
-            out => (out, true),
-        };
-        match out {
+        // A metadata failure must not cost any required inventory fields.
+        match self.list_panes(false, false, false, false).await {
             Ok(out) if out.status.success() => {
-                parse_inventory(&out.stdout, has_panes).unwrap_or(Workspace::Unavailable)
+                parse_inventory(&out.stdout).unwrap_or(Workspace::Unavailable)
             }
             _ => Workspace::Unavailable,
         }
@@ -104,15 +93,15 @@ impl Tmux {
     async fn verify_modes(&self, session: &mut Session, candidates: Vec<Option<String>>) {
         let session_target = session.target;
         let candidates: Vec<_> = session
-            .windows
+            .panes
             .iter()
             .zip(candidates)
             .enumerate()
-            .filter_map(|(index, (window, candidate))| {
+            .filter_map(|(index, (pane, candidate))| {
                 let target = PaneTarget {
                     session: session_target,
-                    window_id: window.id.strip_prefix('@')?.parse().ok()?,
-                    pane_id: window.pane_id.as_deref()?.strip_prefix('%')?.parse().ok()?,
+                    window_id: pane.window_id.strip_prefix('@')?.parse().ok()?,
+                    pane_id: pane.pane_id.strip_prefix('%')?.parse().ok()?,
                 };
                 Some((index, target, candidate?))
             })
@@ -131,16 +120,15 @@ impl Tmux {
         let _ = timeout(MODE_BUDGET, async {
             while let Some(index) = probes.next().await {
                 if let Some(index) = index {
-                    session.windows[index].mode = Some(PaneMode::Pi);
+                    session.panes[index].mode = Some(PaneMode::Pi);
                 }
             }
         })
         .await;
     }
 
-    async fn list_windows(
+    async fn list_panes(
         &self,
-        has_panes: bool,
         with_folders: bool,
         with_signals: bool,
         with_modes: bool,
@@ -148,21 +136,11 @@ impl Tmux {
     ) -> io::Result<std::process::Output> {
         let folder_field = if with_folders { FOLDER_FIELD } else { "" };
         let mode_fields = if with_modes { MODE_FIELDS } else { "" };
-        let pane_field = if has_panes {
-            format!("#{{?{PANE_READ_ELIGIBLE},#{{pane_id}},}}\t")
-        } else {
-            String::new()
-        };
-        let unread_panes_field = if with_signals {
-            "#{P:#{pane_id} }\t"
-        } else {
-            ""
-        };
-        let active_pane_field = if with_topics { "#{pane_id}\t" } else { "" };
-        // list-commands expands inventory without after-list-windows or after-display-message hooks.
-        let rows = format!(
-            "#{{S:#{{W:{unread_panes_field}{active_pane_field}{folder_field}{mode_fields}#{{pid}}\t#{{start_time}}\t#{{session_id}}\t#{{window_id}}\t{pane_field}#{{session_name}}\t#{{window_name}}\n}}}}"
+        // list-commands expands inventory without after-list-panes or after-display-message hooks.
+        let fields = format!(
+            "{folder_field}{mode_fields}#{{pid}}\t#{{start_time}}\t#{{session_id}}\t#{{window_id}}\t#{{pane_id}}\t{PANE_READ_ELIGIBLE}\t#{{session_name}}\t#{{window_name}}\n"
         );
+        let rows = pane_loop(&fields);
         let ready = if with_signals {
             format!("{rows}signals")
         } else {
@@ -244,7 +222,10 @@ impl Tmux {
         target: PaneTarget,
         instance: Option<PiInstanceId<'_>>,
     ) -> Result<(), CloseError> {
-        let (window, _, mut guard) = pane_window_selection(&target);
+        let (pane, mut guard) = pane_selection(&target);
+        let window = format!("${}:@{}", target.session.session_id, target.window_id);
+        // Never kill a split window, even when the exact registered pane matches.
+        guard = format!("#{{&&:{guard},#{{==:#{{window_panes}},1}}}}");
         // Fail closed on tmux versions without scoped option loops (before 3.8).
         let scoped_options = "#{==:#{O/gs:#{?#{==:#{option_name},base-index},1,}},1}";
         let close_hooks = no_close_hooks(
@@ -276,7 +257,7 @@ impl Tmux {
         // The guard and fixed kill run in one queue. list-commands still works
         // after the last window destroys the session and has no after hook.
         let script = format!(
-            "if-shell -F -t '{window}' '{guard}' {{ \
+            "if-shell -F -t '{pane}' '{guard}' {{ \
                 kill-window -t '{window}'; list-commands -F closed kill-window \
             }} {{ list-commands -F stale kill-window }}\n"
         );
@@ -303,10 +284,13 @@ impl Tmux {
 
     pub(crate) async fn start_agent(&self, target: PaneTarget) -> Result<(), OpenError> {
         let launcher = pi_launcher().ok_or(OpenError::Unavailable)?;
-        let (window, _, guard) = pane_window_selection(&target);
+        let (pane, guard) = pane_selection(&target);
         let guard = format!("#{{&&:{guard},#{{==:#{{pane_dead}},0}}}}");
         // Read the same PC-local cwd used for folder grouping, without firing a hook.
-        let format = format!("anchor\t#{{S:#{{W:#{{?{guard},#{{q:pane_current_path}}\t,}}}}}}");
+        let format = format!(
+            "anchor\t{}",
+            pane_loop(&format!("#{{?{guard},#{{q:pane_current_path}}\t,}}"))
+        );
         let out = self
             .run(&["list-commands", "-F", &format, "new-window"])
             .await
@@ -347,7 +331,7 @@ impl Tmux {
         // -c expands tmux formats and tmux can fall back if its chdir fails. Instead
         // pass cwd as literal argv and exec only after an exact physical chdir.
         let script = format!(
-            "if-shell -F -t '{window}' {check} {{ \
+            "if-shell -F -t '{pane}' {check} {{ \
                 new-window -d -P -F opened -t '${sid}:' -c / /bin/sh -c \
                 'CDPATH= cd -P -- \"$1\" && [ \"$PWD\" = \"$1\" ] || exit 1; exec \"$2\"' glowkin {cwd} {launcher} \
             }} {{ list-commands -F stale new-window }}\n"
@@ -375,7 +359,7 @@ impl Tmux {
         target: PaneTarget,
         terminal: bool,
     ) -> Result<String, ReadError> {
-        let (window, pane, guard) = pane_read_selection(&target);
+        let (pane, guard) = pane_read_selection(&target);
         // Both guards and the capture run without yielding. -p prints the
         // visible screen only (no history, attributes, or tmux paste buffer).
         let capture = format!("capture-pane -p -t '{pane}'");
@@ -389,7 +373,7 @@ impl Tmux {
             capture
         };
         let out = self
-            .run(&["if-shell", "-F", "-t", &window, &guard, &branch])
+            .run(&["if-shell", "-F", "-t", &pane, &guard, &branch])
             .await
             .map_err(|_| ReadError::CaptureFailed)?;
         if !out.status.success() || out.stdout.is_empty() {
@@ -413,13 +397,13 @@ impl Tmux {
         &self,
         target: &PaneTarget,
     ) -> Result<Option<String>, PiChatError> {
-        let (window, pane, guard) = pane_read_selection(target);
+        let (pane, guard) = pane_read_selection(target);
         // Run the guard and the pane-local option read synchronously in one queue.
         // Without -A, show-options -p cannot return an inherited window option.
         // Do not fire after-show-options hooks. list-commands has no such hook.
         let script = format!(
-            "if-shell -F -t '{window}' '{guard}' {{\n\
-                if-shell -F -t '{window}' '#{{==:#{{after-show-options}},}}' {{\n\
+            "if-shell -F -t '{pane}' '{guard}' {{\n\
+                if-shell -F -t '{pane}' '#{{==:#{{after-show-options}},}}' {{\n\
                     list-commands -F eligible show-options\n\
                     show-options -pqv -t '{pane}' @glowkin-chat\n\
                 }}\n\
@@ -437,14 +421,17 @@ impl Tmux {
         target: &PaneTarget,
         instance: PiInstanceId<'_>,
     ) -> Result<PathBuf, PiChatError> {
-        let (_, pane, guard) = pane_window_selection(target);
+        let (pane, guard) = pane_selection(target);
         let guard = format!("#{{&&:{guard},#{{==:#{{pane_dead}},0}}}}");
         // Inspect the exact live pane and read its pane-local marker in one queue.
         // list-commands prints the cwd without invoking a display-message hook.
-        let format = format!("anchor\t#{{S:#{{W:#{{?{guard},#{{q:pane_current_path}}\t,}}}}}}");
+        let format = format!(
+            "anchor\t{}",
+            pane_loop(&format!("#{{?{guard},#{{q:pane_current_path}}\t,}}"))
+        );
         let script = format!(
             "list-commands -F '{format}' show-options\n\
-             if-shell -F '#{{S:#{{W:#{{?{guard},1,}}}}}}' {{\n\
+             if-shell -F -t '{pane}' '{guard}' {{\n\
                  if-shell -F -t '{pane}' '#{{==:#{{after-show-options}},}}' {{\n\
                      list-commands -F eligible show-options\n\
                      show-options -pqv -t '{pane}' @glowkin-chat\n\
@@ -516,7 +503,7 @@ impl Tmux {
         instance: PiInstanceId<'_>,
         token: UnreadToken<'_>,
     ) -> io::Result<()> {
-        let (window, pane, mut guard) = pane_read_selection(&target);
+        let (pane, mut guard) = pane_read_selection(&target);
         let token = token.as_str();
         let instance = instance.as_str();
         for check in [
@@ -530,10 +517,10 @@ impl Tmux {
             guard = format!("#{{&&:{guard},{check}}}");
         }
         // Compare and remove just this pane's marker in the same tmux queue.
-        // Do not write back a copy that could resurrect another pane's dot.
-        let clear = format!("set-option -sF {SIGNALS} '#{{s/[+]{pane}_//:{SIGNALS}}}'");
+        // Target the same pane so the after-set-option check applies to the mutation.
+        let clear = format!("set-option -sF -t {pane} {SIGNALS} '#{{s/[+]{pane}_//:{SIGNALS}}}'");
         let out = self
-            .run(&["if-shell", "-F", "-t", &window, &guard, &clear])
+            .run(&["if-shell", "-F", "-t", &pane, &guard, &clear])
             .await?;
         if out.status.success() && out.stderr.is_empty() {
             Ok(())
@@ -544,12 +531,14 @@ impl Tmux {
 
     pub(crate) async fn send_input(&self, command: PaneInputCommand) -> Result<(), InputError> {
         let PaneInputCommand { target, input } = command;
-        let (window, pane, mut guard) = pane_window_selection(&target);
-        // Require explicit zeroes (missing flags expand to empty).
+        let (pane, mut guard) = pane_selection(&target);
+        // Require explicit disabled values. Missing flags expand to empty.
+        // tmux exposes synchronize-panes as a number or an on/off flag.
         for check in [
             "#{==:#{pane_in_mode},0}",
             "#{==:#{pane_dead},0}",
             "#{==:#{pane_input_off},0}",
+            "#{||:#{==:#{synchronize-panes},0},#{==:#{synchronize-panes},off}}",
             "#{==:#{after-send-keys},}",
             &format!("#{{==:{PI_ACTIVE},0}}"),
         ] {
@@ -574,7 +563,7 @@ impl Tmux {
         // parsed command block in the same queue, without yielding or reparsing text.
         // list-commands has no configurable after hook, unlike display-message.
         let script = format!(
-            "if-shell -F -t '{window}' \"{guard}\" {{ {send}; list-commands -F sent send-keys }} {{ list-commands -F rejected send-keys }}\n"
+            "if-shell -F -t '{pane}' \"{guard}\" {{ {send}; list-commands -F sent send-keys }} {{ list-commands -F rejected send-keys }}\n"
         );
         let out = self
             .run_tmux(&["source-file", "-"], Some(script.as_bytes()))
@@ -678,22 +667,20 @@ fn no_close_hooks(names: &str) -> String {
     )
 }
 
-fn pane_read_selection(target: &PaneTarget) -> (String, String, String) {
-    let (window, pane, guard) = pane_window_selection(target);
-    (
-        window,
-        pane,
-        format!("#{{&&:{guard},#{{==:#{{after-capture-pane}},}}}}"),
-    )
+fn pane_loop(format: &str) -> String {
+    format!("#{{S:#{{W:#{{P:{format}}}}}}}")
 }
 
-fn pane_window_selection(target: &PaneTarget) -> (String, String, String) {
+fn pane_read_selection(target: &PaneTarget) -> (String, String) {
+    let (pane, guard) = pane_selection(target);
+    (pane, format!("#{{&&:{guard},{PANE_READ_ELIGIBLE}}}"))
+}
+
+fn pane_selection(target: &PaneTarget) -> (String, String) {
     let session = &target.session;
-    let sid = format!("${}", session.session_id);
-    let wid = format!("@{}", target.window_id);
     let pane = format!("%{}", target.pane_id);
-    // Resolve the window in its session, not by a global %pane lookup. In a
-    // single-pane window the format's pane is the only possible exact match.
+    // Resolve the pane directly. A compound session:window.%pane target can
+    // report the named window even when the pane belongs to another window.
     // if-shell can fall back to its client context if -t does not resolve.
     let checks = [
         "#{==:#{server_sessions},1}".to_owned(),
@@ -701,16 +688,15 @@ fn pane_window_selection(target: &PaneTarget) -> (String, String, String) {
             "#{{==:#{{pid}}-#{{start_time}},{}-{}}}",
             session.server_pid, session.server_start
         ),
-        format!("#{{==:#{{session_id}},{sid}}}"),
-        format!("#{{==:#{{window_id}},{wid}}}"),
-        "#{==:#{window_panes},1}".to_owned(),
+        format!("#{{==:#{{session_id}},${}}}", session.session_id),
+        format!("#{{==:#{{window_id}},@{}}}", target.window_id),
         format!("#{{==:#{{pane_id}},{pane}}}"),
     ];
     let guard = checks
         .into_iter()
         .reduce(|left, right| format!("#{{&&:{left},{right}}}"))
         .unwrap();
-    (format!("{sid}:{wid}"), pane, guard)
+    (pane, guard)
 }
 
 fn parse_pi_chat_marker(output: std::process::Output) -> Result<Option<String>, PiChatError> {
@@ -776,7 +762,7 @@ async fn read_bounded(
     Ok(bytes)
 }
 
-fn parse_inventory(bytes: &[u8], has_panes: bool) -> Option<Workspace> {
+fn parse_inventory(bytes: &[u8]) -> Option<Workspace> {
     let text = String::from_utf8_lossy(bytes);
     if let Some(count) = text.strip_prefix("count ") {
         return match count.trim_end().parse::<u32>().ok()? {
@@ -786,28 +772,28 @@ fn parse_inventory(bytes: &[u8], has_panes: bool) -> Option<Workspace> {
         };
     }
     // tmux rejects control characters in session and window names.
-    let columns = if has_panes { 7 } else { 6 };
-    let mut rows = text.lines().map(|row| row.splitn(columns, '\t'));
+    let mut rows = text.lines().map(|row| row.splitn(8, '\t'));
     let mut first = rows.next()?;
     let pid = first.next()?;
     let start = first.next()?;
     let session_id = first.next()?;
-    let mut windows = Vec::new();
-    let mut push_window = |mut row: std::str::SplitN<'_, char>| {
-        let id = row.next()?;
-        id.strip_prefix('@')?.parse::<u32>().ok()?;
-        let pane = if has_panes { row.next()? } else { "" };
-        let pane_id = if pane.is_empty() {
-            None
-        } else {
-            pane.strip_prefix('%')?.parse::<u32>().ok()?;
-            Some(pane.to_owned())
+    let mut panes = Vec::new();
+    let mut push_pane = |mut row: std::str::SplitN<'_, char>| {
+        let window_id = row.next()?;
+        window_id.strip_prefix('@')?.parse::<u32>().ok()?;
+        let pane_id = row.next()?;
+        pane_id.strip_prefix('%')?.parse::<u32>().ok()?;
+        let eligible = match row.next()? {
+            "0" => false,
+            "1" => true,
+            _ => return None,
         };
         let session_name = row.next()?;
-        windows.push(Window {
-            id: id.to_owned(),
+        panes.push(Pane {
+            window_id: window_id.to_owned(),
+            pane_id: pane_id.to_owned(),
             name: row.next()?.to_owned(),
-            pane_id,
+            eligible,
             folder: None,
             activity: None,
             unread: false,
@@ -816,12 +802,12 @@ fn parse_inventory(bytes: &[u8], has_panes: bool) -> Option<Workspace> {
         });
         Some(session_name.to_owned())
     };
-    let name = push_window(first)?;
+    let name = push_pane(first)?;
     for mut row in rows {
         if row.next()? != pid
             || row.next()? != start
             || row.next()? != session_id
-            || push_window(row)? != name
+            || push_pane(row)? != name
         {
             return None;
         }
@@ -833,7 +819,7 @@ fn parse_inventory(bytes: &[u8], has_panes: bool) -> Option<Workspace> {
             server_start: start.parse().ok()?,
         },
         name,
-        windows,
+        panes,
     }))
 }
 
@@ -844,29 +830,17 @@ fn parse_inventory_with_metadata(
     with_topics: bool,
 ) -> Option<(Workspace, Vec<Option<String>>)> {
     if bytes.starts_with(b"count ") {
-        return Some((parse_inventory(bytes, true)?, Vec::new()));
+        return Some((parse_inventory(bytes)?, Vec::new()));
     }
     let mut signals = None;
     let mut inventory = Vec::new();
     let mut folders = Vec::new();
     let mut modes = Vec::new();
-    let mut pane_lists = Vec::new();
-    let mut active_panes = Vec::new();
     let mut keys = HashMap::new();
     while !bytes.is_empty() {
         if with_signals && let Some(rest) = bytes.strip_prefix(b"signals\n") {
             signals = Some(rest);
             break;
-        }
-        if with_signals {
-            let end = bytes.iter().position(|&byte| byte == b'\t')?;
-            pane_lists.push(std::str::from_utf8(&bytes[..end]).ok()?);
-            bytes = &bytes[end + 1..];
-        }
-        if with_topics {
-            let end = bytes.iter().position(|&byte| byte == b'\t')?;
-            active_panes.push(std::str::from_utf8(&bytes[..end]).ok()?);
-            bytes = &bytes[end + 1..];
         }
         let (path, mut row) = read_quoted_field(bytes)?;
         if with_modes {
@@ -891,11 +865,11 @@ fn parse_inventory_with_metadata(
     if with_signals && signals.is_none() {
         return None;
     }
-    let Workspace::Ready(mut session) = parse_inventory(&inventory, true)? else {
+    let Workspace::Ready(mut session) = parse_inventory(&inventory)? else {
         return None;
     };
-    for (window, folder) in session.windows.iter_mut().zip(folders) {
-        window.folder = folder;
+    for (pane, folder) in session.panes.iter_mut().zip(folders) {
+        pane.folder = folder;
     }
     // A blocked show-options guard leaves no trailer. Otherwise, separate the
     // optional escaped topic line without interpreting any raw signal line breaks.
@@ -914,33 +888,30 @@ fn parse_inventory_with_metadata(
     if let Some((records, unread)) = signals.and_then(leased_signals) {
         let activities = pane_activities(records);
         let unread: HashSet<_> = unread_panes(unread).collect();
-        for (window, panes) in session.windows.iter_mut().zip(pane_lists) {
-            window.activity = window
-                .pane_id
-                .as_deref()
-                .and_then(|pane| activities.get(pane).copied().flatten());
-            window.unread = panes
-                .split_ascii_whitespace()
-                .any(|pane| unread.contains(pane));
-        }
-        if let Some(topics) = topics {
-            let topics = pane_topics(topics);
-            for (window, pane) in session.windows.iter_mut().zip(active_panes) {
-                if activities.get(pane).is_some_and(Option::is_some) {
-                    window.topic = topics.get(pane).copied().flatten().map(str::to_owned);
-                }
+        let topics = topics.map(pane_topics).unwrap_or_default();
+        for pane in &mut session.panes {
+            let id = pane.pane_id.as_str();
+            let activity = activities.get(id).copied().flatten();
+            if pane.eligible {
+                pane.activity = activity;
+            }
+            pane.unread = unread.contains(id);
+            if activity.is_some() {
+                pane.topic = topics.get(id).copied().flatten().map(str::to_owned);
             }
         }
     }
     let candidates = session
-        .windows
+        .panes
         .iter_mut()
         .zip(modes)
-        .map(|(window, hint)| {
-            window.pane_id.as_ref()?;
+        .map(|(pane, hint)| {
+            if !pane.eligible {
+                return None;
+            }
             match hint? {
                 ModeHint::Terminal => {
-                    window.mode = Some(PaneMode::Terminal);
+                    pane.mode = Some(PaneMode::Terminal);
                     None
                 }
                 ModeHint::Pi(instance) => Some(instance),
@@ -1130,27 +1101,27 @@ mod tests {
     fn inventories_nonempty_commands_and_keeps_unverified_pi_unknown() {
         let marker = "0123456789abcdef0123456789abcdef";
         let rows = format!(
-            "/first\tbash\t\t1\t2\t$3\t@1\t%1\twork\tshell\n\
-             /second\tnode\texited:{marker}\t1\t2\t$3\t@2\t%2\twork\texited Pi\n\
-             /first\tsleep\t\t1\t2\t$3\t@3\t%3\twork\tnon-shell\n\
-             /first\tnode\tactive:broken\t1\t2\t$3\t@4\t%4\twork\tbad marker\n\
-             /first\tnode\tactive:{marker}\t1\t2\t$3\t@5\t%5\twork\tpi candidate\n\
-             /first\tsleep\t\t1\t2\t$3\t@6\t\twork\tsplit\n\
-             \t\tactive:{marker}\t1\t2\t$3\t@7\t%7\twork\tdead\n"
+            "/first\tbash\t\t1\t2\t$3\t@1\t%1\t1\twork\tshell\n\
+             /second\tnode\texited:{marker}\t1\t2\t$3\t@2\t%2\t1\twork\texited Pi\n\
+             /first\tsleep\t\t1\t2\t$3\t@3\t%3\t1\twork\tnon-shell\n\
+             /first\tnode\tactive:broken\t1\t2\t$3\t@4\t%4\t1\twork\tbad marker\n\
+             /first\tnode\tactive:{marker}\t1\t2\t$3\t@5\t%5\t1\twork\tpi candidate\n\
+             /first\tsleep\t\t1\t2\t$3\t@5\t%6\t0\twork\tpi candidate\n\
+             \t\tactive:{marker}\t1\t2\t$3\t@7\t%7\t1\twork\tdead\n"
         );
         let (Workspace::Ready(session), candidates) =
             parse_inventory_with_metadata(rows.as_bytes(), false, true, false).unwrap()
         else {
             panic!("expected a ready workspace");
         };
-        assert_eq!(session.windows[0].folder.as_ref().unwrap().name, "first");
-        assert_eq!(session.windows[1].folder.as_ref().unwrap().name, "second");
+        assert_eq!(session.panes[0].folder.as_ref().unwrap().name, "first");
+        assert_eq!(session.panes[1].folder.as_ref().unwrap().name, "second");
         assert!(
-            session.windows[..3]
+            session.panes[..3]
                 .iter()
                 .all(|w| matches!(w.mode, Some(PaneMode::Terminal)))
         );
-        assert!(session.windows[3..].iter().all(|w| w.mode.is_none()));
+        assert!(session.panes[3..].iter().all(|w| w.mode.is_none()));
         assert_eq!(
             candidates,
             [None, None, None, None, Some(marker.to_owned()), None, None]
