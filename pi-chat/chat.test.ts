@@ -224,11 +224,12 @@ test("opt-in history leaves room for the bridge's HTTP input capability", () => 
   assert.ok(Buffer.byteLength(JSON.stringify({ ...reply, inputEnabled: false })) <= RESPONSE_LIMIT);
 });
 
-test("pane probe rejects stale generations, split panes, multiple sessions and wrong foreground", () => {
-  const row = ["123-456", "1", "$1", "@2", "1", "%3", "/dev/pts/4", "0", "0", "0", ""];
-  const parse = (row: string[]) => parsePaneList(`${row.join("\t")}\n`, "123", "%3");
+test("pane probe finds the exact pane among siblings and rejects stale or ineligible targets", () => {
+  const row = ["123-456", "1", "$1", "@2", "%3", "/dev/pts/4", "0", "0", "0", ""];
+  const sibling = ["123-456", "1", "$1", "@2", "%9", "/dev/pts/5", "0", "0", "0", `active:${instanceId}`];
+  const parse = (row: string[]) => parsePaneList(`${sibling.join("\t")}\n${row.join("\t")}\n`, "123", "%3");
   assert.deepEqual(parse(row), { ...target, tty: "/dev/pts/4", marker: "", editable: true });
-  for (const [column, value] of [[0, "101-456"], [1, "2"], [4, "2"], [5, "%9"], [7, "1"]] as const) {
+  for (const [column, value] of [[0, "101-456"], [1, "2"], [4, "%8"], [6, "1"]] as const) {
     const changed = [...row];
     changed[column] = value;
     assert.equal(parse(changed), undefined);

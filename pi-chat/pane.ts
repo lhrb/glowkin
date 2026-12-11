@@ -35,10 +35,10 @@ type Snapshot = Target & { tty: string; marker: string; editable: boolean };
 
 export function parsePaneList(output: string, pid: string, pane: string): Snapshot | undefined {
   for (const row of output.trimEnd().split("\n")) {
-    const [generation, sessions, sessionId, windowId, panes, paneId, tty, dead, mode, inputOff, marker] = row.split("\t");
+    const [generation, sessions, sessionId, windowId, paneId, tty, dead, mode, inputOff, marker] = row.split("\t");
     if (paneId !== pane) continue;
     if (!generation || !GENERATION.test(generation) || !generation.startsWith(`${pid}-`) || sessions !== "1" ||
-      !sessionId || !SESSION_ID.test(sessionId) || !windowId || !WINDOW_ID.test(windowId) || panes !== "1" ||
+      !sessionId || !SESSION_ID.test(sessionId) || !windowId || !WINDOW_ID.test(windowId) ||
       !tty || !TTY.test(tty) || dead !== "0") return;
     return { sessionId, generation, windowId, paneId, tty, marker: marker ?? "", editable: mode === "0" && inputOff === "0" };
   }
@@ -64,7 +64,7 @@ export function tmuxPane(env: NodeJS.ProcessEnv) {
 
   function probe() {
     return run(["list-panes", "-a", "-F", [
-      "#{pid}-#{start_time}", "#{server_sessions}", "#{session_id}", "#{window_id}", "#{window_panes}",
+      "#{pid}-#{start_time}", "#{server_sessions}", "#{session_id}", "#{window_id}",
       "#{pane_id}", "#{pane_tty}", "#{pane_dead}", "#{pane_in_mode}", "#{pane_input_off}", `#{${OPTION}}`,
     ].join("\t")]);
   }
@@ -85,11 +85,12 @@ export function tmuxPane(env: NodeJS.ProcessEnv) {
       `#{==:#{${OPTION}},${old}}`,
     ];
     if (eligible) checks.push("#{==:#{server_sessions},1}", `#{==:#{session_id},${target.sessionId}}`,
-      `#{==:#{window_id},${target.windowId}}`, "#{==:#{window_panes},1}", "#{==:#{pane_dead},0}");
+      `#{==:#{window_id},${target.windowId}}`, "#{==:#{pane_dead},0}");
     const guard = checks.reduce((left, right) => `#{&&:${left},${right}}`);
     const set = next ? `set-option -p -t '${target.paneId}' ${OPTION} ${next}` :
       `set-option -pu -t '${target.paneId}' ${OPTION}`;
-    const out = await run(["if-shell", "-F", "-t", eligible ? `${target.sessionId}:${target.windowId}` : target.paneId,
+    // Resolve the exact pane, not its window's active pane. The guard checks membership.
+    const out = await run(["if-shell", "-F", "-t", target.paneId,
       guard, `${set} ; list-commands -F glowkin-chat-marker set-option`]);
     return out === "glowkin-chat-marker\n";
   }
