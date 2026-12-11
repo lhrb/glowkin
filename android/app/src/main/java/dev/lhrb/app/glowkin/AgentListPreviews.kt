@@ -35,9 +35,9 @@ private fun AgentListNewAgentPreview() = AgentListPreview(
     ),
 )
 
-@Preview(name = "Workspace · Pi and terminals", widthDp = 390, heightDp = 740)
+@Preview(name = "Workspace · Terminals tab", widthDp = 390, heightDp = 740)
 @Composable
-private fun AgentListPaneModesPreview() {
+private fun AgentListTerminalsPreview() {
     val project = WorkspaceFolder("0", "website-redesign")
     AgentListPreview(
         ConnectionState(
@@ -56,6 +56,7 @@ private fun AgentListPaneModesPreview() {
                 startAgentEnabled = true,
             ),
         ),
+        initialTab = AgentListTab.TERMINALS,
     )
 }
 
@@ -73,7 +74,11 @@ private fun AgentListRecoveryPreview() = AgentListPreview(
 )
 
 @Composable
-private fun AgentListPreview(state: ConnectionState, mutating: Boolean = false) {
+private fun AgentListPreview(
+    state: ConnectionState,
+    mutating: Boolean = false,
+    initialTab: AgentListTab = AgentListTab.AGENTS,
+) {
     GlowkinTheme {
         Scaffold(topBar = { AgentListHeader(onConnection = {}) }) { padding ->
             AgentList(
@@ -85,6 +90,7 @@ private fun AgentListPreview(state: ConnectionState, mutating: Boolean = false) 
                 onSelectPane = {},
                 onStartAgent = {},
                 modifier = Modifier.padding(padding).consumeWindowInsets(padding),
+                initialTab = initialTab,
             )
         }
     }

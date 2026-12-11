@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -28,6 +29,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedCard
+import androidx.compose.material3.PrimaryTabRow
+import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -104,6 +107,9 @@ internal fun AgentListHeader(onConnection: () -> Unit) {
     )
 }
 
+internal enum class AgentListTab(val label: String) { AGENTS("Agents"), TERMINALS("Terminals") }
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun AgentList(
     state: ConnectionState,
@@ -114,7 +120,10 @@ internal fun AgentList(
     onSelectPane: (PaneTarget) -> Unit,
     onStartAgent: (WorkspacePane) -> Unit,
     modifier: Modifier = Modifier,
+    initialTab: AgentListTab = AgentListTab.AGENTS,
 ) {
+    var tab by rememberSaveable { mutableStateOf(initialTab) }
+    val terminalListState = rememberLazyListState()
     val workspace = state.snapshot?.workspace as? Workspace.Ready
     val panes = workspace?.panes.orEmpty()
     val sections = remember(panes) { paneSections(panes) }
@@ -125,30 +134,30 @@ internal fun AgentList(
     val paneRow: @Composable (WorkspacePane) -> Unit = { pane ->
         AgentPaneRow(pane, state, onSelectPane)
     }
-    LazyColumn(
-        state = listState,
-        modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 16.dp),
-    ) {
-        item { AgentListNotice(state, mutating, actionError, onRefresh) }
-        for (section in sections) {
-            val label = section.heading
-            if (section.terminal || label == null) {
-                if (section.terminal) {
+    val showTerminals = tab == AgentListTab.TERMINALS
+    val visibleSections = sections.filter { it.terminal == showTerminals }
+    Column(modifier.fillMaxSize()) {
+        PrimaryTabRow(selectedTabIndex = tab.ordinal) {
+            for (option in AgentListTab.entries) {
+                Tab(selected = tab == option, onClick = { tab = option }, text = { Text(option.label) })
+            }
+        }
+        LazyColumn(
+            state = if (showTerminals) terminalListState else listState,
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 16.dp),
+        ) {
+            item { AgentListNotice(state, mutating, actionError, tab, visibleSections.isEmpty(), onRefresh) }
+            for (section in visibleSections) {
+                val label = section.heading
+                if (section.terminal || label == null) {
+                    items(section.panes, key = rowKey) { pane -> paneRow(pane) }
+                } else {
                     item(key = section.key) {
-                        Text(
-                            TerminalsHeading,
-                            Modifier.padding(start = 12.dp, top = 16.dp, bottom = 4.dp).semantics { heading() },
-                            style = MaterialTheme.typography.titleMedium,
-                        )
-                    }
-                }
-                items(section.panes, key = rowKey) { pane -> paneRow(pane) }
-            } else {
-                item(key = section.key) {
-                    // Folder keys are snapshot-local. Anchor disclosure to the session and group's first pane.
-                    key(state.snapshot?.revision, workspace?.target, section.panes.first().rowKey) {
-                        FolderCard(label, section.panes, state, rowKey, paneRow, onStartAgent, mutating)
+                        // Folder keys are snapshot-local. Anchor disclosure to the session and group's first pane.
+                        key(state.snapshot?.revision, workspace?.target, section.panes.first().rowKey) {
+                            FolderCard(label, section.panes, state, rowKey, paneRow, onStartAgent, mutating)
+                        }
                     }
                 }
             }
@@ -157,7 +166,14 @@ internal fun AgentList(
 }
 
 @Composable
-private fun AgentListNotice(state: ConnectionState, mutating: Boolean, actionError: String?, onRefresh: () -> Unit) {
+private fun AgentListNotice(
+    state: ConnectionState,
+    mutating: Boolean,
+    actionError: String?,
+    tab: AgentListTab,
+    emptyTab: Boolean,
+    onRefresh: () -> Unit,
+) {
     val workspace = state.snapshot?.workspace
     Row(
         Modifier.fillMaxWidth().padding(bottom = 8.dp),
@@ -186,7 +202,8 @@ private fun AgentListNotice(state: ConnectionState, mutating: Boolean, actionErr
             val guidance = when (workspace) {
                 is Workspace.Ready -> when {
                     workspace.panes.isEmpty() -> "No agents or terminals found. Check that Herd Names is loaded on the PC."
-                    workspace.panes.all { it.mode == PaneMode.TERMINAL } -> null
+                    tab == AgentListTab.TERMINALS -> if (emptyTab) "No terminals found." else null
+                    emptyTab -> "No agents found."
                     else -> "Choose an agent to check for Pi chat."
                 }
                 Workspace.NoSession -> "Start a tmux session on the PC and run Pi."
@@ -323,7 +340,12 @@ private fun AgentPaneRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(painterResource(R.drawable.ic_agent_window), null, Modifier.size(24.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        Icon(
+            painterResource(if (terminal) R.drawable.ic_terminal else R.drawable.ic_agent_window),
+            contentDescription = null,
+            modifier = Modifier.size(24.dp),
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             val statusStyle = MaterialTheme.typography.bodySmall.toSpanStyle()
                 .copy(color = MaterialTheme.colorScheme.onSurfaceVariant)
