@@ -43,9 +43,9 @@ class AgentListTest {
     }
 
     @Test fun refreshShowsNewWindowsAndExplainsEmptyInventory() = withApp { server ->
-        compose.onNodeWithText("Choose a tmux pane to check for Pi chat.").assertIsDisplayed()
+        compose.onNodeWithText("Choose an agent to check for Pi chat.").assertIsDisplayed()
         compose.onNodeWithText("Preexisting editor").assertHasNoClickAction()
-        compose.onNodeWithText("An active tmux hook blocks this pane.").assertIsDisplayed()
+        compose.onNodeWithText("A tmux hook blocks access. Check the tmux configuration on the PC.").assertIsDisplayed()
         compose.onNodeWithText("Open shell").assertDoesNotExist()
         server.pcWindow = true
         click("Refresh")
@@ -54,7 +54,7 @@ class AgentListTest {
         server.pcWindow = false
         server.empty = true
         click("Refresh")
-        awaitWindow("No tmux panes reported. Start Pi in a pane on the PC.")
+        awaitWindow("No agents or terminals found. Check that Herd Names is loaded on the PC.")
         compose.onNodeWithText("Preexisting editor").assertDoesNotExist()
     }
 
@@ -83,10 +83,10 @@ class AgentListTest {
     @Test fun splitRowsOpenTheirExactPanesAndHookBlockedSiblingHasNoAction() = withApp(grouped = true) { server ->
         server.split = true
         click("Refresh")
-        awaitWindow("Preexisting editor (%4)")
-        compose.onNodeWithText("Preexisting editor (%5)").assertHasNoClickAction()
+        awaitWindow("Moss")
+        compose.onNodeWithText("Fern").assertHasNoClickAction()
 
-        click("Preexisting editor (%4)")
+        click("Moss")
         awaitWindow("Exact sibling chat")
         compose.onNodeWithContentDescription("Conversation actions").performClick()
         compose.onNodeWithText("Connection").assertIsDisplayed()
@@ -95,7 +95,7 @@ class AgentListTest {
         pressBack()
         compose.onNodeWithContentDescription("Back to agents").performClick()
 
-        click("Preexisting editor (%0)")
+        click("Preexisting editor")
         awaitWindow("Exact editor chat")
     }
 
@@ -312,8 +312,8 @@ class AgentListTest {
                 val movingKey = if (moved) secondKey else "opaque"
                 val activityField = editorActivity?.let { ",\"activity\":\"$it\"" }.orEmpty()
                 val siblings = if (split) """
-                    {"windowId":"@0","name":"Preexisting editor","paneId":"%4","folder":{"key":"opaque","name":"work"}},
-                    {"windowId":"@0","name":"Preexisting editor","paneId":"%5","folder":{"key":"opaque","name":"work"},"eligible":false},
+                    {"windowId":"@0","name":"Moss","paneId":"%4","folder":{"key":"opaque","name":"work"}},
+                    {"windowId":"@0","name":"Fern","paneId":"%5","folder":{"key":"opaque","name":"work"},"eligible":false},
                 """ else ""
                 return """{"protocolVersion":1,"revision":"bridge","workspace":{"status":"ready",
                     "session":{"id":"${'$'}0","name":"work","generation":"first-generation","panes":[

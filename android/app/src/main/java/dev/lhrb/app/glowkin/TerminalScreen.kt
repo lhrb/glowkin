@@ -93,7 +93,7 @@ internal fun TerminalScreen(
                 TerminalStatus.LIVE -> if (showInput) null else "Read-only terminal."
                 TerminalStatus.REFRESHING -> "Refreshing terminal…"
                 TerminalStatus.UNAVAILABLE -> "Terminal temporarily unavailable."
-                TerminalStatus.TARGET_UNAVAILABLE -> "The original pane is unavailable."
+                TerminalStatus.TARGET_UNAVAILABLE -> "This terminal is no longer available."
                 TerminalStatus.WAITING_FOR_PI ->
                     "Pi detected, but the bridge hasn’t verified structured chat. If Pi exited, go back and reopen the terminal."
             }
@@ -103,7 +103,7 @@ internal fun TerminalScreen(
             val sendFeedback = when (pane.sendOutcome) {
                 ChangeOutcome.UNCERTAIN -> "Delivery uncertain. Check the terminal before sending again."
                 ChangeOutcome.REJECTED -> "Input rejected by the bridge."
-                ChangeOutcome.TARGET_UNAVAILABLE -> "Input not sent. The original pane is unavailable or no longer accepts terminal input."
+                ChangeOutcome.TARGET_UNAVAILABLE -> "Input not sent. This terminal is unavailable or no longer accepts input."
                 ChangeOutcome.NOT_CONNECTED -> "Input not sent. Bridge disconnected."
                 ChangeOutcome.RECONCILIATION_REQUIRED -> "Input not sent. The bridge is busy."
                 ChangeOutcome.APPLIED, null -> null

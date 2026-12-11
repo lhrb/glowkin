@@ -1,6 +1,6 @@
 # Workspace pane mode
 
-`GET /v1/connection/snapshot` (protocol v1) lists panes in `workspace.session.panes` when the workspace is ready. Each row has a `paneId`, a parent `windowId`, and a `name`. Rows with `eligible: false` cannot be opened. An eligible live pane can include an optional `mode`:
+`GET /v1/connection/snapshot` (protocol v1) lists panes in `workspace.session.panes` when the workspace is ready. Each row has a `paneId`, a parent `windowId`, and a `name` from the pane-local `@glowkin-name` option. Unnamed panes are omitted; a session without any named panes has an empty list. Rows with `eligible: false` cannot be opened. An eligible live pane can include an optional `mode`:
 
 | Value | Meaning |
 | --- | --- |
@@ -10,7 +10,7 @@
 
 Mode is advisory, not authorization or a guarantee about what is running now. Opening chat still verifies the exact pane and Pi instance. A failed Pi check does not imply terminal mode. Panes without an observable foreground command and ineligible panes can be unknown.
 
-Android lists known terminals separately from the project groups. The folder remains available for display and agent launch, but changing directory does not move a terminal row between project groups. Pi and unknown panes retain the existing folder grouping and chat-entry flow. Split siblings have distinct labels and open independently.
+Android lists known terminals separately from the project groups. The folder remains available for display and agent launch, but changing directory does not move a terminal row between project groups. Pi and unknown panes retain the existing folder grouping and chat-entry flow. Split siblings show their own herd names and open independently. Android does not show tmux IDs.
 
 ## Terminal v1
 

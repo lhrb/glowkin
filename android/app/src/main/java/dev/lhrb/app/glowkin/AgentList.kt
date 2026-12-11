@@ -1,6 +1,7 @@
 package dev.lhrb.app.glowkin
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -40,15 +41,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import dev.lhrb.app.glowkin.features.connection.domain.ChangeOutcome
@@ -115,13 +118,12 @@ internal fun AgentList(
     val workspace = state.snapshot?.workspace as? Workspace.Ready
     val panes = workspace?.panes.orEmpty()
     val sections = remember(panes) { paneSections(panes) }
-    val siblingCounts = remember(panes) { panes.groupingBy { it.windowId }.eachCount() }
     // Keep malformed duplicate rows visible, but their targets cannot be opened.
     val rowKey: ((WorkspacePane) -> String)? = remember(panes) {
         if (panes.distinctBy { it.rowKey }.size == panes.size) ({ it.rowKey }) else null
     }
     val paneRow: @Composable (WorkspacePane) -> Unit = { pane ->
-        AgentPaneRow(pane, pane.label(siblingCounts.getValue(pane.windowId) > 1), state, onSelectPane)
+        AgentPaneRow(pane, state, onSelectPane)
     }
     LazyColumn(
         state = listState,
@@ -171,29 +173,29 @@ private fun AgentListNotice(state: ConnectionState, mutating: Boolean, actionErr
             actionError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             state.uncertainMessage?.let { Text(it) }
             when (state.startAgentOutcome) {
-                ChangeOutcome.APPLIED -> Text("New agent window accepted by tmux.")
-                ChangeOutcome.TARGET_UNAVAILABLE -> Text("Could not start an agent. Check the project window and Pi on the PC.")
+                ChangeOutcome.APPLIED -> Text("Agent launch requested.")
+                ChangeOutcome.TARGET_UNAVAILABLE -> Text("Could not start an agent. Check the project and Pi on the PC.")
                 ChangeOutcome.REJECTED -> Text("The PC bridge rejected the launch. Check that starting agents is enabled.")
                 ChangeOutcome.UNCERTAIN -> Text(if (state.needsReconciliation) {
-                    "Launch not confirmed. Wait for a fresh pane list and check the PC before trying again."
+                    "Launch not confirmed. Wait for a fresh agent list and check the PC before trying again."
                 } else {
-                    "Launch not confirmed. Check the pane list and the PC before trying again."
+                    "Launch not confirmed. Check the agent list and the PC before trying again."
                 })
                 else -> Unit
             }
             val guidance = when (workspace) {
                 is Workspace.Ready -> when {
-                    workspace.panes.isEmpty() -> "No tmux panes reported. Start Pi in a pane on the PC."
+                    workspace.panes.isEmpty() -> "No agents or terminals found. Check that Herd Names is loaded on the PC."
                     workspace.panes.all { it.mode == PaneMode.TERMINAL } -> null
-                    else -> "Choose a tmux pane to check for Pi chat."
+                    else -> "Choose an agent to check for Pi chat."
                 }
-                Workspace.NoSession -> "Start a tmux session on the PC and run Pi in a pane."
+                Workspace.NoSession -> "Start a tmux session on the PC and run Pi."
                 Workspace.MultipleSessions -> "Glowkin supports one tmux session at a time. Manage sessions on the PC."
                 Workspace.Unavailable -> "Cannot read tmux. Check that tmux and a session are running on the PC."
                 null -> if (state.snapshot == null) {
-                    "No pane list. Open Settings → Connection to reconnect."
+                    "No agent list. Open Settings → Connection to reconnect."
                 } else {
-                    "This bridge does not report tmux panes. Update the PC bridge to open Pi chat."
+                    "This bridge does not report agents. Update the PC bridge to open Pi chat."
                 }
             }
             if (guidance != null) Text(guidance, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -236,7 +238,7 @@ private fun FolderCard(
             Column(Modifier.weight(1f)) {
                 Text(label, style = MaterialTheme.typography.titleLarge.copy(fontFamily = PlexMono))
                 Text(
-                    if (panes.size == 1) "1 pane" else "${panes.size} panes",
+                    if (panes.size == 1) "1 agent" else "${panes.size} agents",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -279,7 +281,6 @@ private fun FolderCard(
 @Composable
 private fun AgentPaneRow(
     pane: WorkspacePane,
-    label: String,
     state: ConnectionState,
     onSelectPane: (PaneTarget) -> Unit,
 ) {
@@ -288,23 +289,22 @@ private fun AgentPaneRow(
     val unread = pane.unread && !state.stale
     val topic = pane.topic.takeUnless { state.stale }
     val activity = pane.activity.takeIf { target != null }
-    val status = when (activity) {
-        PaneActivity.BUSY -> "Working"
-        PaneActivity.IDLE -> "Idle"
-        PaneActivity.DONE -> "Done"
-        PaneActivity.NEEDS_INPUT -> "Needs input"
-        PaneActivity.PERMISSION -> "Permission"
-        null -> when {
-            state.stale -> "Stale"
-            target != null && pane.mode == PaneMode.PI -> "Pi chat"
-            target != null && !terminal -> "Can check"
-            target != null -> null
-            !pane.eligible -> "Blocked"
-            else -> "Unavailable"
-        }
+    val indicator = when {
+        activity == PaneActivity.NEEDS_INPUT -> PaneIndicator.NEEDS_INPUT
+        activity == PaneActivity.PERMISSION -> PaneIndicator.PERMISSION
+        activity == PaneActivity.BUSY -> PaneIndicator.WORKING
+        unread -> PaneIndicator.UNREAD
+        activity == PaneActivity.IDLE || activity == PaneActivity.DONE -> PaneIndicator.IDLE
+        else -> null
     }
-    val statusColor = if (target != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-    val stackStatus = LocalDensity.current.fontScale > 1.2f
+    val unavailable = target == null && !state.stale && pane.eligible
+    val description = indicator?.description ?: when {
+        state.stale -> "Stale"
+        !pane.eligible -> "Blocked"
+        unavailable -> "Unavailable"
+        else -> null
+    }
+    val largeText = LocalDensity.current.fontScale > 1.2f
     val openLabel = when (pane.mode) {
         PaneMode.TERMINAL -> "Open terminal"
         PaneMode.PI -> "Open Pi chat"
@@ -313,79 +313,92 @@ private fun AgentPaneRow(
     val action = if (target == null) Modifier else Modifier.clickable(role = Role.Button, onClickLabel = openLabel) {
         onSelectPane(target)
     }
+    val working = indicator == PaneIndicator.WORKING
     val rowSemantics = Modifier.semantics(mergeDescendants = true) {
-        if (unread) stateDescription = "Unread"
+        if (!working && description != null) stateDescription = description
     }
-    Column(
+    Row(
         Modifier.fillMaxWidth().then(action).then(rowSemantics)
             .heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.Center,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(painterResource(R.drawable.ic_agent_window), null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-            if (unread) Box(Modifier.size(8.dp).background(MaterialTheme.colorScheme.primary, CircleShape))
-            Text(label, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-            if (!stackStatus && status != null) AgentPaneStatus(status, activity, statusColor, Modifier.width(104.dp))
-        }
-        if (topic != null) {
+        Icon(painterResource(R.drawable.ic_agent_window), null, Modifier.size(24.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            val statusStyle = MaterialTheme.typography.bodySmall.toSpanStyle()
+                .copy(color = MaterialTheme.colorScheme.onSurfaceVariant)
             Text(
-                topic,
-                Modifier.padding(start = if (unread) 42.dp else 26.dp, top = 4.dp),
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
+                text = buildAnnotatedString {
+                    append(pane.name)
+                    if (working) withStyle(statusStyle) { append("  ·\u00A0${PaneIndicator.WORKING.description}") }
+                },
+                style = MaterialTheme.typography.titleMedium,
             )
-        }
-        if (stackStatus && status != null) AgentPaneStatus(status, activity, statusColor, Modifier.padding(start = 26.dp, top = 4.dp))
-        if (terminal) {
-            pane.folder?.let {
+            if (topic != null) {
                 Text(
-                    it.name,
-                    Modifier.padding(start = 26.dp, top = 4.dp),
-                    style = MaterialTheme.typography.terminalMetadata,
+                    topic,
+                    style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = if (largeText) 2 else 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
+            if (terminal) {
+                pane.folder?.let {
+                    Text(
+                        it.name,
+                        style = MaterialTheme.typography.terminalMetadata,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            val blocker = when {
+                !pane.eligible -> "A tmux hook blocks access. Check the tmux configuration on the PC."
+                unavailable -> "Unavailable"
+                else -> null
+            }
+            if (blocker != null) {
+                Text(blocker, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
         }
-        if (!pane.eligible) {
-            Text(
-                "An active tmux hook blocks this pane.",
-                Modifier.padding(start = 26.dp, top = 4.dp),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
+        AgentPaneIndicator(indicator)
     }
 }
 
+private enum class PaneIndicator(val description: String) {
+    IDLE("Idle"),
+    WORKING("Working"),
+    UNREAD("Unread"),
+    NEEDS_INPUT("Needs input"),
+    PERMISSION("Permission required"),
+}
+
 @Composable
-private fun AgentPaneStatus(
-    status: String,
-    activity: PaneActivity?,
-    color: Color,
-    modifier: Modifier,
-) {
-    Row(
-        modifier,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        if (activity == PaneActivity.BUSY) {
-            CircularProgressIndicator(Modifier.size(12.dp), color = color, strokeWidth = 2.dp)
-        } else if (activity == null) {
-            Box(Modifier.size(7.dp).background(color, CircleShape))
+private fun AgentPaneIndicator(indicator: PaneIndicator?) {
+    val colors = MaterialTheme.colorScheme
+    Box(Modifier.width(24.dp).clearAndSetSemantics {}, contentAlignment = Alignment.Center) {
+        when (indicator) {
+            PaneIndicator.IDLE -> Box(Modifier.size(12.dp).border(1.dp, colors.outline, CircleShape))
+            PaneIndicator.WORKING -> CircularProgressIndicator(Modifier.size(12.dp), color = colors.primary, strokeWidth = 2.dp)
+            PaneIndicator.UNREAD -> Box(Modifier.size(12.dp).background(colors.primary, CircleShape))
+            PaneIndicator.NEEDS_INPUT, PaneIndicator.PERMISSION -> {
+                val needsInput = indicator == PaneIndicator.NEEDS_INPUT
+                Box(
+                    Modifier.size(14.dp).border(1.5.dp, colors.tertiary, CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        Modifier.size(width = if (needsInput) 2.dp else 4.dp, height = if (needsInput) 6.dp else 4.dp)
+                            .background(colors.tertiary, CircleShape),
+                    )
+                }
+            }
+            null -> Unit
         }
-        Text(status, style = MaterialTheme.typography.terminalMetadata, color = color)
     }
 }
 
 private val WorkspacePane.rowKey get() = "pane:$windowId:$paneId"
-
-internal fun WorkspacePane.label(hasSiblings: Boolean) = if (hasSiblings) "$name ($paneId)" else name
 
 private const val TerminalsHeading = "Terminals"
 

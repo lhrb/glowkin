@@ -7,7 +7,7 @@ Glowkin is a collection of tools and extensions for working with Pi in tmux. The
 - [`android/`](android/) — Android app for mobile input and session control.
 - [`server/`](server/) — Standalone Rust bridge for Android. See [bridge setup](#bridge-with-a-custom-tmux-socket).
 - [`pi-tmux-signals/`](pi-tmux-signals/) — Local Pi state inspection by tmux pane.
-- [`tmux-herd-names/`](tmux-herd-names/) — Short, stable names for new tmux windows.
+- [`tmux-herd-names/`](tmux-herd-names/) — Short, stable names for tmux windows and the agents and terminals they contain.
 - [`sandbox-example/`](sandbox-example/) — Optional Linux example for running Pi and Glowkin's tmux helpers in a private tmux server.
 
 ## Bridge with a custom tmux socket
@@ -24,6 +24,8 @@ The script uses `/glowkin/tmux.sock` and enables pane input, starting Pi, Pi com
 For a different tmux socket or fewer capabilities, run the bridge directly with `cargo run --release --locked --manifest-path server/Cargo.toml -- --help` to see its options. The direct bridge defaults are unchanged.
 
 ## View and control a terminal from Android
+
+Use tmux 3.8 or later. Install the updated [Herd Names helper and tmux config](tmux-herd-names/README.md), then start a fresh tmux session with the config loaded. Android lists only entries named by the helper.
 
 Update Android and the bridge, then tap a row under **Terminals** to see its tmux pane. The view is read-only unless you start the bridge with `--enable-terminal-input`, which is independent of Pi chat input. For example, `./server/run-server.sh --bind 192.168.178.20 --enable-terminal-input`. Only opt in on a trusted network: reachable peers can send commands to tmux panes.
 

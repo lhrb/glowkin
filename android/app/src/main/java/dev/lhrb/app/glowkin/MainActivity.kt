@@ -179,9 +179,7 @@ class MainActivity : ComponentActivity() {
         val chosen = pane?.selection
         val workspace = state.snapshot?.workspace as? Workspace.Ready
         val title = if (chosen != null && state.snapshot?.revision == chosen.revision) {
-            workspace?.findPane(chosen.target)?.let { row ->
-                row.label(workspace.panes.count { it.windowId == row.windowId } > 1)
-            }
+            workspace?.findPane(chosen.target)?.name
         } else null
         val terminal = pane?.terminal
         if (chosen != null && terminal != null) {
@@ -562,7 +560,7 @@ private fun ConnectionScreen(
             Text("Bridge revision: ${it.revision}", style = MaterialTheme.typography.terminalMetadata)
         }
         Text("Disconnection does not stop PC work or confirm whether a send succeeded.")
-        Text("Use trusted networks only. The unauthenticated bridge lets any reachable peer read chat, drafts, and eligible panes. Enabling input also allows PC control. Restrict access with firewall or Tailscale policy; never expose publicly.")
+        Text("Use trusted networks only. The unauthenticated bridge lets any reachable peer read chat, drafts, and terminal output. Enabling input also allows PC control. Restrict access with firewall or Tailscale policy; never expose publicly.")
     }
 }
 
@@ -578,22 +576,22 @@ private fun AgentEntryStatus(
     recovery: @Composable () -> Unit,
 ) {
     val (title, detail) = if (selectionLost) {
-        "Pi conversation unavailable" to "Go back and select the window again."
+        "Pi conversation unavailable" to "Go back and select the agent again."
     } else when (route) {
         PiPaneRoute.NoStructuredChat -> "No structured chat" to
-            "Start Pi with the pi-chat extension in this tmux window. If it is already loaded, update the PC bridge. Go back and select the window again."
+            "Start Pi with the pi-chat extension on the PC. If it is already loaded, update the PC bridge. Go back and select the agent again."
         PiPaneRoute.Exited -> "Pi exited" to
-            "This conversation has ended. Go back to choose a window."
+            "This conversation has ended. Go back to choose an agent."
         is PiPaneRoute.Chat -> when (route.pause) {
             PiChatPause.UNCERTAIN -> "Draft update uncertain" to "Check the draft on the PC. Waiting for a fresh Pi read."
             PiChatPause.UNAVAILABLE -> "Pi conversation unavailable" to when (error) {
-                ConnectionError.UNREACHABLE -> "Cannot reach the PC bridge. Check Connection or go back to choose a window."
-                ConnectionError.PROTOCOL -> "Check or update the PC bridge in Connection, or go back to choose a window."
-                null -> "Checking only this target. Check Pi and the bridge on the PC, or go back to choose a window."
+                ConnectionError.UNREACHABLE -> "Cannot reach the PC bridge. Check Connection or go back to choose an agent."
+                ConnectionError.PROTOCOL -> "Check or update the PC bridge in Connection, or go back to choose an agent."
+                null -> "Check Pi and the bridge on the PC, or go back to choose an agent."
             }
-            else -> "Checking for Pi…" to "Looking for structured chat in this window."
+            else -> "Checking for Pi…" to "Looking for the agent’s conversation."
         }
-        null -> "Checking for Pi…" to "Looking for structured chat in this window."
+        null -> "Checking for Pi…" to "Looking for the agent’s conversation."
     }
     Column(
         modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),

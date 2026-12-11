@@ -196,7 +196,7 @@ class AgentEntryTest {
         activity.recreate()
         activity.moveToState(Lifecycle.State.RESUMED)
 
-        awaitText("Go back and select the window again.")
+        awaitText("Go back and select the agent again.")
         compose.waitUntil(8_000) { server.snapshotRequests >= snapshots + 2 }
         assertEquals(reads, server.chatReadCount)
         compose.onNodeWithText("Replacement conversation").assertDoesNotExist()

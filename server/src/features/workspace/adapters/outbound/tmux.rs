@@ -68,12 +68,8 @@ impl Tmux {
                 .list_panes(true, with_signals, with_modes, with_topics)
                 .await
                 && out.status.success()
-                && let Some((mut workspace, candidates)) = parse_inventory_with_metadata(
-                    &out.stdout,
-                    with_signals,
-                    with_modes,
-                    with_topics,
-                )
+                && let Some((mut workspace, candidates)) =
+                    parse_inventory(&out.stdout, true, with_signals, with_modes, with_topics)
             {
                 if let Workspace::Ready(session) = &mut workspace {
                     self.verify_modes(session, candidates).await;
@@ -84,7 +80,8 @@ impl Tmux {
         // A metadata failure must not cost any required inventory fields.
         match self.list_panes(false, false, false, false).await {
             Ok(out) if out.status.success() => {
-                parse_inventory(&out.stdout).unwrap_or(Workspace::Unavailable)
+                parse_inventory(&out.stdout, false, false, false, false)
+                    .map_or(Workspace::Unavailable, |(workspace, _)| workspace)
             }
             _ => Workspace::Unavailable,
         }
@@ -137,10 +134,15 @@ impl Tmux {
         let folder_field = if with_folders { FOLDER_FIELD } else { "" };
         let mode_fields = if with_modes { MODE_FIELDS } else { "" };
         // list-commands expands inventory without after-list-panes or after-display-message hooks.
+        // Keep the session header even when there are no named panes. The scoped
+        // option loop excludes inherited window options, and q frames literal names.
         let fields = format!(
-            "{folder_field}{mode_fields}#{{pid}}\t#{{start_time}}\t#{{session_id}}\t#{{window_id}}\t#{{pane_id}}\t{PANE_READ_ELIGIBLE}\t#{{session_name}}\t#{{window_name}}\n"
+            "#{{O/p:#{{?#{{&&:#{{==:#{{option_name}},@glowkin-name}},#{{!=:#{{option_value}},}}}},\
+             #{{q:option_value}}\t{folder_field}{mode_fields}#{{window_id}}\t#{{pane_id}}\t{PANE_READ_ELIGIBLE}\n,}}}}"
         );
-        let rows = pane_loop(&fields);
+        let rows = format!(
+            "#{{S:#{{pid}}\t#{{start_time}}\t#{{session_id}}\t#{{session_name}}\n#{{W:#{{P:{fields}}}}}}}"
+        );
         let ready = if with_signals {
             format!("{rows}signals")
         } else {
@@ -762,114 +764,108 @@ async fn read_bounded(
     Ok(bytes)
 }
 
-fn parse_inventory(bytes: &[u8]) -> Option<Workspace> {
-    let text = String::from_utf8_lossy(bytes);
-    if let Some(count) = text.strip_prefix("count ") {
-        return match count.trim_end().parse::<u32>().ok()? {
-            0 => Some(Workspace::NoSession),
-            2.. => Some(Workspace::MultipleSessions),
-            _ => None,
-        };
-    }
-    // tmux rejects control characters in session and window names.
-    let mut rows = text.lines().map(|row| row.splitn(8, '\t'));
-    let mut first = rows.next()?;
-    let pid = first.next()?;
-    let start = first.next()?;
-    let session_id = first.next()?;
-    let mut panes = Vec::new();
-    let mut push_pane = |mut row: std::str::SplitN<'_, char>| {
-        let window_id = row.next()?;
-        window_id.strip_prefix('@')?.parse::<u32>().ok()?;
-        let pane_id = row.next()?;
-        pane_id.strip_prefix('%')?.parse::<u32>().ok()?;
-        let eligible = match row.next()? {
-            "0" => false,
-            "1" => true,
-            _ => return None,
-        };
-        let session_name = row.next()?;
-        panes.push(Pane {
-            window_id: window_id.to_owned(),
-            pane_id: pane_id.to_owned(),
-            name: row.next()?.to_owned(),
-            eligible,
-            folder: None,
-            activity: None,
-            unread: false,
-            mode: None,
-            topic: None,
-        });
-        Some(session_name.to_owned())
-    };
-    let name = push_pane(first)?;
-    for mut row in rows {
-        if row.next()? != pid
-            || row.next()? != start
-            || row.next()? != session_id
-            || push_pane(row)? != name
-        {
-            return None;
-        }
-    }
-    Some(Workspace::Ready(Session {
-        target: Target {
-            session_id: session_id.strip_prefix('$')?.parse().ok()?,
-            server_pid: pid.parse().ok()?,
-            server_start: start.parse().ok()?,
-        },
-        name,
-        panes,
-    }))
-}
-
-fn parse_inventory_with_metadata(
-    mut bytes: &[u8],
+fn parse_inventory(
+    bytes: &[u8],
+    with_folders: bool,
     with_signals: bool,
     with_modes: bool,
     with_topics: bool,
 ) -> Option<(Workspace, Vec<Option<String>>)> {
-    if bytes.starts_with(b"count ") {
-        return Some((parse_inventory(bytes)?, Vec::new()));
+    if let Some(count) = bytes.strip_prefix(b"count ") {
+        let workspace = match std::str::from_utf8(count)
+            .ok()?
+            .trim_end()
+            .parse::<u32>()
+            .ok()?
+        {
+            0 => Workspace::NoSession,
+            2.. => Workspace::MultipleSessions,
+            _ => return None,
+        };
+        return Some((workspace, Vec::new()));
     }
+    let mut lines = bytes.splitn(2, |&byte| byte == b'\n');
+    let header = lines.next()?;
+    let mut bytes = lines.next()?;
+    // tmux rejects control characters in session names.
+    let header = String::from_utf8_lossy(header);
+    let mut fields = header.splitn(4, '\t');
+    let mut session = Session {
+        target: Target {
+            server_pid: fields.next()?.parse().ok()?,
+            server_start: fields.next()?.parse().ok()?,
+            session_id: fields.next()?.strip_prefix('$')?.parse().ok()?,
+        },
+        name: fields.next()?.to_owned(),
+        panes: Vec::new(),
+    };
     let mut signals = None;
-    let mut inventory = Vec::new();
-    let mut folders = Vec::new();
-    let mut modes = Vec::new();
+    let mut candidates = Vec::new();
     let mut keys = HashMap::new();
     while !bytes.is_empty() {
         if with_signals && let Some(rest) = bytes.strip_prefix(b"signals\n") {
             signals = Some(rest);
             break;
         }
-        let (path, mut row) = read_quoted_field(bytes)?;
-        if with_modes {
+        let (name, mut row) = read_quoted_field(bytes)?;
+        if name.is_empty() {
+            return None;
+        }
+        let folder = if with_folders {
+            let (path, rest) = read_quoted_field(row)?;
+            row = rest;
+            folder_name(&path).map(str::to_owned).map(|name| {
+                let next_key = keys.len();
+                let key = *keys.entry(path).or_insert(next_key);
+                Folder {
+                    key: key.to_string(),
+                    name,
+                }
+            })
+        } else {
+            None
+        };
+        let hint = if with_modes {
             let (command, rest) = read_quoted_field(row)?;
             let (marker, rest) = read_quoted_field(rest)?;
-            modes.push(mode_hint(&command, &marker));
             row = rest;
-        }
-        let end = row.iter().position(|&byte| byte == b'\n')? + 1;
-        inventory.extend_from_slice(&row[..end]);
-        bytes = &row[end..];
-
-        folders.push(folder_name(&path).map(str::to_owned).map(|name| {
-            let next_key = keys.len();
-            let key = *keys.entry(path).or_insert(next_key);
-            Folder {
-                key: key.to_string(),
-                name,
-            }
-        }));
+            mode_hint(&command, &marker)
+        } else {
+            None
+        };
+        let mut lines = row.splitn(2, |&byte| byte == b'\n');
+        let ids = lines.next()?;
+        bytes = lines.next()?;
+        let mut fields = std::str::from_utf8(ids).ok()?.splitn(3, '\t');
+        let window_id = fields.next()?;
+        window_id.strip_prefix('@')?.parse::<u32>().ok()?;
+        let pane_id = fields.next()?;
+        pane_id.strip_prefix('%')?.parse::<u32>().ok()?;
+        let eligible = match fields.next()? {
+            "0" => false,
+            "1" => true,
+            _ => return None,
+        };
+        let (mode, candidate) = match hint.filter(|_| eligible) {
+            Some(ModeHint::Terminal) => (Some(PaneMode::Terminal), None),
+            Some(ModeHint::Pi(instance)) => (None, Some(instance)),
+            None => (None, None),
+        };
+        session.panes.push(Pane {
+            window_id: window_id.to_owned(),
+            pane_id: pane_id.to_owned(),
+            name: String::from_utf8_lossy(&name).into_owned(),
+            eligible,
+            folder,
+            activity: None,
+            unread: false,
+            mode,
+            topic: None,
+        });
+        candidates.push(candidate);
     }
     if with_signals && signals.is_none() {
         return None;
-    }
-    let Workspace::Ready(mut session) = parse_inventory(&inventory)? else {
-        return None;
-    };
-    for (pane, folder) in session.panes.iter_mut().zip(folders) {
-        pane.folder = folder;
     }
     // A blocked show-options guard leaves no trailer. Otherwise, separate the
     // optional escaped topic line without interpreting any raw signal line breaks.
@@ -901,23 +897,6 @@ fn parse_inventory_with_metadata(
             }
         }
     }
-    let candidates = session
-        .panes
-        .iter_mut()
-        .zip(modes)
-        .map(|(pane, hint)| {
-            if !pane.eligible {
-                return None;
-            }
-            match hint? {
-                ModeHint::Terminal => {
-                    pane.mode = Some(PaneMode::Terminal);
-                    None
-                }
-                ModeHint::Pi(instance) => Some(instance),
-            }
-        })
-        .collect();
     Some((Workspace::Ready(session), candidates))
 }
 
@@ -1039,21 +1018,21 @@ fn read_quoted_field(mut bytes: &[u8]) -> Option<(Vec<u8>, &[u8])> {
     // tmux's q modifier prefixes shell specials (including backslash, LF and
     // tab) with a backslash, leaving other bytes intact. Decode before UTF-8
     // conversion and treat only unescaped tabs as delimiters.
-    let mut path = Vec::new();
+    let mut value = Vec::new();
     while let Some((&byte, rest)) = bytes.split_first() {
         bytes = rest;
         match byte {
-            b'\t' => return Some((path, bytes)),
+            b'\t' => return Some((value, bytes)),
             b'\n' => return None,
             b'\\' => {
                 let (&escaped, rest) = bytes.split_first()?;
                 if !b"|&;<>(){}$`\\\"'*?[# =%\n\t".contains(&escaped) {
                     return None;
                 }
-                path.push(escaped);
+                value.push(escaped);
                 bytes = rest;
             }
-            _ => path.push(byte),
+            _ => value.push(byte),
         }
     }
     None
@@ -1101,16 +1080,17 @@ mod tests {
     fn inventories_nonempty_commands_and_keeps_unverified_pi_unknown() {
         let marker = "0123456789abcdef0123456789abcdef";
         let rows = format!(
-            "/first\tbash\t\t1\t2\t$3\t@1\t%1\t1\twork\tshell\n\
-             /second\tnode\texited:{marker}\t1\t2\t$3\t@2\t%2\t1\twork\texited Pi\n\
-             /first\tsleep\t\t1\t2\t$3\t@3\t%3\t1\twork\tnon-shell\n\
-             /first\tnode\tactive:broken\t1\t2\t$3\t@4\t%4\t1\twork\tbad marker\n\
-             /first\tnode\tactive:{marker}\t1\t2\t$3\t@5\t%5\t1\twork\tpi candidate\n\
-             /first\tsleep\t\t1\t2\t$3\t@5\t%6\t0\twork\tpi candidate\n\
-             \t\tactive:{marker}\t1\t2\t$3\t@7\t%7\t1\twork\tdead\n"
+            "1\t2\t$3\twork\n\
+             shell\t/first\tbash\t\t@1\t%1\t1\n\
+             exited\\ Pi\t/second\tnode\texited:{marker}\t@2\t%2\t1\n\
+             non-shell\t/first\tsleep\t\t@3\t%3\t1\n\
+             bad\\ marker\t/first\tnode\tactive:broken\t@4\t%4\t1\n\
+             pi\\ candidate\t/first\tnode\tactive:{marker}\t@5\t%5\t1\n\
+             blocked\\ sibling\t/first\tsleep\t\t@5\t%6\t0\n\
+             dead\t\t\tactive:{marker}\t@7\t%7\t1\n"
         );
         let (Workspace::Ready(session), candidates) =
-            parse_inventory_with_metadata(rows.as_bytes(), false, true, false).unwrap()
+            parse_inventory(rows.as_bytes(), true, false, true, false).unwrap()
         else {
             panic!("expected a ready workspace");
         };

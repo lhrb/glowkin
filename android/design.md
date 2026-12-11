@@ -23,7 +23,7 @@ Start with stock Compose Material 3 and `GlowkinTheme`; neither decides the layo
 - Keep stale rows visible but inactive. Distinguish missing inventory, no sessions, multiple sessions, unreadable tmux, and an empty session. Give each an actionable next step.
 - Show chat setup or bridge update guidance when structured chat is missing. Distinguish temporary unavailability from confirmed exit. An opened chat stays bound to the original pane and Pi instance. Never fall back to terminal output or raw input. An opened Terminal stays bound to its pane. Verified Pi registration replaces it with structured chat without carrying over the terminal draft.
 
-**Component picks:** Use a title bar, inline notice text, and a scrolling list with one row per pane. Keep single-pane labels unchanged and distinguish split siblings.
+**Component picks:** Use a title bar, inline notice text, and a scrolling list with one row per pane. Use the herd name for each row and detail title. Never show tmux IDs.
 
 ## Implementation defaults
 

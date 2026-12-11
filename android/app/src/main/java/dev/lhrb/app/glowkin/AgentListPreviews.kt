@@ -11,18 +11,20 @@ import androidx.compose.ui.tooling.preview.Preview
 import dev.lhrb.app.glowkin.features.connection.domain.ConnectionState
 import dev.lhrb.app.glowkin.features.connection.domain.ConnectionStatus
 import dev.lhrb.app.glowkin.features.connection.domain.Endpoint
+import dev.lhrb.app.glowkin.features.connection.domain.PaneActivity
+import dev.lhrb.app.glowkin.features.connection.domain.PaneMode
 import dev.lhrb.app.glowkin.features.connection.domain.SessionTarget
 import dev.lhrb.app.glowkin.features.connection.domain.Snapshot
-import dev.lhrb.app.glowkin.features.connection.domain.PaneMode
 import dev.lhrb.app.glowkin.features.connection.domain.Workspace
 import dev.lhrb.app.glowkin.features.connection.domain.WorkspaceFolder
 import dev.lhrb.app.glowkin.features.connection.domain.WorkspacePane
 import dev.lhrb.app.glowkin.ui.theme.GlowkinTheme
 
-@Preview(name = "Folders · light", widthDp = 390, heightDp = 740, uiMode = Configuration.UI_MODE_NIGHT_NO)
-@Preview(name = "Folders · dark", widthDp = 390, heightDp = 740, uiMode = Configuration.UI_MODE_NIGHT_YES)
+@Preview(name = "Agent indicators · light", widthDp = 390, heightDp = 740, uiMode = Configuration.UI_MODE_NIGHT_NO)
+@Preview(name = "Agent indicators · dark", widthDp = 390, heightDp = 740, uiMode = Configuration.UI_MODE_NIGHT_YES)
+@Preview(name = "Agent indicators · large text", widthDp = 320, heightDp = 740, fontScale = 1.4f)
 @Composable
-private fun AgentListFoldersPreview() = AgentListPreview(previewInventory)
+private fun AgentListIndicatorsPreview() = AgentListPreview(previewInventory)
 
 @Preview(name = "Expanded projects · new agent", widthDp = 390, heightDp = 740)
 @Composable
@@ -96,12 +98,41 @@ private val previewInventory = ConnectionState(
             SessionTarget("\$0", "preview-session"),
             "workbench",
             listOf(
-                WorkspacePane("@1", "Build Agent", "%1", WorkspaceFolder("0", "website-redesign"), null, true),
-                WorkspacePane("@2", "UI Agent", "%2", WorkspaceFolder("0", "website-redesign")),
-                WorkspacePane("@3", "QA Agent", "%3", WorkspaceFolder("0", "website-redesign")),
-                WorkspacePane("@4", "Build Agent", "%4", WorkspaceFolder("1", "cli-refactor")),
-                WorkspacePane("@5", "Docs Agent", "%5", WorkspaceFolder("1", "cli-refactor")),
-                WorkspacePane("@6", "Research Agent", "%6", WorkspaceFolder("2", "mobile-sync")),
+                WorkspacePane(
+                    "@1", "Build Agent", "%1", WorkspaceFolder("0", "website-redesign"),
+                    activity = PaneActivity.DONE,
+                    unread = true,
+                    mode = PaneMode.PI,
+                    topic = "Investigate why the Android build intermittently fails after dependency updates",
+                ),
+                WorkspacePane(
+                    "@2", "UI Agent", "%2", WorkspaceFolder("0", "website-redesign"),
+                    activity = PaneActivity.BUSY,
+                    mode = PaneMode.PI,
+                    topic = "Polish the settings screen",
+                ),
+                WorkspacePane(
+                    "@3", "QA Agent", "%3", WorkspaceFolder("0", "website-redesign"),
+                    activity = PaneActivity.IDLE,
+                    mode = PaneMode.PI,
+                ),
+                WorkspacePane(
+                    "@4", "Build Agent", "%4", WorkspaceFolder("1", "cli-refactor"),
+                    activity = PaneActivity.NEEDS_INPUT,
+                    mode = PaneMode.PI,
+                    topic = "Choose an output format for the CLI",
+                ),
+                WorkspacePane(
+                    "@5", "Docs Agent", "%5", WorkspaceFolder("1", "cli-refactor"),
+                    activity = PaneActivity.PERMISSION,
+                    mode = PaneMode.PI,
+                    topic = "Regenerate the command reference",
+                ),
+                WorkspacePane(
+                    "@6", "Research Agent", "%6", WorkspaceFolder("2", "mobile-sync"),
+                    activity = PaneActivity.DONE,
+                    mode = PaneMode.PI,
+                ),
                 WorkspacePane("@7", "Hook-blocked pane", "%7", eligible = false),
             ),
         ),

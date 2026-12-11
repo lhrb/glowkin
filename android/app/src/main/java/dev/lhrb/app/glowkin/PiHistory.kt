@@ -66,7 +66,7 @@ internal fun LivePiHistory(
         history?.notice != null -> history.notice.message(checking)
         pendingElsewhere -> "Pi is changing the history point. Refresh to check again."
         snapshot == null -> null
-        !inputEnabled -> "History is read-only. Continuing requires pane input on the bridge."
+        !inputEnabled -> "History is read-only. Continuing requires Pi input on the PC bridge."
         !canContinue && snapshot.nodes.any { it.id != snapshot.currentId } ->
             "To continue, wait for Pi to be idle and clear the shared draft in Chat."
         else -> null
@@ -91,7 +91,7 @@ internal fun LivePiHistory(
 }
 
 private fun PiHistoryNotice.message(checking: Boolean): String? = when (this) {
-    PiHistoryNotice.DISABLED -> "History or pane input is disabled on the PC bridge."
+    PiHistoryNotice.DISABLED -> "History or Pi input is disabled on the PC bridge."
     PiHistoryNotice.UNSUPPORTED -> "Pi History is unsupported. Update the PC bridge and Pi extension."
     PiHistoryNotice.CONFLICT -> "Pi couldn’t continue from that point. Refresh history and check the draft."
     PiHistoryNotice.EXITED -> "Pi exited. Open another conversation from Agents."

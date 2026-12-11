@@ -25,7 +25,7 @@ class ConnectionScreenTest {
     @Test fun savedEndpointReconnectsToAnOverviewForAnOlderBridge() = withApp { server, scenario ->
         connect(server)
         awaitText("Agents")
-        awaitText("This bridge does not report tmux panes. Update the PC bridge to open Pi chat.")
+        awaitText("This bridge does not report agents. Update the PC bridge to open Pi chat.")
         compose.onNodeWithText("Refresh").assertDoesNotExist()
         compose.onNodeWithText("Bridge revision: first").assertDoesNotExist()
         compose.onNodeWithText("Open shell").assertDoesNotExist()

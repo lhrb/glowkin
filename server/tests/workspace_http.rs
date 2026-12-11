@@ -1,4 +1,4 @@
-//! Exercise HTTP against disposable tmux, including windows not created by the bridge.
+//! Exercise HTTP against disposable tmux, with pane-local names standing in for herd.
 use std::{
     collections::BTreeMap,
     ffi::OsStr,
@@ -46,6 +46,7 @@ fn start_agent_is_opt_in_and_launches_plain_pi_detached_in_the_exact_anchor_fold
         "focus",
         "/bin/sleep 300",
     ]);
+    tmux.name_pane("work:focus", "focus");
     let project = tmux.dir.join("qu,#}#{uid}#(pwd)\tline\n'\"\\$()/project π");
     fs::create_dir_all(&project).unwrap();
     tmux.new_window_at("anchor", &project);
@@ -131,6 +132,7 @@ fn start_agent_rechecks_cwd_at_submission_and_never_retries_an_unknown_outcome()
         "focus",
         "/bin/sleep 300",
     ]);
+    tmux.name_pane("work:focus", "focus");
     let project = tmux.dir.join("before");
     fs::create_dir(&project).unwrap();
     tmux.new_window_at("anchor", &project);
@@ -209,6 +211,7 @@ fn send_pi_draft_requires_input_and_exact_target_and_distinguishes_socket_outcom
         "pi",
         "/bin/sleep 300",
     ]);
+    tmux.name_pane("work:pi", "pi");
     let bridge = Bridge::start_with_input(&tmux);
     let snapshot: Value = serde_json::from_str(&bridge.request("GET", SNAPSHOT, "", "").1).unwrap();
     let mut target = pane_target(&snapshot["workspace"], "pi");
@@ -313,6 +316,7 @@ fn pi_history_forwards_exact_target_and_validates_socket_replies() {
         "pi",
         "/bin/sleep 300",
     ]);
+    tmux.name_pane("work:pi", "pi");
     let reader = Bridge::start_with_input_args(&tmux, &[HISTORY]);
     let writer = Bridge::start_with_input_args(&tmux, &[HISTORY, ENABLE_PANE_INPUT]);
     let instance = uuid::Uuid::new_v4().simple().to_string();
@@ -472,6 +476,7 @@ fn opening_pi_chat_can_clear_only_the_observed_unread_event() {
         "work:",
         "/bin/sleep 300",
     ]);
+    tmux.name_pane(&split, "sibling");
     let bridge = Bridge::start(&tmux);
     let snapshot: Value = serde_json::from_str(&bridge.request("GET", SNAPSHOT, "", "").1).unwrap();
     let workspace = &snapshot["workspace"];
@@ -555,6 +560,7 @@ fn draft_stream_pins_the_trusted_socket_and_preserves_input_gating_and_legacy_ed
         "pi",
         "/bin/sleep 300",
     ]);
+    tmux.name_pane("work:pi", "pi");
     let disabled = Bridge::start(&tmux);
     let enabled = Bridge::start_with_input(&tmux);
     let snapshot = |bridge: &Bridge| -> Value {
@@ -813,7 +819,7 @@ impl Drop for PiSocket {
 }
 
 #[test]
-fn inventory_includes_pc_windows_and_keeps_their_ids_on_refresh() {
+fn inventory_uses_only_exact_pane_local_names() {
     let tmux = Tmux::new();
     tmux.run(&[
         "new-session",
@@ -822,39 +828,80 @@ fn inventory_includes_pc_windows_and_keeps_their_ids_on_refresh() {
         "work",
         "-n",
         "Existing editor",
+        "-c",
+        tmux.dir.to_str().unwrap(),
         "/bin/sleep 300",
     ]);
-    let session_id = tmux.run(&["list-sessions", "-F", "#{session_id}"]);
-    let before = tmux.windows();
-    let bridge = Bridge::start(&tmux);
-    let first = bridge.workspace();
-    assert_eq!(first["session"]["name"], "work", "{first}");
-    assert_eq!(first["session"]["id"], session_id, "{first}");
-    assert_eq!(ready_windows(&first), before);
-
-    let editor_id = before.keys().next().unwrap();
-    tmux.run(&["rename-window", "-t", editor_id, "Renamed editor"]);
-    let new_id = tmux.run(&[
-        "new-window",
-        "-d",
-        "-P",
-        "-F",
-        "#{window_id}",
+    tmux.run(&["set-option", "-gw", "@glowkin-name", "Global window name"]);
+    tmux.run(&[
+        "set-option",
+        "-w",
         "-t",
-        "work:",
-        "-n",
-        "PC terminal",
+        "@0",
+        "@glowkin-name",
+        "Inherited name",
+    ]);
+    let bridge = Bridge::start(&tmux);
+    let empty = bridge.workspace();
+    let target = open_target(&empty);
+    assert_eq!(empty["session"]["name"], "work");
+    assert!(panes(&empty).is_empty());
+
+    tmux.name_pane("%0", "Editor");
+    let first = bridge.workspace();
+    assert_eq!(panes(&first).len(), 1);
+    let editor_target = pane_target(&first, "Editor");
+    let editor_window = editor_target["windowId"].as_str().unwrap();
+    tmux.run(&["rename-window", "-t", editor_window, "Renamed editor"]);
+    assert_eq!(bridge.workspace(), first);
+
+    // Keep an unnamed pane between two named ones to exercise metadata alignment.
+    let unnamed = tmux.run(&[
+        "split-window",
+        "-dP",
+        "-F",
+        "#{pane_id}",
+        "-t",
+        editor_window,
+        "-c",
+        "/",
         "/bin/sleep 300",
     ]);
-    let refreshed = bridge.workspace();
-    assert_eq!(refreshed["session"]["id"], session_id, "{refreshed}");
-    assert_eq!(
-        ready_windows(&refreshed),
-        BTreeMap::from([
-            (editor_id.clone(), "Renamed editor".to_owned()),
-            (new_id, "PC terminal".to_owned()),
-        ]),
+    tmux.name_pane(&unnamed, "");
+    tmux.run(&[
+        "set-option",
+        "-p",
+        "-t",
+        &unnamed,
+        "@glowkin-chat",
+        "active:invalid",
+    ]);
+    let name = "Literal\tname\\#{window_name}\nsignals\n@999\t%999\t1";
+    let sibling = tmux.start_named_pane(
+        name,
+        &[
+            "split-window",
+            "-d",
+            "-t",
+            &unnamed,
+            "-c",
+            tmux.dir.to_str().unwrap(),
+            "/bin/sleep 300",
+        ],
     );
+    let refreshed = bridge.workspace();
+    assert_eq!(open_target(&refreshed), target);
+    assert_eq!(panes(&refreshed).len(), 2);
+    assert_eq!(pane_target(&refreshed, "Editor"), editor_target);
+    let pane = pane_named(&refreshed, name);
+    assert_eq!(pane["paneId"], sibling);
+    assert_eq!(pane["windowId"], editor_window);
+    assert_eq!(pane["mode"], "terminal");
+    assert_eq!(pane["folder"], pane_named(&refreshed, "Editor")["folder"]);
+
+    tmux.run(&["set-option", "-pu", "-t", "%0", "@glowkin-name"]);
+    assert_eq!(panes(&bridge.workspace()).len(), 1);
+    assert_eq!(bridge.read(&editor_target, "").0, 200);
 }
 
 #[test]
@@ -888,6 +935,7 @@ fn snapshot_groups_exact_working_directories_without_changing_pane_targets() {
         "/bin/sh",
         "-i",
     ]);
+    tmux.name_pane("work:moving", "moving");
     for (name, path) in [
         ("left", &left),
         ("right", &right),
@@ -916,6 +964,7 @@ fn snapshot_groups_exact_working_directories_without_changing_pane_targets() {
         right.to_str().unwrap(),
         "/bin/sleep 300",
     ]);
+    tmux.name_pane(&split, "split");
     tmux.run(&[
         "set-hook",
         "-g",
@@ -1055,8 +1104,12 @@ fn snapshot_reports_only_live_signals_for_exact_eligible_panes_on_its_server() {
             name,
             "/bin/sleep 300",
         ]);
+        tmux.name_pane(&format!("work:{name}"), name);
     }
-    tmux.run(&["split-window", "-d", "-t", "work:split", "/bin/sleep 300"]);
+    tmux.start_named_pane(
+        "split",
+        &["split-window", "-d", "-t", "work:split", "/bin/sleep 300"],
+    );
     let baseline = bridge.workspace();
     let records = "%4:permission|%0:busy|%2:done|%3:needs_input|%1:idle|%5:working|%6:idle|%6:done|%7:busy|%9:done|%08:idle|bad|";
     let hooks = ["after-list-windows", "after-display-message"];
@@ -1183,22 +1236,19 @@ fn start_activity_session(tmux: &Tmux) {
         "work",
         "/bin/sleep 300",
     ]);
+    tmux.name_pane("work:work", "work");
 }
 
 #[test]
 fn oversized_signal_option_does_not_displace_grouped_inventory() {
     let tmux = Tmux::new();
     start_activity_session(&tmux);
+    let padding = "w".repeat(5400);
     for _ in 0..11 {
-        tmux.run(&[
-            "new-window",
-            "-d",
-            "-t",
-            "work:",
-            "-n",
-            &"w".repeat(5400),
-            "/bin/sleep 300",
-        ]);
+        tmux.start_named_pane(
+            &padding,
+            &["new-window", "-d", "-t", "work:", "/bin/sleep 300"],
+        );
     }
     let bridge = Bridge::start_with_input(&tmux);
     let baseline = bridge.request("GET", SNAPSHOT, "", "");
@@ -1254,6 +1304,7 @@ fn over_limit_tmux_folder_output_keeps_pane_ids_and_input_capability() {
         "focus",
         "/bin/sleep 300",
     ]);
+    tmux.name_pane("work:focus", "focus");
     tmux.new_window_at("project", &dir);
     let bridge = Bridge::start_with_input(&tmux);
     assert_eq!(
@@ -1287,7 +1338,7 @@ fn over_limit_tmux_folder_output_keeps_pane_ids_and_input_capability() {
 #[test]
 fn opening_a_shell_creates_one_interactive_home_window_and_leaves_panes_alive() {
     let tmux = Tmux::new();
-    tmux.run(&[
+    tmux.start_named_pane("existing", &[
         "new-session",
         "-d",
         "-s",
@@ -1330,7 +1381,7 @@ fn opening_a_shell_creates_one_interactive_home_window_and_leaves_panes_alive() 
         "expected one new window: {after:?}"
     );
     let new_window = after.keys().find(|id| !before.contains_key(*id)).unwrap();
-    assert_eq!(ready_windows(&bridge.workspace()), after);
+    assert_eq!(bridge.workspace(), workspace);
 
     // Probe only the new pane. A sleeping process (the tmux default-command) cannot answer.
     tmux.run(&[
@@ -1449,6 +1500,7 @@ fn pane_capture_checks_exact_membership_and_server_lifetime() {
             "focus",
             "/bin/sleep 300",
         ]);
+        tmux.name_pane("work:focus", "focus");
         tmux.run(&[
             "new-window",
             "-d",
@@ -1458,6 +1510,7 @@ fn pane_capture_checks_exact_membership_and_server_lifetime() {
             "target",
             "/bin/sleep 300",
         ]);
+        tmux.name_pane("work:target", "target");
     };
     setup();
     let bridge = Bridge::start(&tmux);
@@ -1499,6 +1552,7 @@ fn pane_capture_checks_exact_membership_and_server_lifetime() {
         wid,
         "printf '%s\\n' split-screen-proof; exec /bin/sleep 300",
     ]);
+    tmux.name_pane(&split, "target");
     tmux.wait_for_screen(&split, "split-screen-proof");
     let inventory = bridge.workspace();
     let siblings: Vec<_> = panes(&inventory)
@@ -1571,6 +1625,7 @@ fn pane_capture_is_plain_visible_screen_only_and_does_not_change_focus_or_input(
         "focus",
         "/bin/sleep 300",
     ]);
+    tmux.name_pane("work:focus", "focus");
     tmux.run(&[
         "new-window",
         "-d",
@@ -1585,6 +1640,7 @@ fn pane_capture_is_plain_visible_screen_only_and_does_not_change_focus_or_input(
         if IFS= read -r line; then printf '%s' "$line" > pane-input; fi
         exec /bin/sleep 300"#,
     ]);
+    tmux.name_pane("work:target", "target");
     let bridge = Bridge::start(&tmux);
     let workspace = bridge.workspace();
     let target = pane_target(&workspace, "target");
@@ -1711,6 +1767,7 @@ fn pane_read_cannot_trigger_configured_tmux_hooks() {
         "focus",
         "/bin/sleep 300",
     ]);
+    tmux.name_pane("work:focus", "focus");
     tmux.run(&[
         "new-window",
         "-d",
@@ -1720,6 +1777,7 @@ fn pane_read_cannot_trigger_configured_tmux_hooks() {
         "target",
         "/bin/sleep 300",
     ]);
+    tmux.name_pane("work:target", "target");
     let bridge = Bridge::start(&tmux);
     let target = pane_target(&bridge.workspace(), "target");
     let wid = target["windowId"].as_str().unwrap();
@@ -1770,6 +1828,7 @@ fn oversized_visible_capture_fails_without_partial_content_and_recovers() {
         r"i=0; while [ $i -lt 290 ]; do printf '%0290d\n' $i; i=$((i+1)); done
         printf 'screen-ready\n'; exec /bin/sleep 300",
     ]);
+    tmux.name_pane("work:wide", "wide");
     let bridge = Bridge::start(&tmux);
     let target = pane_target(&bridge.workspace(), "wide");
     let pane = target["paneId"].as_str().unwrap();
@@ -1787,29 +1846,12 @@ fn optional_snapshot_metadata_leaves_exact_pane_ids_at_the_response_limit() {
     let tmux = Tmux::new();
     start_activity_session(&tmux);
     let name = "\"".repeat(2500);
+    let create = ["new-window", "-d", "-t", "work:", "/bin/sleep 300"];
+    let mut names = BTreeMap::from([("%0".to_owned(), "work".to_owned())]);
     for _ in 0..11 {
-        tmux.run(&[
-            "new-window",
-            "-d",
-            "-t",
-            "work:",
-            "-n",
-            &name,
-            "/bin/sleep 300",
-        ]);
+        names.insert(tmux.start_named_pane(&name, &create), name.clone());
     }
-    let last = tmux.run(&[
-        "new-window",
-        "-d",
-        "-P",
-        "-F",
-        "#{window_id}",
-        "-t",
-        "work:",
-        "-n",
-        "z",
-        "/bin/sleep 300",
-    ]);
+    let last = tmux.start_named_pane("z", &create);
     let bridge = Bridge::start_with_input(&tmux);
     let (_, body) = bridge.request("GET", SNAPSHOT, "", "");
     let mut minimal: Value = serde_json::from_str(&body).unwrap();
@@ -1821,12 +1863,9 @@ fn optional_snapshot_metadata_leaves_exact_pane_ids_at_the_response_limit() {
         assert!(pane.remove("folder").is_some());
         pane.remove("mode");
     }
-    tmux.run(&[
-        "rename-window",
-        "-t",
-        &last,
-        &"z".repeat(65536 - minimal.to_string().len() + 1),
-    ]);
+    let last_name = "z".repeat(65536 - minimal.to_string().len() + 1);
+    tmux.name_pane(&last, &last_name);
+    names.insert(last, last_name);
     let lease = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -1845,7 +1884,16 @@ fn optional_snapshot_metadata_leaves_exact_pane_ids_at_the_response_limit() {
     assert!(body.len() <= 65536);
     let snapshot: Value = serde_json::from_str(&body).unwrap();
     let workspace = &snapshot["workspace"];
-    assert_eq!(ready_windows(workspace), tmux.windows());
+    let listed: BTreeMap<_, _> = panes(workspace)
+        .iter()
+        .map(|pane| {
+            (
+                pane["paneId"].as_str().unwrap().to_owned(),
+                pane["name"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(listed, names);
     assert!(panes(workspace).iter().all(|p| p["paneId"].is_string()
         && p.get("folder").is_none()
         && p.get("activity").is_none()
@@ -1865,6 +1913,7 @@ fn stalled_tmux_capture_times_out_and_the_next_read_succeeds() {
         "focus",
         "/bin/sleep 300",
     ]);
+    tmux.name_pane("work:focus", "focus");
     let bridge = Bridge::start_with_tmux_wrapper(
         &tmux,
         &[],
@@ -1886,6 +1935,7 @@ exec tmux -S "$GLOWKIN_TEST_SOCKET" "$@"
 fn pane_input_is_off_by_default() {
     let tmux = Tmux::new();
     tmux.start_reader(
+        "target",
         &["new-session", "-d", "-s", "work", "-n", "target"],
         "reader",
     );
@@ -1902,10 +1952,12 @@ fn pane_input_is_off_by_default() {
 fn terminal_input_preserves_literal_bytes_and_locks_during_pi_registration() {
     let tmux = Tmux::new();
     tmux.start_reader(
+        "focus",
         &["new-session", "-d", "-s", "work", "-n", "focus"],
         "focus-reader",
     );
     tmux.start_reader(
+        "target",
         &["new-window", "-d", "-t", "work:", "-n", "target"],
         "reader",
     );
@@ -2022,6 +2074,7 @@ fn terminal_input_preserves_literal_bytes_and_locks_during_pi_registration() {
 fn pane_input_enforces_payload_and_mutation_request_limits() {
     let tmux = Tmux::new();
     tmux.start_reader(
+        "target",
         &["new-session", "-d", "-s", "work", "-n", "target"],
         "reader",
     );
@@ -2141,8 +2194,16 @@ fn pane_input_enforces_payload_and_mutation_request_limits() {
 fn pane_input_rejects_stale_and_ineligible_topology_without_retargeting() {
     let tmux = Tmux::new();
     let setup = |focus, target| {
-        tmux.start_reader(&["new-session", "-d", "-s", "work", "-n", "focus"], focus);
-        tmux.start_reader(&["new-window", "-d", "-t", "work:", "-n", "target"], target);
+        tmux.start_reader(
+            "focus",
+            &["new-session", "-d", "-s", "work", "-n", "focus"],
+            focus,
+        );
+        tmux.start_reader(
+            "target",
+            &["new-window", "-d", "-t", "work:", "-n", "target"],
+            target,
+        );
     };
     setup("focus-reader", "original-reader");
     let bridge = Bridge::start_with_input_args(&tmux, &[ENABLE_TERMINAL_INPUT]);
@@ -2169,7 +2230,11 @@ fn pane_input_rejects_stale_and_ineligible_topology_without_retargeting() {
     }
 
     let wid = target["windowId"].as_str().unwrap();
-    let split = tmux.start_reader(&["split-window", "-d", "-t", wid], "replacement-reader");
+    let split = tmux.start_reader(
+        "target",
+        &["split-window", "-d", "-t", wid],
+        "replacement-reader",
+    );
     let mut sibling = target.clone();
     sibling["paneId"] = json!(split);
     for (destination, reader, text) in [
@@ -2197,6 +2262,7 @@ fn pane_input_rejects_stale_and_ineligible_topology_without_retargeting() {
     assert_eq!(replacement["paneId"], split);
 
     tmux.start_reader(
+        "other",
         &["new-session", "-d", "-s", "other", "-n", "other"],
         "other-reader",
     );
@@ -2241,10 +2307,12 @@ fn pane_input_rejects_stale_and_ineligible_topology_without_retargeting() {
 fn pane_input_rejects_input_disabled_modal_and_dead_panes() {
     let tmux = Tmux::new();
     tmux.start_reader(
+        "focus",
         &["new-session", "-d", "-s", "work", "-n", "focus"],
         "focus-reader",
     );
     let pane = tmux.start_reader(
+        "target",
         &["new-window", "-d", "-t", "work:", "-n", "target"],
         "reader",
     );
@@ -2303,7 +2371,9 @@ fn pane_input_cannot_trigger_configured_send_keys_hooks() {
         "focus",
         "/bin/sleep 300",
     ]);
+    tmux.name_pane("work:focus", "focus");
     let pane = tmux.start_reader(
+        "target",
         &["new-window", "-d", "-t", "work:", "-n", "target"],
         "reader",
     );
@@ -2347,7 +2417,9 @@ fn pane_input_ignores_the_attached_read_only_tmux_client() {
         "focus",
         "/bin/sleep 300",
     ]);
+    tmux.name_pane("work:focus", "focus");
     tmux.start_reader(
+        "target",
         &["new-window", "-d", "-t", "work:", "-n", "target"],
         "reader",
     );
@@ -2412,6 +2484,7 @@ fn pane_input_ignores_the_attached_read_only_tmux_client() {
 fn pane_input_deadline_is_uncertain_without_replaying_a_delivered_write() {
     let tmux = Tmux::new();
     tmux.start_reader(
+        "target",
         &["new-session", "-d", "-s", "work", "-n", "target"],
         "reader",
     );
@@ -2574,13 +2647,28 @@ impl Tmux {
             .to_owned()
     }
 
+    fn name_pane(&self, pane: &str, name: &str) {
+        self.run(&["set-option", "-p", "-t", pane, "@glowkin-name", name]);
+    }
+
+    fn start_named_pane(&self, name: &str, args: &[&str]) -> String {
+        let (command, args) = args.split_first().unwrap();
+        let mut create = vec![*command, "-P", "-F", "#{pane_id}"];
+        create.extend_from_slice(args);
+        let pane = self.run(&create);
+        self.name_pane(&pane, name);
+        pane
+    }
+
     fn new_window_at(&self, name: &str, path: &std::path::Path) {
         // A literal argv path bypasses tmux's format expansion on -c.
         let output = self
             .tmux()
             .args([
                 "new-window",
-                "-d",
+                "-dP",
+                "-F",
+                "#{pane_id}",
                 "-t",
                 "work:",
                 "-n",
@@ -2598,17 +2686,13 @@ impl Tmux {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
+        let pane = std::str::from_utf8(&output.stdout).unwrap().trim_end();
+        self.name_pane(pane, name);
         let deadline = Instant::now() + TIMEOUT;
         loop {
             let output = self
                 .tmux()
-                .args([
-                    "display-message",
-                    "-p",
-                    "-t",
-                    &format!("work:{name}"),
-                    "#{pane_current_path}",
-                ])
+                .args(["display-message", "-p", "-t", pane, "#{pane_current_path}"])
                 .output()
                 .unwrap();
             assert!(output.status.success());
@@ -2624,12 +2708,9 @@ impl Tmux {
         }
     }
 
-    fn start_reader(&self, args: &[&str], output: &str) -> String {
+    fn start_reader(&self, name: &str, args: &[&str], output: &str) -> String {
         let mut args = args.to_vec();
         args.extend([
-            "-P",
-            "-F",
-            "#{pane_id}",
             "-c",
             self.dir.to_str().unwrap(),
             "/bin/sh",
@@ -2638,7 +2719,7 @@ impl Tmux {
             "glowkin-reader",
             output,
         ]);
-        let pane = self.run(&args);
+        let pane = self.start_named_pane(name, &args);
         self.wait_for_screen(&pane, "reader-ready");
         pane
     }

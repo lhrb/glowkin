@@ -511,7 +511,7 @@ internal fun PiNewSessionFeedback(
     if (outcome?.requiresReopen == true) {
         val status = when {
             reopening -> "Reading the current chat…"
-            !canReopen -> "Reopen is available when the same pane is reachable."
+            !canReopen -> "You can reopen the chat when the agent is reachable."
             reopenFailed -> "Could not read the current chat. Try Reopen chat again."
             else -> null
         }

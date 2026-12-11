@@ -1,0 +1,22 @@
+GIMP Palette
+Name: Glowkin Light
+Columns: 4
+# Exact swatches from the Glowkin Android light theme.
+255 252 240	Paper
+248 245 233	Warm Highlight
+242 240 229	Warm Surface
+237 233 220	Warm Shade
+230 226 211	Warm Variant
+200 196 183	Warm Outline
+130 126 115	Outline
+ 87  86  83	Muted Ink
+ 40  39  38	Soft Ink
+ 16  15  15	Ink
+220 236 200	Green Selection
+142 234  87	Phosphor
+ 59 125  63	Forest
+216 237 229	Pale Teal
+ 36 111 100	Teal
+247 220 212	Pale Red
+175  48  41	Warm Red
+100  27  23	Deep Red
