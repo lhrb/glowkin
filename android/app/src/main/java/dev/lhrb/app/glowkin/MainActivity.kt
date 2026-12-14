@@ -104,19 +104,23 @@ class MainActivity : ComponentActivity() {
                 entry<Agents> {
                     DestinationScaffold(topBar = { AgentListHeader(onConnection = openConnection) }) { modifier ->
                         val shown = state
-                        AgentList(
-                            shown, mutating, storageError, rememberLazyListState(),
-                            onRefresh = connection::retry,
-                            onStartAgent = { anchor ->
-                                if (backStack.last() == Agents && !recovering) connection.startAgent(shown, anchor)
-                            },
-                            onSelectPane = { target ->
-                                if (backStack.last() == Agents && !recovering && connection.selectPane(shown, target)) {
-                                    backStack.add(PaneDetail(target.windowId, target.paneId))
-                                }
-                            },
-                            modifier = modifier,
-                        )
+                        // No production bridge supports browsing yet.
+                        WithProjectPicker(bridge = null, onProjectOpened = connection::retry) { openProject ->
+                            AgentList(
+                                shown, mutating, storageError, rememberLazyListState(),
+                                onRefresh = connection::retry,
+                                onStartAgent = { anchor ->
+                                    if (backStack.last() == Agents && !recovering) connection.startAgent(shown, anchor)
+                                },
+                                onSelectPane = { target ->
+                                    if (backStack.last() == Agents && !recovering && connection.selectPane(shown, target)) {
+                                        backStack.add(PaneDetail(target.windowId, target.paneId))
+                                    }
+                                },
+                                modifier = modifier,
+                                onOpenProject = openProject,
+                            )
+                        }
                     }
                 }
                 entry<BridgeSettings> {

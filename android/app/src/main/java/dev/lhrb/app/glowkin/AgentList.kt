@@ -122,6 +122,7 @@ internal fun AgentList(
     onStartAgent: (WorkspacePane) -> Unit,
     modifier: Modifier = Modifier,
     initialTab: AgentListTab = AgentListTab.AGENTS,
+    onOpenProject: (() -> Unit)? = null,
 ) {
     var tab by rememberSaveable { mutableStateOf(initialTab) }
     val terminalListState = rememberLazyListState()
@@ -163,6 +164,16 @@ internal fun AgentList(
                             )
                         }
                     }
+                }
+            }
+        }
+        if (!showTerminals) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+                OutlinedButton(
+                    onClick = { onOpenProject?.invoke() },
+                    enabled = onOpenProject != null && !mutating,
+                ) {
+                    Text("Open project")
                 }
             }
         }
