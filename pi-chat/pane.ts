@@ -1,7 +1,5 @@
 import { execFile } from "node:child_process";
 import { fstatSync, readFileSync, statSync } from "node:fs";
-import { homedir } from "node:os";
-import { isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import { GENERATION, PANE_ID, SESSION_ID, sameTarget, type Target, WINDOW_ID } from "./chat.ts";
 
@@ -90,28 +88,16 @@ export function tmuxPane(env: NodeJS.ProcessEnv) {
     const guard = checks.reduce((left, right) => `#{&&:${left},${right}}`);
     const set = next ? `set-option -p -t '${target.paneId}' ${OPTION} ${next}` :
       `set-option -pu -t '${target.paneId}' ${OPTION}`;
-    const clearName = old.startsWith("active:") && !next.startsWith("active:") ?
-      ` ; set-option -pqu -t '${target.paneId}' @glowkin-name` : "";
     // Resolve the exact pane, not its window's active pane. The guard checks membership.
     const out = await run(["if-shell", "-F", "-t", target.paneId,
-      guard, `${set}${clearName} ; list-commands -F glowkin-chat-marker set-option`]);
+      guard, `${set} ; list-commands -F glowkin-chat-marker set-option`]);
     return out === "glowkin-chat-marker\n";
   }
 
   return {
     inspect,
     async claim(target: Snapshot, active: string) {
-      if (!ownsForeground(target.tty, true) || !await marker(target, target.marker, active, true)) return false;
-      try {
-        const home = homedir();
-        if (isAbsolute(home)) {
-          await exec(join(home, ".local", "bin", "tmux-herd-names"),
-            [path!, target.paneId, target.generation, active], EXEC_OPTIONS);
-        }
-      } catch {
-        // Naming is optional; the chat marker is already claimed.
-      }
-      return true;
+      return ownsForeground(target.tty, true) && await marker(target, target.marker, active, true);
     },
     async validate(target: Snapshot, active: string) {
       const out = await probe();
