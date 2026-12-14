@@ -2,7 +2,7 @@
 set -eu
 
 usage() {
-    printf 'Usage: %s [--bind ADDRESS] [--enable-terminal-input] [--enable-close-window] [--enable-open-project]\nDefault bind: 127.0.0.1. Use only on a trusted network; the bridge has no authentication.\n' "$0"
+    printf 'Usage: %s [--bind ADDRESS] [--enable-terminal-input] [--enable-close-pane] [--enable-open-project]\nDefault bind: 127.0.0.1. Use only on a trusted network; the bridge has no authentication.\n' "$0"
 }
 
 if [ "$#" -eq 1 ]; then
@@ -12,7 +12,7 @@ fi
 bad_args() { usage >&2; exit 2; }
 bind=
 terminal_input=
-close_window=
+close_pane=
 open_project=
 while [ "$#" -gt 0 ]; do
     case $1 in
@@ -23,7 +23,7 @@ while [ "$#" -gt 0 ]; do
             shift ;;
         --bind=?*) [ -z "$bind" ] || bad_args; bind=${1#--bind=} ;;
         --enable-terminal-input) [ -z "$terminal_input" ] || bad_args; terminal_input=$1 ;;
-        --enable-close-window) [ -z "$close_window" ] || bad_args; close_window=$1 ;;
+        --enable-close-pane) [ -z "$close_pane" ] || bad_args; close_pane=$1 ;;
         --enable-open-project) [ -z "$open_project" ] || bad_args; open_project=$1 ;;
         *) bad_args ;;
     esac
@@ -31,7 +31,7 @@ while [ "$#" -gt 0 ]; do
 done
 set --
 if [ -n "$terminal_input" ]; then set -- "$terminal_input"; fi
-if [ -n "$close_window" ]; then set -- "$@" "$close_window"; fi
+if [ -n "$close_pane" ]; then set -- "$@" "$close_pane"; fi
 if [ -n "$open_project" ]; then set -- "$@" "$open_project"; fi
 
 server_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -45,6 +45,6 @@ exec cargo run --release --locked --manifest-path "$server_dir/Cargo.toml" -- \
     --enable-pi-commands \
     --enable-pi-new-session \
     --enable-git-changes \
-    --enable-close-window \
+    --enable-close-pane \
     --enable-open-project \
     --enable-pi-history "$@"

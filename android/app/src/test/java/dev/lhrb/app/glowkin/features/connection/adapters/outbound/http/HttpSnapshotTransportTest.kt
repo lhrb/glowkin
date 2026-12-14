@@ -73,6 +73,49 @@ class HttpSnapshotTransportTest {
         }
     }
 
+    @Test fun closeCapabilityIsStrictAndOnlyVerifiedPiRowsExposeAnInstance() {
+        val instance = "a".repeat(32)
+        fun snapshot(field: String) = 200 to """{"protocolVersion":1,"revision":"r"$field,"workspace":{
+            "status":"ready","session":{"id":"${'$'}0","generation":"g","name":"work","panes":[
+                {"windowId":"@1","paneId":"%1","mode":"pi","piInstanceId":"$instance"},
+                {"windowId":"@1","paneId":"%2","mode":"pi","piInstanceId":"${instance.uppercase()}"},
+                {"windowId":"@2","paneId":"%3","mode":"terminal","piInstanceId":"$instance"}
+            ]}}}"""
+        serve(listOf(snapshot(""), snapshot(",\"closePaneEnabled\":true"), snapshot(",\"closePaneEnabled\":\"true\""),
+            snapshot(",\"closePaneEnabled\":null"), snapshot(",\"closePaneEnabled\":true,\"closePaneEnabled\":true"))) { endpoint ->
+            val transport = transport(1000)
+            assertFalse(transport.fetch(endpoint).closePaneEnabled)
+            val enabled = transport.fetch(endpoint)
+            assertTrue(enabled.closePaneEnabled)
+            assertEquals(listOf(instance, null, null), (enabled.workspace as Workspace.Ready).panes.map { it.piInstanceId })
+            repeat(3) { expectFailure(ConnectionError.PROTOCOL) { transport.fetch(endpoint) } }
+        }
+    }
+
+    @Test fun closePostsExactConfirmationAndDoesNotReplayUncertainty() {
+        val requests = mutableListOf<String>()
+        val instance = "a".repeat(32)
+        val codes = listOf(503, 204, 403, 409, 422)
+        val outcomes = listOf(ChangeOutcome.UNCERTAIN, ChangeOutcome.APPLIED, ChangeOutcome.REJECTED,
+            ChangeOutcome.TARGET_UNAVAILABLE, ChangeOutcome.LAST_PANE)
+        serve(codes.map { it to "" }, requests, extraHeaders = { index ->
+            if (index == 0) "Retry-After: 0\r\n" else ""
+        }) { endpoint ->
+            val transport = transport(1000)
+            for ((index, outcome) in outcomes.withIndex()) {
+                val close = if (index == 0) ClosePaneTarget(endpoint, target, "bridge", instance, ClosePaneImpact.PANE)
+                    else ClosePaneTarget(endpoint, target, "bridge", null, ClosePaneImpact.WINDOW)
+                assertEquals(outcome, transport.closePane(close))
+            }
+        }
+        assertEquals(codes.size, requests.size)
+        for ((index, request) in requests.withIndex()) {
+            val modeFields = if (index == 0) """"mode":"pi","instanceId":"$instance","closesWindow":false"""
+                else """"mode":"terminal","closesWindow":true"""
+            assertWorkspacePost(request, "close-pane", terminalTargetJson.dropLast(1) + ",\"bridgeRevision\":\"bridge\",$modeFields}")
+        }
+    }
+
     @Test fun projectFoldersUseExactJsonAndPreserveOpaqueIds() {
         val requests = mutableListOf<String>()
         val id = "  π/./opaque  "
@@ -86,7 +129,7 @@ class HttpSnapshotTransportTest {
         }
         assertEquals(2, requests.size)
         for ((request, folderId) in requests.zip(listOf("", id))) {
-            assertProjectPost(request, "list-project-folders", """{"folderId":"$folderId"}""")
+            assertWorkspacePost(request, "list-project-folders", """{"folderId":"$folderId"}""")
         }
     }
 
@@ -138,11 +181,11 @@ class HttpSnapshotTransportTest {
         assertEquals(responses.size, requests.size)
         requests.forEachIndexed { index, request ->
             val folderId = if (index == requests.lastIndex) "" else "opaque π $index"
-            assertProjectPost(request, "open-project", """{"folderId":"$folderId","sessionId":"$0","generation":"generation-1"}""")
+            assertWorkspacePost(request, "open-project", """{"folderId":"$folderId","sessionId":"$0","generation":"generation-1"}""")
         }
     }
 
-    private fun assertProjectPost(request: String, action: String, body: String) {
+    private fun assertWorkspacePost(request: String, action: String, body: String) {
         assertEquals("POST /v1/workspace/$action HTTP/1.1", request.lineSequence().first())
         assertTrue(request.lineSequence().any { it.equals("Content-Type: application/json", ignoreCase = true) })
         assertEquals(Json.parseToJsonElement(body), Json.parseToJsonElement(request.substringAfter("\r\n\r\n")))

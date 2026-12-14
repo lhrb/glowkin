@@ -107,7 +107,7 @@ internal sealed interface PiPaneRoute {
         fun afterWrite(outcome: ChangeOutcome): Chat = copy(pause = when (outcome) {
             ChangeOutcome.APPLIED -> PiChatPause.SYNCING
             ChangeOutcome.TARGET_UNAVAILABLE -> PiChatPause.CONFLICT
-            ChangeOutcome.REJECTED -> PiChatPause.INPUT_DISABLED
+            ChangeOutcome.REJECTED, ChangeOutcome.LAST_PANE -> PiChatPause.INPUT_DISABLED
             ChangeOutcome.UNCERTAIN, ChangeOutcome.RECONCILIATION_REQUIRED -> PiChatPause.UNCERTAIN
             ChangeOutcome.NOT_CONNECTED -> PiChatPause.UNAVAILABLE
         })

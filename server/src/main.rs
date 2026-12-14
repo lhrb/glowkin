@@ -45,9 +45,9 @@ struct Args {
     /// Allow reachable peers to review diffs and commit in eligible Pi worktrees.
     #[arg(long)]
     enable_git_changes: bool,
-    /// Allow reachable peers to close eligible tmux windows.
+    /// Allow reachable peers to close eligible tmux panes.
     #[arg(long)]
-    enable_close_window: bool,
+    enable_close_pane: bool,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -105,9 +105,9 @@ async fn main() -> io::Result<()> {
             "WARNING: Git changes enabled. Any reachable peer can read diffs and create local commits in eligible Pi worktrees."
         );
     }
-    if args.enable_close_window {
+    if args.enable_close_pane {
         eprintln!(
-            "WARNING: Close window is enabled. Any reachable peer can terminate eligible tmux windows and their running work."
+            "WARNING: Close pane is enabled. Any reachable peer can terminate eligible tmux panes and their running work."
         );
     }
     let listener = TcpListener::bind((args.bind.as_str(), args.port.get())).await?;
@@ -125,7 +125,7 @@ async fn main() -> io::Result<()> {
                 start_agent: args.enable_start_agent,
                 open_project: args.enable_open_project,
                 git_changes: args.enable_git_changes,
-                close_window: args.enable_close_window,
+                close_pane: args.enable_close_pane,
             },
             args.tmux_socket,
         ) => result,
@@ -144,6 +144,17 @@ mod tests {
         let terminal_only = Args::try_parse_from(["bridge", "--enable-terminal-input"]).unwrap();
         assert!(terminal_only.enable_terminal_input);
         assert!(!terminal_only.enable_pane_input);
+    }
+
+    #[test]
+    fn close_pane_replaces_close_window_as_an_opt_in() {
+        assert!(!Args::try_parse_from(["bridge"]).unwrap().enable_close_pane);
+        assert!(
+            Args::try_parse_from(["bridge", "--enable-close-pane"])
+                .unwrap()
+                .enable_close_pane
+        );
+        assert!(Args::try_parse_from(["bridge", "--enable-close-window"]).is_err());
     }
 
     #[test]

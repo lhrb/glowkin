@@ -122,6 +122,9 @@ class MainActivity : ComponentActivity() {
                                 },
                                 modifier = modifier,
                                 onOpenProject = openProject,
+                                onClosePane = { target ->
+                                    if (backStack.last() == Agents && !recovering) connection.closePane(target)
+                                },
                             )
                         }
                     }
@@ -203,10 +206,25 @@ class MainActivity : ComponentActivity() {
             )
             return
         }
+        val title = workspacePane?.name ?: "Pi conversation"
+        val closeTarget = pane?.chatCloseTarget(state)
+        val closeBusy = mutating || pane?.chatCloseBusy == true
+        var confirmation by remember(chosen) { mutableStateOf<ClosePaneConfirmation?>(null) }
+        confirmation?.let { shown ->
+            ClosePaneDialog(shown, closeBusy || state.stale || state.needsReconciliation,
+                onDismiss = { confirmation = null },
+                onConfirm = {
+                    confirmation = null
+                    if (chosen != null) connection.closePane(shown.target, chosen)
+                },
+            )
+        }
         DestinationScaffold(
             topBar = {
-                AppHeader(workspacePane?.name ?: "Pi conversation", onBack) {
-                    PaneActions(onConnection)
+                AppHeader(title, onBack) {
+                    PaneActions(onConnection, closeTarget, closeBusy) {
+                        if (closeTarget != null) confirmation = ClosePaneConfirmation(closeTarget, title)
+                    }
                 }
             },
         ) { modifier ->
@@ -214,7 +232,16 @@ class MainActivity : ComponentActivity() {
                 // A restored key cannot authorize attaching to whatever is now running in this pane.
                 AgentEntryStatus(null, state.error, modifier, selectionLost = true) {}
             } else {
-                PaneTabs(pane, modifier)
+                Column(modifier.fillMaxSize()) {
+                    val close = state.closePaneResult?.target
+                    val instance = pane.chat?.instanceId
+                    if (close != null && chosen != null && close.endpoint == chosen.endpoint && close.pane == chosen.target &&
+                        close.bridgeRevision == chosen.revision &&
+                        (instance == null || close.instanceId == instance)) {
+                        ClosePaneNotice(state, Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
+                    }
+                    PaneTabs(pane, Modifier.weight(1f))
+                }
             }
         }
     }
@@ -492,7 +519,12 @@ private fun AppHeader(title: String, onBack: (() -> Unit)?, actions: @Composable
 }
 
 @Composable
-private fun PaneActions(onConnection: () -> Unit) {
+private fun PaneActions(
+    onConnection: () -> Unit,
+    closeTarget: ClosePaneTarget?,
+    busy: Boolean,
+    onClosePane: () -> Unit,
+) {
     var expanded by remember { mutableStateOf(false) }
     Box {
         IconButton(onClick = { expanded = true }) {
@@ -500,6 +532,10 @@ private fun PaneActions(onConnection: () -> Unit) {
         }
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             DropdownMenuItem(text = { Text("Connection") }, onClick = { expanded = false; onConnection() })
+            if (closeTarget != null) ClosePaneMenuItem(closeTarget, busy) {
+                expanded = false
+                onClosePane()
+            }
         }
     }
 }

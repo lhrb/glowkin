@@ -38,6 +38,18 @@ internal data class PaneRequest(
 )
 
 @Serializable
+internal data class ClosePaneRequest(
+    val sessionId: String,
+    val generation: String,
+    val windowId: String,
+    val paneId: String,
+    val bridgeRevision: String,
+    val mode: String,
+    val closesWindow: Boolean,
+    val instanceId: String? = null,
+)
+
+@Serializable
 internal data class TerminalInputDto(val command: String? = null, val key: String? = null)
 
 @Serializable
@@ -68,13 +80,14 @@ internal data class SnapshotDto(
     val startAgentEnabled: JsonElement = JsonPrimitive(false),
     val terminalInputEnabled: JsonElement = JsonPrimitive(false),
     val openProjectEnabled: JsonElement = JsonPrimitive(false),
+    val closePaneEnabled: JsonElement = JsonPrimitive(false),
 ) {
     fun toDomain(): Snapshot {
         if (protocolVersion.isString || protocolVersion.content != "1") invalidProtocol()
         paneInputEnabled?.strictBoolean() // Legacy v1 capability, not a chat input policy.
         return Snapshot(
             revision.requireId(), workspace?.toDomain(), startAgentEnabled.strictBoolean(),
-            terminalInputEnabled.strictBoolean(), openProjectEnabled.strictBoolean(),
+            terminalInputEnabled.strictBoolean(), openProjectEnabled.strictBoolean(), closePaneEnabled.strictBoolean(),
         )
     }
 }
@@ -113,6 +126,7 @@ internal data class PaneDto(
     val mode: JsonElement? = null,
     val topic: JsonElement? = null,
     val workingDirectory: JsonElement? = null,
+    val piInstanceId: JsonElement? = null,
 ) {
     fun toDomain(): WorkspacePane {
         val paneMode = mode.toPaneMode()
@@ -121,6 +135,7 @@ internal data class PaneDto(
             activity.toActivity(), unread?.booleanOrNull() ?: false,
             mode = paneMode, topic = topic.stringOrNull(), eligible = eligible.strictBoolean(),
             workingDirectory = if (paneMode == PaneMode.TERMINAL) workingDirectory.toWorkingDirectory() else null,
+            piInstanceId = if (paneMode == PaneMode.PI) piInstanceId.stringOrNull()?.takeIf(PiInstanceId::matches) else null,
         )
     }
 }

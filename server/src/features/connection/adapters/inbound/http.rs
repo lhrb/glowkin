@@ -23,13 +23,13 @@ use tower::{Service, ServiceBuilder};
 
 use super::{Capabilities, domain::Snapshot};
 use crate::features::workspace::{
-    CHAT_REQUEST_LIMIT, ChatSnapshot, CloseError, DraftText, GitError, GitTarget, InputError,
-    LiteralText, OpenError, PaneActivity, PaneInput, PaneInputCommand, PaneKey, PaneMode,
-    PaneTarget, PiChatError, PiCommandInvocation, PiHistoryNavigation, PiInstanceId, PiModelChange,
-    PiModelUpdate, ProjectFolderId, ProjectFolders, ReadError, StopRevision, Target, Tmux,
-    UnreadToken, Workspace, edit_pi_draft, list_pi_commands, list_pi_history, navigate_pi_history,
-    new_pi_session, pi_model_settings, read_pi_chat, run_pi_command, send_pi_draft, stop_pi_run,
-    stream_pi_draft,
+    CHAT_REQUEST_LIMIT, ChatSnapshot, CloseError, CloseMode, DraftText, GitError, GitTarget,
+    InputError, LiteralText, OpenError, PaneActivity, PaneInput, PaneInputCommand, PaneKey,
+    PaneMode, PaneTarget, PiChatError, PiCommandInvocation, PiHistoryNavigation, PiInstanceId,
+    PiModelChange, PiModelUpdate, ProjectFolderId, ProjectFolders, ReadError, StopRevision, Target,
+    Tmux, UnreadToken, Workspace, edit_pi_draft, list_pi_commands, list_pi_history,
+    navigate_pi_history, new_pi_session, pi_model_settings, read_pi_chat, run_pi_command,
+    send_pi_draft, stop_pi_run, stream_pi_draft,
 };
 
 const SNAPSHOT_PATH: &str = "/v1/connection/snapshot";
@@ -37,7 +37,7 @@ const START_AGENT_PATH: &str = "/v1/workspace/start-agent";
 const LIST_PROJECT_FOLDERS_PATH: &str = "/v1/workspace/list-project-folders";
 const OPEN_PROJECT_PATH: &str = "/v1/workspace/open-project";
 const OPEN_PATH: &str = "/v1/workspace/open-shell";
-const CLOSE_WINDOW_PATH: &str = "/v1/workspace/close-window";
+const CLOSE_PANE_PATH: &str = "/v1/workspace/close-pane";
 const READ_PATH: &str = "/v1/workspace/read-pane";
 const SEND_INPUT_PATH: &str = "/v1/workspace/send-input";
 const READ_PI_CHAT_PATH: &str = "/v1/workspace/read-pi-chat";
@@ -105,7 +105,7 @@ fn router(state: BridgeState) -> Router {
         .route(LIST_PROJECT_FOLDERS_PATH, post(list_project_folders))
         .route(OPEN_PROJECT_PATH, post(open_project))
         .route(OPEN_PATH, post(open_shell))
-        .route(CLOSE_WINDOW_PATH, post(close_window))
+        .route(CLOSE_PANE_PATH, post(close_pane))
         .route(READ_PATH, post(read_pane_response))
         .route(SEND_INPUT_PATH, post(send_input))
         .route(READ_PI_CHAT_PATH, post(read_chat_response))
@@ -164,7 +164,7 @@ async fn wire_contract(request: Request, next: Next) -> Response {
         request.uri().path(),
         LIST_PROJECT_FOLDERS_PATH
             | OPEN_PROJECT_PATH
-            | CLOSE_WINDOW_PATH
+            | CLOSE_PANE_PATH
             | READ_PI_CHAT_PATH
             | ACK_PI_UNREAD_PATH
             | EDIT_PI_DRAFT_PATH
@@ -329,10 +329,10 @@ fn encode_snapshot(
             .and_then(Value::as_array_mut)
     {
         for (entry, pane) in entries.iter_mut().zip(&session.panes) {
-            if let Some(mode) = pane.mode {
+            if let Some(mode) = &pane.mode {
                 entry["mode"] = json!(match mode {
                     PaneMode::Terminal => "terminal",
-                    PaneMode::Pi => "pi",
+                    PaneMode::Pi(_) => "pi",
                 });
             }
         }
@@ -351,7 +351,7 @@ fn encode_snapshot(
     // Later opt-ins cannot displace inventory or earlier advertisements.
     for (enabled, field) in [
         (capabilities.terminal_input, "terminalInputEnabled"),
-        (capabilities.close_window, "closeWindowEnabled"),
+        (capabilities.close_pane, "closePaneEnabled"),
     ] {
         if enabled {
             body[field] = json!(true);
@@ -411,6 +411,35 @@ fn encode_snapshot(
     if encoded.len() - 1 + project_field.len() <= SNAPSHOT_BODY_LIMIT {
         encoded.pop(); // Closing object brace.
         encoded.push_str(project_field);
+    }
+    // Close identities are optional and cannot displace any advertised metadata.
+    if body["closePaneEnabled"] == true
+        && let Workspace::Ready(session) = workspace
+        && session
+            .panes
+            .iter()
+            .any(|pane| matches!(pane.mode, Some(PaneMode::Pi(_))))
+    {
+        let mut sent: Value = serde_json::from_str(&encoded).expect("encoded snapshot JSON");
+        if let Some(entries) = sent["workspace"]["session"]["panes"].as_array_mut() {
+            let mut remaining = SNAPSHOT_BODY_LIMIT - encoded.len();
+            for (entry, pane) in entries.iter_mut().zip(&session.panes) {
+                if entry["mode"] == "pi"
+                    && let Some(PaneMode::Pi(instance)) = &pane.mode
+                {
+                    // Verified identities contain only lowercase hex digits; no escaping.
+                    let added = ",\"piInstanceId\":\"\"".len() + instance.len();
+                    if added > remaining {
+                        break;
+                    }
+                    entry["piInstanceId"] = json!(instance);
+                    remaining -= added;
+                }
+            }
+            if remaining < SNAPSHOT_BODY_LIMIT - encoded.len() {
+                encoded = sent.to_string();
+            }
+        }
     }
     encoded
 }
@@ -480,14 +509,23 @@ struct PaneRequest {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct CloseWindowRequest {
+struct ClosePaneRequest {
     session_id: String,
     generation: String,
     window_id: String,
     pane_id: String,
     bridge_revision: String,
+    mode: ClosePaneMode,
     #[serde(default, deserialize_with = "present_string")]
     instance_id: Option<String>,
+    closes_window: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ClosePaneMode {
+    Pi,
+    Terminal,
 }
 
 #[derive(Deserialize)]
@@ -651,13 +689,13 @@ async fn open_shell(State(state): State<Arc<BridgeState>>, request: Request) -> 
     }
 }
 
-async fn close_window(State(state): State<Arc<BridgeState>>, request: Request) -> StatusCode {
-    if !state.capabilities.close_window {
+async fn close_pane(State(state): State<Arc<BridgeState>>, request: Request) -> StatusCode {
+    if !state.capabilities.close_pane {
         return StatusCode::FORBIDDEN;
     }
     let result = async {
         let body = read_json_body(request, TARGET_BODY_LIMIT).await?;
-        let request: CloseWindowRequest = parse_object(&body).ok_or(StatusCode::BAD_REQUEST)?;
+        let request: ClosePaneRequest = parse_object(&body).ok_or(StatusCode::BAD_REQUEST)?;
         let target = pane_target(
             &request.session_id,
             &request.generation,
@@ -665,18 +703,22 @@ async fn close_window(State(state): State<Arc<BridgeState>>, request: Request) -
             &request.pane_id,
         )
         .ok_or(StatusCode::BAD_REQUEST)?;
-        let instance = match request.instance_id.as_deref() {
-            Some(id) => Some(PiInstanceId::new(id).ok_or(StatusCode::BAD_REQUEST)?),
-            None => None,
+        let mode = match (request.mode, request.instance_id.as_deref()) {
+            (ClosePaneMode::Pi, Some(id)) => {
+                CloseMode::Pi(PiInstanceId::new(id).ok_or(StatusCode::BAD_REQUEST)?)
+            }
+            (ClosePaneMode::Terminal, None) => CloseMode::Terminal,
+            _ => return Err(StatusCode::BAD_REQUEST),
         };
         if request.bridge_revision != state.snapshot.revision {
             return Err(StatusCode::CONFLICT);
         }
         state
             .tmux
-            .close_window(target, instance)
+            .close_pane(target, mode, request.closes_window)
             .await
             .map_err(|error| match error {
+                CloseError::WouldEndSession => StatusCode::UNPROCESSABLE_ENTITY,
                 CloseError::Conflict => StatusCode::CONFLICT,
                 CloseError::Uncertain => StatusCode::SERVICE_UNAVAILABLE,
             })
@@ -1561,7 +1603,7 @@ mod tests {
                     working_directory: None,
                     activity: None,
                     unread: false,
-                    mode: Some(PaneMode::Pi),
+                    mode: Some(PaneMode::Pi(INSTANCE.into())),
                     topic: None,
                 }],
             })
@@ -1588,27 +1630,107 @@ mod tests {
         assert_eq!(encode_snapshot(&snapshot, &enabled, &full), baseline);
     }
 
+    #[test]
+    fn close_identity_does_not_displace_snapshot_metadata() {
+        use crate::features::workspace::{Pane, Session};
+
+        let snapshot = Snapshot {
+            revision: INSTANCE.into(),
+        };
+        let capabilities = Capabilities {
+            close_pane: true,
+            ..Capabilities::default()
+        };
+        let workspace = |path| {
+            Workspace::Ready(Session {
+                target: Target {
+                    session_id: 0,
+                    server_pid: 1,
+                    server_start: 2,
+                },
+                name: "work".into(),
+                panes: vec![
+                    Pane {
+                        window_id: "@0".into(),
+                        pane_id: "%0".into(),
+                        name: None,
+                        eligible: true,
+                        folder: None,
+                        working_directory: None,
+                        activity: None,
+                        unread: false,
+                        mode: Some(PaneMode::Pi(INSTANCE.into())),
+                        topic: Some("topic".into()),
+                    },
+                    Pane {
+                        window_id: "@0".into(),
+                        pane_id: "%1".into(),
+                        name: None,
+                        eligible: true,
+                        folder: None,
+                        working_directory: Some(path),
+                        activity: None,
+                        unread: false,
+                        mode: Some(PaneMode::Terminal),
+                        topic: None,
+                    },
+                ],
+            })
+        };
+        let small = encode_snapshot(&snapshot, &capabilities, &workspace("/".into()));
+        let mut baseline: Value = serde_json::from_str(&small).unwrap();
+        let rows = "/workspace/session/panes";
+        let pi = &mut baseline.pointer_mut(rows).unwrap()[0];
+        assert_eq!(
+            pi.as_object_mut().unwrap().remove("piInstanceId"),
+            Some(json!(INSTANCE))
+        );
+
+        let full_path = format!(
+            "/{}",
+            "p".repeat(SNAPSHOT_BODY_LIMIT - baseline.to_string().len())
+        );
+        baseline.pointer_mut(rows).unwrap()[1]["workingDirectory"] = json!(full_path);
+        let full = encode_snapshot(&snapshot, &capabilities, &workspace(full_path));
+        assert_eq!(full.len(), SNAPSHOT_BODY_LIMIT);
+        assert_eq!(serde_json::from_str::<Value>(&full).unwrap(), baseline);
+    }
+
     #[tokio::test]
-    async fn close_window_requires_opt_in_and_current_strict_target() {
-        let identity = format!(r#"{{{IDENTITY},"bridgeRevision":"old"}}"#);
-        let null_instance =
-            format!(r#"{{{IDENTITY},"bridgeRevision":"{INSTANCE}","instanceId":null}}"#);
-        for (close_window, body, expected) in [
-            (false, identity.as_str(), StatusCode::FORBIDDEN),
-            (true, identity.as_str(), StatusCode::CONFLICT),
+    async fn close_pane_requires_opt_in_and_current_strict_target() {
+        let terminal = format!(
+            r#"{{{IDENTITY},"bridgeRevision":"old","mode":"terminal","closesWindow":false}}"#
+        );
+        let pi = format!(
+            r#"{{{IDENTITY},"bridgeRevision":"old","mode":"pi","instanceId":"{INSTANCE}","closesWindow":true}}"#
+        );
+        let null_instance = pi.replace(&format!(r#""{INSTANCE}""#), "null");
+        let terminal_instance = pi.replace(r#""pi""#, r#""terminal""#);
+        let missing_instance = pi.replace(&format!(r#","instanceId":"{INSTANCE}""#), "");
+        let missing_shape = terminal.replace(r#","closesWindow":false"#, "");
+        let unknown_mode = terminal.replace(r#""terminal""#, r#""shell""#);
+        let tmp = tempfile::tempdir().unwrap();
+        for (close_pane, body, expected) in [
+            (false, terminal.as_str(), StatusCode::FORBIDDEN),
+            (true, terminal.as_str(), StatusCode::CONFLICT),
+            (true, pi.as_str(), StatusCode::CONFLICT),
             (true, null_instance.as_str(), StatusCode::BAD_REQUEST),
+            (true, terminal_instance.as_str(), StatusCode::BAD_REQUEST),
+            (true, missing_instance.as_str(), StatusCode::BAD_REQUEST),
+            (true, missing_shape.as_str(), StatusCode::BAD_REQUEST),
+            (true, unknown_mode.as_str(), StatusCode::BAD_REQUEST),
         ] {
             let mut app = router(BridgeState::new(
                 Snapshot {
                     revision: INSTANCE.into(),
                 },
-                Tmux::new(None),
+                Tmux::new(Some(tmp.path().join("socket"))),
                 Capabilities {
-                    close_window,
+                    close_pane,
                     ..Capabilities::default()
                 },
             ));
-            let request = command_post(CLOSE_WINDOW_PATH, body, "application/json");
+            let request = command_post(CLOSE_PANE_PATH, body, "application/json");
             assert_eq!(app.call(request).await.unwrap().status(), expected);
         }
     }

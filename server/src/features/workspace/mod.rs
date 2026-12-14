@@ -48,10 +48,9 @@ pub(crate) struct Pane {
     pub topic: Option<String>,
 }
 
-#[derive(Clone, Copy)]
 pub(crate) enum PaneMode {
     Terminal,
-    Pi,
+    Pi(String),
 }
 
 #[derive(Clone, Copy)]
@@ -132,7 +131,13 @@ pub(crate) enum ReadError {
     CaptureFailed,
 }
 
+pub(crate) enum CloseMode<'a> {
+    Terminal,
+    Pi(PiInstanceId<'a>),
+}
+
 pub(crate) enum CloseError {
+    WouldEndSession,
     Conflict,
     Uncertain,
 }

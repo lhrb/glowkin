@@ -27,6 +27,8 @@ const LIST_PROJECT_FOLDERS: &str = "/v1/workspace/list-project-folders";
 const OPEN_PROJECT: &str = "/v1/workspace/open-project";
 const ENABLE_OPEN_PROJECT: &str = "--enable-open-project";
 const OPEN_SHELL: &str = "/v1/workspace/open-shell";
+const CLOSE_PANE: &str = "/v1/workspace/close-pane";
+const ENABLE_CLOSE_PANE: &str = "--enable-close-pane";
 const READ_PANE: &str = "/v1/workspace/read-pane";
 const SEND_INPUT: &str = "/v1/workspace/send-input";
 const READ_PI_CHAT: &str = "/v1/workspace/read-pi-chat";
@@ -36,6 +38,199 @@ const SEND_PI_DRAFT: &str = "/v1/workspace/send-pi-draft";
 const ENABLE_PANE_INPUT: &str = "--enable-pane-input";
 const ENABLE_TERMINAL_INPUT: &str = "--enable-terminal-input";
 const TIMEOUT: Duration = Duration::from_secs(5);
+
+#[test]
+fn close_pane_rechecks_layout_and_preserves_a_session() {
+    let tmux = Tmux::new();
+    let sibling = tmux.start_named_pane(
+        "sibling",
+        &["new-session", "-ds", "work", "-n", "main", "/bin/sleep 300"],
+    );
+    let split = tmux.start_named_pane(
+        "split",
+        &["split-window", "-dt", &sibling, "/bin/sleep 300"],
+    );
+    tmux.new_window_at("other", &tmux.dir);
+    let bridge = Bridge::start_with_input_args(&tmux, &[ENABLE_CLOSE_PANE]);
+    let snapshot = bridge.snapshot();
+    assert_eq!(snapshot["closePaneEnabled"], true);
+    assert!(snapshot.get("closeWindowEnabled").is_none());
+    let target_for = |name| close_target(&snapshot, name);
+    let mut target = target_for("split");
+    let disabled = Bridge::start(&tmux);
+    assert!(disabled.snapshot().get("closePaneEnabled").is_none());
+    assert_eq!(disabled.post_json(CLOSE_PANE, &target).0, 403);
+    assert_eq!(
+        bridge.post_json("/v1/workspace/close-window", &target).0,
+        404
+    );
+
+    let before = tmux.panes();
+    target["closesWindow"] = json!(true);
+    assert_eq!(bridge.post_json(CLOSE_PANE, &target).0, 409);
+    target["closesWindow"] = json!(false);
+    let mut stale = target.clone();
+    stale["windowId"] = target_for("other")["windowId"].clone();
+    assert_eq!(bridge.post_json(CLOSE_PANE, &stale).0, 409);
+    stale = target.clone();
+    stale["bridgeRevision"] = disabled.snapshot()["revision"].clone();
+    assert_eq!(bridge.post_json(CLOSE_PANE, &stale).0, 409);
+    assert_eq!(tmux.panes(), before);
+
+    let (status, headers, body) = bridge.post_json(CLOSE_PANE, &target);
+    assert_eq!((status, body.as_str()), (204, ""));
+    assert!(headers.contains("cache-control: no-store\r\n"));
+    assert_eq!(tmux.windows().len(), 2);
+    let after = tmux.panes();
+    assert!(after.contains(&format!(":{sibling} pid=")));
+    assert!(!after.contains(&format!(":{split} pid=")));
+    assert_eq!(bridge.post_json(CLOSE_PANE, &target).0, 409);
+
+    // The sibling was a split at list time, but is now its window's last pane.
+    let mut target = target_for("sibling");
+    assert_eq!(target["closesWindow"], false);
+    assert_eq!(bridge.post_json(CLOSE_PANE, &target).0, 409);
+    assert_eq!(tmux.panes(), after);
+    target["closesWindow"] = json!(true);
+    assert_eq!(bridge.post_json(CLOSE_PANE, &target).0, 204);
+    assert_eq!(tmux.windows().len(), 1);
+
+    let other = target_for("other");
+    let other_pane = other["paneId"].as_str().unwrap();
+    // Adding and then removing a sibling makes a previously safe shape final.
+    let extra = tmux.start_named_pane(
+        "extra",
+        &["split-window", "-dt", other_pane, "/bin/sleep 300"],
+    );
+    let mut target = close_target(&bridge.snapshot(), "other");
+    assert_eq!(target["closesWindow"], false);
+    tmux.run(&["kill-pane", "-t", &extra]);
+    let before = tmux.panes();
+    assert_eq!(bridge.post_json(CLOSE_PANE, &target).0, 422);
+    target["closesWindow"] = json!(true);
+    assert_eq!(bridge.post_json(CLOSE_PANE, &target).0, 422);
+    assert_eq!(tmux.panes(), before);
+
+    let window = target["windowId"].as_str().unwrap();
+    tmux.run(&["link-window", "-s", window, "-t", "work:7"]);
+    let before = tmux.panes();
+    assert_eq!(bridge.post_json(CLOSE_PANE, &target).0, 422);
+    assert_eq!(tmux.panes(), before);
+}
+
+#[test]
+fn close_pane_refuses_hooks_that_could_close_the_session() {
+    let tmux = Tmux::new();
+    let sibling =
+        tmux.start_named_pane("sibling", &["new-session", "-ds", "work", "/bin/sleep 300"]);
+    tmux.start_named_pane(
+        "split",
+        &["split-window", "-dt", &sibling, "/bin/sleep 300"],
+    );
+    let bridge = Bridge::start_with_input_args(&tmux, &[ENABLE_CLOSE_PANE]);
+    let target = close_target(&bridge.snapshot(), "split");
+    let before = tmux.panes();
+    for (scope, hook) in [
+        ("-g", "after-kill-pane[77]"),
+        ("-w", "window-layout-changed[83]"),
+    ] {
+        let pane = target["paneId"].as_str().unwrap();
+        tmux.run(&["set-hook", scope, "-t", pane, hook, "kill-session -t work"]);
+        assert_eq!(bridge.post_json(CLOSE_PANE, &target).0, 409, "{hook}");
+        assert_eq!(tmux.panes(), before);
+        tmux.run(&["set-hook", "-u", scope, "-t", pane, hook]);
+    }
+    assert_eq!(bridge.post_json(CLOSE_PANE, &target).0, 204);
+    assert_eq!(panes(&bridge.workspace()).len(), 1);
+}
+
+#[test]
+fn close_pane_advertises_only_verified_pi_instances_and_rechecks_mode() {
+    let tmux = Tmux::new();
+    let sibling =
+        tmux.start_named_pane("sibling", &["new-session", "-ds", "work", "/bin/sleep 300"]);
+    let pane = tmux.start_named_pane("pi", &["split-window", "-dt", &sibling, "/bin/sleep 300"]);
+    let bridge = Bridge::start_with_input_args(&tmux, &[ENABLE_CLOSE_PANE]);
+    let disabled = Bridge::start(&tmux);
+    let terminal = close_target(&bridge.snapshot(), "pi");
+    let instance = uuid::Uuid::new_v4().simple().to_string();
+    let marker = |scope, target, value| {
+        tmux.run(&["set-option", scope, "-t", target, "@glowkin-chat", value]);
+    };
+    let window = terminal["windowId"].as_str().unwrap();
+    let active = format!("active:{instance}");
+    marker("-w", window, &active);
+    let pending = bridge.snapshot();
+    let row = pane_named(&pending["workspace"], "pi");
+    assert!(row.get("mode").is_none());
+    assert!(row.get("piInstanceId").is_none());
+    let before = tmux.panes();
+    assert_eq!(bridge.post_json(CLOSE_PANE, &terminal).0, 409);
+    let mut forged = terminal.clone();
+    forged["mode"] = json!("pi");
+    forged["instanceId"] = json!(instance);
+    assert_eq!(bridge.post_json(CLOSE_PANE, &forged).0, 409);
+
+    marker("-p", &pane, &active);
+    let pending = bridge.snapshot();
+    let row = pane_named(&pending["workspace"], "pi");
+    assert!(row.get("mode").is_none());
+    assert!(row.get("piInstanceId").is_none());
+    let socket = PiSocket::bind(&instance);
+    let verified = |bridge: &Bridge| {
+        thread::scope(|scope| {
+            let pi = scope.spawn(|| {
+                socket.reply_once(Some(json!({
+                    "status":"ok", "instanceId":instance, "draftRevision":"d".repeat(32),
+                    "draft":null, "activity":"idle", "queued":false, "subagents":null, "messages":[]
+                })))
+            });
+            let snapshot = bridge.snapshot();
+            let request = pi.join().unwrap();
+            assert_eq!(request["op"], "read");
+            assert_eq!(request["paneId"], pane);
+            snapshot
+        })
+    };
+    let snapshot = verified(&disabled);
+    let row = pane_named(&snapshot["workspace"], "pi");
+    assert_eq!(row["mode"], "pi");
+    assert!(row.get("piInstanceId").is_none());
+    let snapshot = verified(&bridge);
+    let row = pane_named(&snapshot["workspace"], "pi");
+    assert_eq!(row["mode"], "pi");
+    assert_eq!(row["piInstanceId"], instance);
+    let pi = close_target(&snapshot, "pi");
+    let replacement = format!("active:{}", uuid::Uuid::new_v4().simple());
+    marker("-p", &pane, &replacement);
+    assert_eq!(bridge.post_json(CLOSE_PANE, &pi).0, 409);
+    assert_eq!(bridge.post_json(CLOSE_PANE, &terminal).0, 409);
+    marker("-p", &pane, "unknown:marker");
+    assert_eq!(bridge.post_json(CLOSE_PANE, &terminal).0, 409);
+    assert_eq!(tmux.panes(), before);
+    marker("-p", &pane, &active);
+    assert_eq!(bridge.post_json(CLOSE_PANE, &pi).0, 204);
+    assert_eq!(panes(&bridge.workspace()).len(), 1);
+}
+
+fn close_target(snapshot: &Value, name: &str) -> Value {
+    let workspace = &snapshot["workspace"];
+    let row = pane_named(workspace, name);
+    let mut target = target_for_pane(workspace, row);
+    target["bridgeRevision"] = snapshot["revision"].clone();
+    target["mode"] = row["mode"].clone();
+    target["closesWindow"] = json!(
+        panes(workspace)
+            .iter()
+            .filter(|p| p["windowId"] == row["windowId"])
+            .count()
+            == 1
+    );
+    if let Some(instance) = row.get("piInstanceId") {
+        target["instanceId"] = instance.clone();
+    }
+    target
+}
 
 #[test]
 fn start_agent_is_opt_in_and_launches_plain_pi_detached_in_the_exact_anchor_folder() {
@@ -3125,10 +3320,14 @@ impl Bridge {
         }
     }
 
-    fn workspace(&self) -> Value {
+    fn snapshot(&self) -> Value {
         let (status, body) = self.request("GET", SNAPSHOT, "", "");
         assert_eq!(status, 200, "{body}");
-        let snapshot: Value = serde_json::from_str(&body).unwrap();
+        serde_json::from_str(&body).unwrap()
+    }
+
+    fn workspace(&self) -> Value {
+        let snapshot = self.snapshot();
         assert!(
             snapshot["workspace"].is_object(),
             "GET snapshot lacks a workspace object: {snapshot}"

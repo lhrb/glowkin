@@ -302,6 +302,24 @@ internal class HttpSnapshotTransport @Inject constructor(private val http: Bridg
         }
     }
 
+    fun closePane(target: ClosePaneTarget): ChangeOutcome {
+        if (target.impact == ClosePaneImpact.FINAL_PANE) return ChangeOutcome.LAST_PANE
+        val pane = target.pane
+        val request = ClosePaneRequest(
+            pane.session.id, pane.session.generation, pane.windowId, pane.paneId, target.bridgeRevision,
+            mode = if (target.instanceId == null) "terminal" else "pi",
+            closesWindow = target.impact == ClosePaneImpact.WINDOW,
+            instanceId = target.instanceId,
+        )
+        return when (mutate { api.closePane(target.endpoint.workspaceUrl("close-pane"), request) }?.code()) {
+            204 -> ChangeOutcome.APPLIED
+            400, 403 -> ChangeOutcome.REJECTED
+            409 -> ChangeOutcome.TARGET_UNAVAILABLE
+            422 -> ChangeOutcome.LAST_PANE
+            else -> ChangeOutcome.UNCERTAIN
+        }
+    }
+
     private fun mutate(request: suspend () -> Response<Unit>): Response<Unit>? = try {
         runBlocking { request().discardError() }
     } catch (_: IOException) {

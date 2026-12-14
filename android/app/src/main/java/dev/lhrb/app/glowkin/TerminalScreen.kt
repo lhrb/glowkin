@@ -117,7 +117,7 @@ internal fun TerminalScreen(
             }
             val sendFeedback = when (pane.sendOutcome) {
                 ChangeOutcome.UNCERTAIN -> "Delivery uncertain. Check the terminal before sending again."
-                ChangeOutcome.REJECTED -> "Input rejected by the bridge."
+                ChangeOutcome.REJECTED, ChangeOutcome.LAST_PANE -> "Input rejected by the bridge."
                 ChangeOutcome.TARGET_UNAVAILABLE -> "Input not sent. This terminal is unavailable or no longer accepts input."
                 ChangeOutcome.NOT_CONNECTED -> "Input not sent. Bridge disconnected."
                 ChangeOutcome.RECONCILIATION_REQUIRED -> "Input not sent. The bridge is busy."

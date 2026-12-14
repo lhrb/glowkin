@@ -65,7 +65,7 @@ internal enum class WireShape {
     }
 }
 
-private val SnapshotFields = setOf("protocolVersion", "revision", "workspace", "paneInputEnabled", "startAgentEnabled", "terminalInputEnabled", "openProjectEnabled")
+private val SnapshotFields = setOf("protocolVersion", "revision", "workspace", "paneInputEnabled", "startAgentEnabled", "terminalInputEnabled", "openProjectEnabled", "closePaneEnabled")
 private val SubagentNonNullFields = setOf("task", "toolUses", "stopReason", "turnsUsed", "turnLimit", "waitingForAnswer")
 private val JsonToken = Pattern.compile(
     """\G[ \r\n\t]*(("(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*+")(?:[ \r\n\t]*(:))?|[{}\[\],]|(?:true|false|null|-?(?:0|[1-9][0-9]*+)(?:\.[0-9]++)?(?:[eE][+-]?[0-9]++)?)(?=[\],} \r\n\t]|\z))""",

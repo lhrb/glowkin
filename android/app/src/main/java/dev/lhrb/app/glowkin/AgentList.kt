@@ -59,6 +59,8 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import dev.lhrb.app.glowkin.features.connection.domain.ChangeOutcome
+import dev.lhrb.app.glowkin.features.connection.domain.ClosePaneTarget
+import dev.lhrb.app.glowkin.features.connection.domain.closePaneTarget
 import dev.lhrb.app.glowkin.features.connection.domain.ConnectionState
 import dev.lhrb.app.glowkin.features.connection.domain.PaneActivity
 import dev.lhrb.app.glowkin.features.connection.domain.PaneTarget
@@ -123,6 +125,7 @@ internal fun AgentList(
     modifier: Modifier = Modifier,
     initialTab: AgentListTab = AgentListTab.AGENTS,
     onOpenProject: (() -> Unit)? = null,
+    onClosePane: ((ClosePaneTarget) -> Unit)? = null,
 ) {
     var tab by rememberSaveable { mutableStateOf(initialTab) }
     val terminalListState = rememberLazyListState()
@@ -133,8 +136,27 @@ internal fun AgentList(
     val rowKey: ((WorkspacePane) -> String)? = remember(panes) {
         if (panes.distinctBy { it.rowKey }.size == panes.size) ({ it.rowKey }) else null
     }
+    var confirmation by remember { mutableStateOf<ClosePaneConfirmation?>(null) }
     val paneRow: @Composable (WorkspacePane) -> Unit = { pane ->
-        AgentPaneRow(pane, state, onSelectPane)
+        val closeTarget = onClosePane?.let { state.closePaneTarget(pane) }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            AgentPaneRow(pane, state, onSelectPane, Modifier.weight(1f))
+            if (closeTarget != null) {
+                val label = pane.displayName
+                ClosePaneRowActions(label, closeTarget, mutating) {
+                    confirmation = ClosePaneConfirmation(closeTarget, label)
+                }
+            }
+        }
+    }
+    confirmation?.let { shown ->
+        ClosePaneDialog(shown, mutating || state.stale || state.needsReconciliation,
+            onDismiss = { confirmation = null },
+            onConfirm = {
+                confirmation = null
+                onClosePane?.invoke(shown.target)
+            },
+        )
     }
     val showTerminals = tab == AgentListTab.TERMINALS
     val visibleSections = sections.filter { it.terminal == showTerminals }
@@ -203,6 +225,7 @@ private fun AgentListNotice(
             )
             actionError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             state.uncertainMessage?.let { Text(it) }
+            ClosePaneNotice(state)
             when (state.startAgentOutcome) {
                 ChangeOutcome.APPLIED -> Text("Agent launch requested.")
                 ChangeOutcome.TARGET_UNAVAILABLE -> Text("Could not start an agent. Check the project and Pi on the PC.")
@@ -306,6 +329,7 @@ private fun AgentPaneRow(
     pane: WorkspacePane,
     state: ConnectionState,
     onSelectPane: (PaneTarget) -> Unit,
+    modifier: Modifier,
 ) {
     val terminal = pane.mode == PaneMode.TERMINAL
     val target = if (terminal) state.paneTarget(pane) else state.chatTarget(pane)
@@ -341,7 +365,7 @@ private fun AgentPaneRow(
         if (!working && description != null) stateDescription = description
     }
     Row(
-        Modifier.fillMaxWidth().then(action).then(rowSemantics)
+        modifier.then(action).then(rowSemantics)
             .heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -372,7 +396,7 @@ private fun AgentPaneRow(
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             if (terminal) {
                 Text(
-                    pane.workingDirectory ?: "Terminal",
+                    pane.displayName,
                     style = MaterialTheme.typography.titleMedium,
                     fontFamily = PlexMono,
                 )
@@ -388,7 +412,7 @@ private fun AgentPaneRow(
                     .copy(color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text(
                     text = buildAnnotatedString {
-                        append(pane.name ?: "Agent")
+                        append(pane.displayName)
                         if (working) withStyle(statusStyle) { append("  ·\u00A0${PaneIndicator.WORKING.description}") }
                     },
                     style = MaterialTheme.typography.titleMedium,
@@ -413,6 +437,25 @@ private fun AgentPaneRow(
             }
         }
         AgentPaneIndicator(indicator)
+    }
+}
+
+private val WorkspacePane.displayName: String
+    get() = if (mode == PaneMode.TERMINAL) workingDirectory ?: "Terminal" else name ?: "Agent"
+
+@Composable
+private fun ClosePaneRowActions(label: String, target: ClosePaneTarget, busy: Boolean, onRequest: () -> Unit) {
+    var expanded by remember(target) { mutableStateOf(false) }
+    Box {
+        IconButton(onClick = { expanded = true }, enabled = !busy, modifier = Modifier.size(48.dp)) {
+            Icon(painterResource(R.drawable.ic_more_vert), contentDescription = "Pane actions for $label")
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            ClosePaneMenuItem(target, busy) {
+                expanded = false
+                onRequest()
+            }
+        }
     }
 }
 

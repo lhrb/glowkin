@@ -84,13 +84,13 @@ class AgentListTest {
         server.split = true
         click("Refresh")
         awaitWindow("Moss")
+        compose.onNodeWithContentDescription("Pane actions for Moss").assertDoesNotExist()
         compose.onNodeWithText("Fern").assertHasNoClickAction()
 
         click("Moss")
         awaitWindow("Exact sibling chat")
         compose.onNodeWithContentDescription("Conversation actions").performClick()
         compose.onNodeWithText("Connection").assertIsDisplayed()
-        compose.onNodeWithText("Close window…").assertDoesNotExist()
         compose.onNodeWithText("Close pane…").assertDoesNotExist()
         pressBack()
         compose.onNodeWithContentDescription("Back to agents").performClick()
@@ -274,7 +274,8 @@ class AgentListTest {
                                     longList && json.targets(25) -> "Exact work chat"
                                     else -> error("Unexpected chat target: $json")
                                 }
-                                "200 OK" to """{"instanceId":"pi","draftRevision":"d","draft":null,
+                                val instance = if (text == "Exact sibling chat") "a".repeat(32) else "pi"
+                                "200 OK" to """{"instanceId":"$instance","draftRevision":"d","draft":null,
                                     "messages":[{"id":"m","role":"assistant","text":"$text"}],
                                     "subagents":null,"activity":"idle","queued":false,"inputEnabled":false}"""
                             }
@@ -312,7 +313,7 @@ class AgentListTest {
                 val movingKey = if (moved) secondKey else "opaque"
                 val activityField = editorActivity?.let { ",\"activity\":\"$it\"" }.orEmpty()
                 val siblings = if (split) """
-                    {"windowId":"@0","name":"Moss","paneId":"%4","folder":{"key":"opaque","name":"work"}},
+                    {"windowId":"@0","name":"Moss","paneId":"%4","mode":"pi","piInstanceId":"${"a".repeat(32)}","folder":{"key":"opaque","name":"work"}},
                     {"windowId":"@0","name":"Fern","paneId":"%5","folder":{"key":"opaque","name":"work"},"eligible":false},
                 """ else ""
                 return """{"protocolVersion":1,"revision":"bridge","workspace":{"status":"ready",

@@ -9,6 +9,7 @@ data class Snapshot(
     val startAgentEnabled: Boolean = false,
     val terminalInputEnabled: Boolean = false,
     val openProjectEnabled: Boolean = false,
+    val closePaneEnabled: Boolean = false,
 )
 
 sealed interface Workspace {
@@ -49,6 +50,7 @@ data class WorkspacePane(
     val topic: String? = null,
     val eligible: Boolean = true,
     val workingDirectory: String? = null,
+    val piInstanceId: String? = null,
 )
 enum class PaneMode { UNKNOWN, TERMINAL, PI }
 enum class PaneActivity { BUSY, IDLE, DONE, NEEDS_INPUT, PERMISSION }
@@ -58,7 +60,7 @@ data class PaneTarget(val session: SessionTarget, val windowId: String, val pane
 enum class ConnectionStatus { DISCONNECTED, CONNECTING, CONNECTED }
 enum class ConnectionError { UNREACHABLE, PROTOCOL }
 class ConnectionFailure(val error: ConnectionError) : Exception(error.name)
-enum class ChangeOutcome { APPLIED, TARGET_UNAVAILABLE, REJECTED, UNCERTAIN, RECONCILIATION_REQUIRED, NOT_CONNECTED }
+enum class ChangeOutcome { APPLIED, TARGET_UNAVAILABLE, REJECTED, LAST_PANE, UNCERTAIN, RECONCILIATION_REQUIRED, NOT_CONNECTED }
 
 data class ConnectionState(
     val endpoint: Endpoint? = null,
@@ -69,6 +71,7 @@ data class ConnectionState(
     val needsReconciliation: Boolean = false,
     val changeOutcome: ChangeOutcome? = null,
     val startAgentOutcome: ChangeOutcome? = null,
+    val closePaneResult: ClosePaneResult? = null,
 ) {
     fun paneTarget(pane: WorkspacePane): PaneTarget? {
         val workspace = snapshot?.workspace as? Workspace.Ready ?: return null
@@ -163,19 +166,35 @@ class ConnectionUseCase(private val store: EndpointStorePort, private val transp
     internal fun openProject(target: ProjectTarget, send: () -> ChangeOutcome): ChangeOutcome =
         attemptChange(startAgent = true) { current -> send.takeIf { target.isAvailable(current) } }
 
+    fun closePane(target: ClosePaneTarget, send: (ClosePaneTarget) -> ChangeOutcome): ChangeOutcome =
+        attemptChange(closePane = target) { current ->
+            val row = current.readablePane(target.pane)
+            if (row != null && current.closePaneTarget(row) == target) {
+                { if (target.impact == ClosePaneImpact.FINAL_PANE) ChangeOutcome.LAST_PANE else send(target) }
+            } else null
+        }
+
     /** Never retain the callback: only a fresh explicit edit may retry after reconciliation. */
     fun attemptChange(send: () -> ChangeOutcome): ChangeOutcome = attemptChange(startAgent = false) { send }
 
     private fun attemptChange(
-        startAgent: Boolean,
+        startAgent: Boolean = false,
+        closePane: ClosePaneTarget? = null,
         prepare: (ConnectionState) -> (() -> ChangeOutcome)?,
     ): ChangeOutcome {
+        fun blocked(outcome: ChangeOutcome): ChangeOutcome {
+            if (closePane != null && state.endpoint == closePane.endpoint &&
+                !(state.needsReconciliation && state.closePaneResult?.outcome == ChangeOutcome.UNCERTAIN)) {
+                state = state.copy(closePaneResult = ClosePaneResult(closePane, outcome))
+            }
+            return outcome
+        }
         val (token, send) = synchronized(lock) {
-            if (state.needsReconciliation || changeInFlight) return ChangeOutcome.RECONCILIATION_REQUIRED
-            if (state.status != ConnectionStatus.CONNECTED) return ChangeOutcome.NOT_CONNECTED
+            if (state.needsReconciliation || changeInFlight) return blocked(ChangeOutcome.RECONCILIATION_REQUIRED)
+            if (state.status != ConnectionStatus.CONNECTED) return blocked(ChangeOutcome.NOT_CONNECTED)
             val request = prepare(state) ?: run {
                 if (startAgent) state = state.copy(startAgentOutcome = ChangeOutcome.TARGET_UNAVAILABLE)
-                return ChangeOutcome.TARGET_UNAVAILABLE
+                return blocked(ChangeOutcome.TARGET_UNAVAILABLE)
             }
             changeInFlight = true
             endpointGeneration to request
@@ -188,14 +207,21 @@ class ConnectionUseCase(private val store: EndpointStorePort, private val transp
             synchronized(lock) {
                 if (endpointGeneration == token) {
                     changeInFlight = false
-                    val updated = if (startAgent) state.copy(startAgentOutcome = outcome) else state
-                    state = if (outcome == ChangeOutcome.UNCERTAIN) {
-                        // Reads begun before delivery completed cannot reconcile an uncertain change.
-                        generation++
-                        updated.copy(needsReconciliation = true, stale = updated.snapshot != null,
-                            changeOutcome = outcome.takeIf { !startAgent })
-                    } else when (outcome) {
-                        ChangeOutcome.APPLIED, ChangeOutcome.TARGET_UNAVAILABLE, ChangeOutcome.REJECTED ->
+                    val updated = when {
+                        startAgent -> state.copy(startAgentOutcome = outcome)
+                        closePane != null -> state.copy(closePaneResult = ClosePaneResult(closePane, outcome))
+                        else -> state
+                    }
+                    state = when {
+                        outcome == ChangeOutcome.UNCERTAIN -> {
+                            // Reads begun before delivery completed cannot reconcile an uncertain change.
+                            generation++
+                            updated.copy(needsReconciliation = true, stale = updated.snapshot != null,
+                                changeOutcome = if (closePane != null) updated.changeOutcome else outcome.takeUnless { startAgent })
+                        }
+                        closePane != null -> updated
+                        outcome == ChangeOutcome.APPLIED || outcome == ChangeOutcome.TARGET_UNAVAILABLE ||
+                            outcome == ChangeOutcome.REJECTED ->
                             updated.copy(changeOutcome = null)
                         else -> state
                     }

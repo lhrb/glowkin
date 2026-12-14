@@ -136,6 +136,14 @@ internal data class PanePreview(
         return PiWorkspaceTarget(chosen.endpoint, chosen.target, chosen.revision, instance)
     }
 
+    fun chatCloseTarget(state: ConnectionState): ClosePaneTarget? {
+        val live = liveWorkspaceTarget(state) ?: return null
+        val row = state.readablePane(live.pane) ?: return null
+        return state.closePaneTarget(row)?.takeIf { it.instanceId == live.instanceId }
+    }
+
+    val chatCloseBusy: Boolean get() = draft?.pending != null || stop.pending || changes?.request == GitChangesRequest.COMMIT
+
     fun modelSettingsTarget(state: ConnectionState): PiWorkspaceTarget? =
         liveWorkspaceTarget(state)?.takeIf { chat?.snapshot?.inputEnabled == true }
 
@@ -196,6 +204,7 @@ internal class ConnectionController @Inject constructor(
     private var foreground = false
     private var wanted = true
     private var mutating = false
+    private var closingPane = false
     private var pickerBridge: PickerBridge? = null
     // A mutation reserves the idle HTTP worker before handing it any input. Reads try the same
     // reservation on the worker, so even already scheduled reads cannot jump ahead of it.
@@ -307,6 +316,40 @@ internal class ConnectionController @Inject constructor(
                     mutating = false
                     if (foreground) display(connection.state)
                 }, (readyAfter - SystemClock.elapsedRealtime()).coerceAtLeast(0L))
+            }
+        }
+    }
+
+    fun closePane(target: ClosePaneTarget, chosen: PaneSelection? = null) {
+        val connection = useCase ?: return
+        if (!foreground || !wanted || inputBusy || target.impact == ClosePaneImpact.FINAL_PANE) return
+        if (chosen != null && (selection !== chosen || chosen.sync.view.pending != null ||
+            stopRequests.view(chosen, connection.state, preview.chat, sessionActionsLocked(chosen)).pending ||
+            gitChanges?.request == GitChangesRequest.COMMIT)) return
+        val token = epoch
+        mutating = true // Reserve the mutation before queuing it behind an inventory read.
+        closingPane = true
+        display(connection.state)
+        worker.execute {
+            try {
+                if (token == epoch) {
+                    connection.closePane(target) {
+                        when {
+                            token != epoch -> ChangeOutcome.NOT_CONNECTED
+                            chosen != null && (selection !== chosen || preview.chatCloseTarget(connection.state) != target) ->
+                                ChangeOutcome.TARGET_UNAVAILABLE
+                            else -> transport.closePane(target)
+                        }
+                    }
+                    // Read only. An unconfirmed close must never be resent during reconciliation.
+                    refresh(token)
+                }
+            } finally {
+                main.post {
+                    closingPane = false
+                    mutating = false
+                    if (foreground) display(connection.state)
+                }
             }
         }
     }
@@ -634,6 +677,7 @@ internal class ConnectionController @Inject constructor(
     }
 
     fun commitGitChanges(target: PiWorkspaceTarget, shown: GitChangesSnapshot) {
+        if (closingPane) return
         val chosen = liveChangesRoute(target) ?: return
         val commit = gitChanges?.takeIf { it.target == target }?.commit(shown) ?: return
         val pending = gitChanges!!.committing()
@@ -886,7 +930,7 @@ internal class ConnectionController @Inject constructor(
 
     fun stopPiRun(chosen: PaneSelection, shown: PiStopRun) {
         val connection = useCase ?: return
-        if (!foreground || !wanted || selection !== chosen || sessionActionsLocked(chosen) ||
+        if (!foreground || !wanted || closingPane || selection !== chosen || sessionActionsLocked(chosen) ||
             preview.chat?.stoppableRun != shown) return
         val request = stopRequests.begin(chosen, connection.state, shown) ?: return
         val token = epoch
@@ -1297,7 +1341,7 @@ internal class ConnectionController @Inject constructor(
                 (state.status != ConnectionStatus.CONNECTED || (state.snapshot?.revision == target.bridgeRevision && state.canRead(target.pane)))
         }
         gitChanges = changes
-        val stop = pane.selection?.let { stopRequests.view(it, state, pane.chat, sessionActionsLocked(it)) }
+        val stop = pane.selection?.let { stopRequests.view(it, state, pane.chat, closingPane || sessionActionsLocked(it)) }
         listener?.invoke(state, error, busy || inputBusy, pane.copy(commands = commands, sending = pane.selection != null && pane.selection === sendingPane,
             sendNotice = sendNotice, requestingSession = change != null && change === newSessionRequest,
             chatReopen = change?.reopenStatus, newSessionOutcome = change?.outcome, stop = stop ?: PiStopView(), changes = changes, history = history,

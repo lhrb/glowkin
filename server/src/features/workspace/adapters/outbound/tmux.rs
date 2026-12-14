@@ -20,9 +20,9 @@ use tokio::{
 };
 
 use super::{
-    CloseError, Folder, InputError, LiteralText, OpenError, Pane, PaneActivity, PaneInput,
-    PaneInputCommand, PaneKey, PaneMode, PaneTarget, PiChatError, PiInstanceId, ReadError, Session,
-    Target, UnreadToken, Workspace, read_pi_chat,
+    CloseError, CloseMode, Folder, InputError, LiteralText, OpenError, Pane, PaneActivity,
+    PaneInput, PaneInputCommand, PaneKey, PaneMode, PaneTarget, PiChatError, PiInstanceId,
+    ReadError, Session, Target, UnreadToken, Workspace, read_pi_chat,
 };
 
 const DEADLINE: Duration = Duration::from_secs(2);
@@ -108,18 +108,18 @@ impl Tmux {
         // A slow or unreachable Pi instance must not hold up the workspace inventory.
         let mut probes = stream::iter(candidates)
             .map(|(index, target, instance)| async move {
-                let instance = PiInstanceId::new(&instance)?;
+                let expected = PiInstanceId::new(&instance)?;
                 let _slot = self.mode_slots.acquire().await.ok()?;
-                read_pi_chat(self, target, Some(instance), false, false, false, false)
+                read_pi_chat(self, target, Some(expected), false, false, false, false)
                     .await
                     .ok()?;
-                Some(index)
+                Some((index, instance))
             })
             .buffer_unordered(4);
         let _ = timeout(MODE_BUDGET, async {
-            while let Some(index) = probes.next().await {
-                if let Some(index) = index {
-                    session.panes[index].mode = Some(PaneMode::Pi);
+            while let Some(verified) = probes.next().await {
+                if let Some((index, instance)) = verified {
+                    session.panes[index].mode = Some(PaneMode::Pi(instance));
                 }
             }
         })
@@ -218,49 +218,75 @@ impl Tmux {
         }
     }
 
-    pub(crate) async fn close_window(
+    pub(crate) async fn close_pane(
         &self,
         target: PaneTarget,
-        instance: Option<PiInstanceId<'_>>,
+        mode: CloseMode<'_>,
+        closes_window: bool,
     ) -> Result<(), CloseError> {
-        let (pane, mut guard) = pane_selection(&target);
-        let window = format!("${}:@{}", target.session.session_id, target.window_id);
-        // Never kill a split window, even when the exact registered pane matches.
-        guard = format!("#{{&&:{guard},#{{==:#{{window_panes}},1}}}}");
-        // Fail closed on tmux versions without scoped option loops (before 3.8).
-        let scoped_options = "#{==:#{O/gs:#{?#{==:#{option_name},base-index},1,}},1}";
-        let close_hooks = no_close_hooks(
-            "command-error|window-unlinked|window-closed|window-unzoomed|window-layout-changed|\
-             window-resized|pane-resized|pane-focus-in|pane-focus-out|pane-mode-changed|\
-             pane-mode-exited|pane-exited|marked-pane-changed",
+        let (pane, guard) = pane_selection(&target);
+        // Missing counts must not look like a split or a surviving window.
+        let counts =
+            "#{&&:#{m/r:^[1-9][0-9]*$,#{session_windows}},#{m/r:^[1-9][0-9]*$,#{window_panes}}}";
+        let live_target = format!("#{{&&:{guard},#{{&&:#{{==:#{{pane_dead}},0}},{counts}}}}}");
+        let last_pane = "#{==:#{window_panes},1}";
+        // A session can have several links to the same window. Killing its last
+        // pane removes all those links, so another link is not enough.
+        let other_windows = format!(
+            "#{{W:#{{?#{{&&:#{{m/r:^@[0-9]+$,#{{window_id}}}},#{{!=:#{{window_id}},@{}}}}},1,}}}}",
+            target.window_id,
         );
-        let switch_hooks = no_close_hooks("session-window-changed");
-        let session_hooks =
-            no_close_hooks("session-closed|client-session-changed|client-detached|client-closed");
-        let last_window = "#{==:#{session_windows},1}";
-        for check in [
-            scoped_options.to_owned(),
-            close_hooks,
-            format!(
-                "#{{?{last_window},{session_hooks},#{{||:#{{==:#{{window_active}},0}},{switch_hooks}}}}}"
+        let final_pane = format!(
+            "#{{&&:{last_pane},#{{||:#{{==:#{{session_windows}},1}},#{{==:{other_windows},}}}}}}"
+        );
+        let shape = format!("#{{==:{last_pane},{}}}", u8::from(closes_window));
+        // Require scoped option loops so a missing expansion cannot hide hooks.
+        let scoped_options = "#{==:#{O/gs:#{?#{==:#{option_name},base-index},1,}},1}";
+        let hooks = no_close_hooks(
+            "after-kill-pane|command-error|client-active|client-closed|client-detached|\
+             client-resized|client-session-changed|marked-pane-changed|pane-exited|pane-focus-in|\
+             pane-focus-out|pane-mode-changed|pane-mode-exited|pane-prompt-closed|pane-resized|\
+             session-closed|session-window-changed|window-closed|window-layout-changed|\
+             window-pane-changed|window-renamed|window-resized|window-unlinked|window-unzoomed|\
+             window-zoomed",
+        );
+        // Match inventory: require an observed command, and accept a terminal
+        // only with no effective marker or a well-formed exited marker. Pi needs
+        // the exact pane-local active marker, never an inherited registration.
+        let mode = match mode {
+            CloseMode::Pi(instance) => format!(
+                "#{{==:#{{O/p:#{{?#{{==:#{{option_name}},@glowkin-chat}},#{{option_value}},}}}},active:{}}}",
+                instance.as_str(),
             ),
-        ] {
-            guard = format!("#{{&&:{guard},{check}}}");
-        }
-        // Never close a plain terminal or accept an inherited registration. Chat also
-        // binds to the original Pi instance, not a replacement in the same window.
-        let marker = "#{O/p:#{?#{==:#{option_name},@glowkin-chat},#{option_value},}}";
-        let registered = match instance {
-            Some(instance) => format!("#{{==:{marker},active:{}}}", instance.as_str()),
-            None => format!("#{{m/r:^active:{}$,{marker}}}", "[0-9a-f]".repeat(32)),
+            CloseMode::Terminal => format!(
+                "#{{||:#{{==:#{{@glowkin-chat}},}},#{{m/r:^exited:{}$,#{{@glowkin-chat}}}}}}",
+                "[0-9a-f]".repeat(32),
+            ),
         };
-        guard = format!("#{{&&:{guard},#{{&&:#{{==:#{{pane_dead}},0}},{registered}}}}}");
-        // The guard and fixed kill run in one queue. list-commands still works
-        // after the last window destroys the session and has no after hook.
+        let can_close = [
+            shape.as_str(),
+            scoped_options,
+            &hooks,
+            PANE_READ_ELIGIBLE,
+            "#{!=:#{pane_current_command},}",
+            &mode,
+        ]
+        .into_iter()
+        .fold("1".to_owned(), |guard, check| {
+            format!("#{{&&:{guard},{check}}}")
+        });
+        // Each format branch runs in the same tmux queue, without yielding.
+        // Verify the live target before refusing a final close, then check the
+        // expected shape and all mutation guards before killing exactly one pane.
+        let stale = "list-commands -F stale kill-pane";
         let script = format!(
-            "if-shell -F -t '{pane}' '{guard}' {{ \
-                kill-window -t '{window}'; list-commands -F closed kill-window \
-            }} {{ list-commands -F stale kill-window }}\n"
+            "if-shell -F -t '{pane}' '{live_target}' {{\n\
+                if-shell -F -t '{pane}' '{final_pane}' {{ list-commands -F final kill-pane }} {{\n\
+                    if-shell -F -t '{pane}' '{can_close}' {{\n\
+                        kill-pane -t '{pane}'; list-commands -F closed kill-pane\n\
+                    }} {{ {stale} }}\n\
+                }}\n\
+            }} {{ {stale} }}\n"
         );
         let out = self
             .run_tmux(&["source-file", "-"], Some(script.as_bytes()))
@@ -272,6 +298,7 @@ impl Tmux {
             out.stderr.as_slice(),
         ) {
             (true, b"closed\n", b"") => Ok(()),
+            (true, b"final\n", b"") => Err(CloseError::WouldEndSession),
             (true, b"stale\n", b"") => Err(CloseError::Conflict),
             (false, b"", error)
                 if no_server(&String::from_utf8_lossy(error))

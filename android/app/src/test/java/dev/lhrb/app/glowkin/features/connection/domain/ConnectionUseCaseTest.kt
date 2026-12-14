@@ -398,6 +398,70 @@ class ConnectionUseCaseTest {
         assertEquals(Snapshot("started-after-uncertainty"), connection.state.snapshot)
     }
 
+    @Test fun `close eligibility uses the full inventory and requires verified unambiguous rows`() {
+        val pi = WorkspacePane("@1", "Moss", "%1", mode = PaneMode.PI, piInstanceId = "a".repeat(32))
+        val split = WorkspacePane("@1", null, "%2", mode = PaneMode.TERMINAL, eligible = false)
+        val other = WorkspacePane("@2", null, "%3", mode = PaneMode.TERMINAL)
+        fun state(vararg panes: WorkspacePane) = ConnectionState(
+            endpoint = Endpoint.parse("pc", 8787), status = ConnectionStatus.CONNECTED,
+            snapshot = Snapshot("revision", Workspace.Ready(SessionTarget("$0", "gen"), "work", panes.toList()),
+                closePaneEnabled = true),
+        )
+        val mixed = state(pi, split, other)
+        val target = mixed.closePaneTarget(pi)!!
+        assertEquals(pi.piInstanceId, target.instanceId)
+        assertEquals(ClosePaneImpact.PANE, target.impact) // Includes an ineligible sibling on another tab.
+        assertEquals(ClosePaneImpact.WINDOW, mixed.closePaneTarget(other)?.impact)
+        assertEquals(ClosePaneImpact.FINAL_PANE, state(pi).closePaneTarget(pi)?.impact)
+        assertNull(mixed.closePaneTarget(split))
+        assertNull(mixed.copy(snapshot = mixed.snapshot?.copy(closePaneEnabled = false)).closePaneTarget(pi))
+        assertNull(mixed.copy(stale = true).closePaneTarget(pi))
+        assertNull(mixed.copy(needsReconciliation = true).closePaneTarget(pi))
+        assertNull(state(pi, pi).closePaneTarget(pi))
+        val unverified = pi.copy(piInstanceId = null)
+        assertNull(state(unverified).closePaneTarget(unverified))
+        val unknown = pi.copy(mode = PaneMode.UNKNOWN)
+        assertNull(state(unknown).closePaneTarget(unknown))
+    }
+
+    @Test fun `close revalidates the confirmed instance and layout and reconciles without resending`() {
+        val session = SessionTarget("$0", "gen")
+        val pi = WorkspacePane("@1", "Moss", "%1", mode = PaneMode.PI, piInstanceId = "a".repeat(32))
+        val terminal = WorkspacePane("@2", null, "%2", mode = PaneMode.TERMINAL)
+        fun snapshot(vararg panes: WorkspacePane) = Snapshot("revision", Workspace.Ready(session, "work", panes.toList()),
+            closePaneEnabled = true)
+        val transport = FakeTransport().apply { fetch = { snapshot(pi, terminal) } }
+        val connection = ConnectionUseCase(MemoryStore(Endpoint.parse("pc", 8787)), transport)
+        connection.connect()
+        val confirmed = connection.state.closePaneTarget(pi)!!
+        for (next in listOf(snapshot(pi.copy(piInstanceId = "b".repeat(32)), terminal),
+            snapshot(pi, terminal.copy(windowId = pi.windowId)), snapshot(pi))) {
+            transport.fetch = { next }
+            connection.poll()
+            assertEquals(ChangeOutcome.TARGET_UNAVAILABLE, connection.closePane(confirmed) { error("must not send") })
+        }
+        val finalPane = connection.state.closePaneTarget(pi)!!
+        assertEquals(ChangeOutcome.LAST_PANE, connection.closePane(finalPane) { error("must not send") })
+
+        transport.fetch = { snapshot(pi, terminal) }
+        connection.poll()
+        var sends = 0
+        assertEquals(ChangeOutcome.UNCERTAIN, connection.closePane(confirmed) {
+            assertEquals(confirmed, it)
+            sends++
+            ChangeOutcome.UNCERTAIN
+        })
+        assertEquals(ClosePaneResult(confirmed, ChangeOutcome.UNCERTAIN), connection.state.closePaneResult)
+        assertTrue(connection.state.needsReconciliation)
+        assertEquals(ChangeOutcome.RECONCILIATION_REQUIRED, connection.closePane(confirmed) { error("must not send") })
+        assertEquals(ChangeOutcome.UNCERTAIN, connection.state.closePaneResult?.outcome)
+        assertNull(connection.state.changeOutcome) // Not draft uncertainty.
+        transport.fetch = { snapshot(terminal) }
+        connection.poll()
+        assertFalse(connection.state.needsReconciliation)
+        assertEquals(1, sends)
+    }
+
     private fun assertInvalid(block: () -> Unit) {
         try {
             block()

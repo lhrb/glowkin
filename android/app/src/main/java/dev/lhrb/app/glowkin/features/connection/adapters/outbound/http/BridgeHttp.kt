@@ -122,6 +122,9 @@ internal interface BridgeApi {
     suspend fun openProject(@Url url: HttpUrl, @Body body: OpenProjectRequest): Response<Unit>
 
     @POST
+    suspend fun closePane(@Url url: HttpUrl, @Body body: ClosePaneRequest): Response<Unit>
+
+    @POST
     suspend fun acknowledgeUnread(@Url url: HttpUrl, @Body body: PaneRequest): Response<Unit>
 
     // Keep an explicit Call so the owner can cancel while reading the NDJSON body.
