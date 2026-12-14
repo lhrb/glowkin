@@ -67,6 +67,7 @@ import dev.lhrb.app.glowkin.features.connection.domain.Workspace
 import dev.lhrb.app.glowkin.features.connection.domain.WorkspacePane
 import dev.lhrb.app.glowkin.ui.theme.Phosphor
 import dev.lhrb.app.glowkin.ui.theme.PlexMono
+import dev.lhrb.app.glowkin.ui.theme.agentBodyColor
 import dev.lhrb.app.glowkin.ui.theme.terminalMetadata
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -341,12 +342,29 @@ private fun AgentPaneRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(
-            painterResource(if (terminal) R.drawable.ic_terminal else R.drawable.ic_agent_window),
-            contentDescription = null,
-            modifier = Modifier.size(24.dp),
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        if (terminal) {
+            Icon(
+                painterResource(R.drawable.ic_terminal),
+                contentDescription = null,
+                modifier = Modifier.size(24.dp),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        } else {
+            Box(Modifier.size(24.dp)) {
+                Icon(
+                    painterResource(R.drawable.ic_agent_body),
+                    contentDescription = null,
+                    modifier = Modifier.matchParentSize(),
+                    tint = agentBodyColor(pane.name),
+                )
+                Icon(
+                    painterResource(R.drawable.ic_agent_details),
+                    contentDescription = null,
+                    modifier = Modifier.matchParentSize(),
+                    tint = Color.Unspecified,
+                )
+            }
+        }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             val statusStyle = MaterialTheme.typography.bodySmall.toSpanStyle()
                 .copy(color = MaterialTheme.colorScheme.onSurfaceVariant)
