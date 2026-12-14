@@ -39,6 +39,9 @@ struct Args {
     /// Allow reachable peers to start Pi in eligible project folders.
     #[arg(long)]
     enable_start_agent: bool,
+    /// Allow reachable peers to browse ~/workspace and start Pi in its folders.
+    #[arg(long)]
+    enable_open_project: bool,
     /// Allow reachable peers to review diffs and commit in eligible Pi worktrees.
     #[arg(long)]
     enable_git_changes: bool,
@@ -91,6 +94,12 @@ async fn main() -> io::Result<()> {
             in eligible project folders."
         );
     }
+    if args.enable_open_project {
+        eprintln!(
+            "WARNING: Open project is enabled. Any reachable peer can browse ~/workspace \
+            and start Pi as the tmux user in its eligible folders."
+        );
+    }
     if args.enable_git_changes {
         eprintln!(
             "WARNING: Git changes enabled. Any reachable peer can read diffs and create local commits in eligible Pi worktrees."
@@ -114,6 +123,7 @@ async fn main() -> io::Result<()> {
                 pi_history: args.enable_pi_history,
                 pi_new_session: args.enable_pi_new_session,
                 start_agent: args.enable_start_agent,
+                open_project: args.enable_open_project,
                 git_changes: args.enable_git_changes,
                 close_window: args.enable_close_window,
             },

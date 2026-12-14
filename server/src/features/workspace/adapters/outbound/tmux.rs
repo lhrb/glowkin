@@ -4,8 +4,9 @@ use std::{
     fmt::Write,
     io,
     os::unix::ffi::OsStrExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Stdio,
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -14,6 +15,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
     sync::Semaphore,
+    task::spawn_blocking,
     time::timeout,
 };
 
@@ -40,7 +42,7 @@ const MODE_BUDGET: Duration = Duration::from_millis(400);
 
 pub(crate) struct Tmux {
     socket: Option<PathBuf>,
-    slots: Semaphore,
+    slots: Arc<Semaphore>,
     mode_slots: Semaphore,
 }
 
@@ -48,7 +50,7 @@ impl Tmux {
     pub(crate) fn new(socket: Option<PathBuf>) -> Self {
         Self {
             socket,
-            slots: Semaphore::new(4),
+            slots: Arc::new(Semaphore::new(4)),
             mode_slots: Semaphore::new(4),
         }
     }
@@ -179,10 +181,7 @@ impl Tmux {
         let id = format!("${}", target.session_id);
         let exact = format!("{id}:");
         // if-shell -F inserts the branch into the same command queue without yielding.
-        let guard = format!(
-            "#{{&&:#{{==:#{{server_sessions}},1}},#{{&&:#{{==:#{{session_id}},{id}}},#{{==:#{{pid}}-#{{start_time}},{}-{}}}}}}}",
-            target.server_pid, target.server_start,
-        );
+        let guard = session_guard(&target);
         // tmux supplies SHELL from default-shell. Use multiple argv entries so tmux
         // executes the fixed launcher directly instead of interpreting it with that shell.
         let open = format!(
@@ -285,7 +284,7 @@ impl Tmux {
     }
 
     pub(crate) async fn start_agent(&self, target: PaneTarget) -> Result<(), OpenError> {
-        let launcher = pi_launcher().ok_or(OpenError::Unavailable)?;
+        let launcher = self.find_pi_launcher().await?;
         let (pane, guard) = pane_selection(&target);
         let guard = format!("#{{&&:{guard},#{{==:#{{pane_dead}},0}}}}");
         // Read the same PC-local cwd used for folder grouping, without firing a hook.
@@ -326,14 +325,55 @@ impl Tmux {
             check.push(byte);
         }
         check.extend_from_slice(b"}}");
-        let check = quote_tmux_argument(OsStr::from_bytes(&check));
-        let sid = target.session.session_id;
-        let cwd = quote_tmux_argument(OsStr::from_bytes(&path));
+        self.launch_pi(
+            target.session,
+            &pane,
+            OsStr::from_bytes(&check),
+            Path::new(OsStr::from_bytes(&path)),
+            &launcher,
+        )
+        .await
+    }
+
+    pub(crate) async fn open_project(&self, target: Target, path: &Path) -> Result<(), OpenError> {
+        let launcher = self.find_pi_launcher().await?;
+        let session = format!("${}:", target.session_id);
+        let guard = session_guard(&target);
+        self.launch_pi(target, &session, OsStr::new(&guard), path, &launcher)
+            .await
+    }
+
+    async fn find_pi_launcher(&self) -> Result<PathBuf, OpenError> {
+        let slot = Arc::clone(&self.slots)
+            .try_acquire_owned()
+            .map_err(|_| OpenError::Uncertain)?;
+        let task = spawn_blocking(move || {
+            let _slot = slot;
+            pi_launcher()
+        });
+        timeout(DEADLINE, task)
+            .await
+            .map_err(|_| OpenError::Uncertain)?
+            .map_err(|_| OpenError::Uncertain)?
+            .ok_or(OpenError::Unavailable)
+    }
+
+    async fn launch_pi(
+        &self,
+        target: Target,
+        selection: &str,
+        guard: &OsStr,
+        path: &Path,
+        launcher: &Path,
+    ) -> Result<(), OpenError> {
+        let check = quote_tmux_argument(guard);
+        let sid = target.session_id;
+        let cwd = quote_tmux_argument(path.as_os_str());
         let launcher = quote_tmux_argument(launcher.as_os_str());
         // -c expands tmux formats and tmux can fall back if its chdir fails. Instead
         // pass cwd as literal argv and exec only after an exact physical chdir.
         let script = format!(
-            "if-shell -F -t '{pane}' {check} {{ \
+            "if-shell -F -t '{selection}' {check} {{ \
                 new-window -d -P -F opened -t '${sid}:' -c / /bin/sh -c \
                 'CDPATH= cd -P -- \"$1\" && [ \"$PWD\" = \"$1\" ] || exit 1; exec \"$2\"' glowkin {cwd} {launcher} \
             }} {{ list-commands -F stale new-window }}\n"
@@ -349,7 +389,11 @@ impl Tmux {
         ) {
             (true, b"opened\n", b"") => Ok(()),
             (true, b"stale\n", b"") => Err(OpenError::Unavailable),
-            (false, b"", error) if no_server(&String::from_utf8_lossy(error)) => {
+            (false, b"", error)
+                if no_server(&String::from_utf8_lossy(error))
+                    || error.trim_ascii_end()
+                        == format!("can't find session: ${sid}").as_bytes() =>
+            {
                 Err(OpenError::Unavailable)
             }
             _ => Err(OpenError::Uncertain),
@@ -676,6 +720,13 @@ fn pane_loop(format: &str) -> String {
 fn pane_read_selection(target: &PaneTarget) -> (String, String) {
     let (pane, guard) = pane_selection(target);
     (pane, format!("#{{&&:{guard},{PANE_READ_ELIGIBLE}}}"))
+}
+
+fn session_guard(target: &Target) -> String {
+    format!(
+        "#{{&&:#{{==:#{{server_sessions}},1}},#{{&&:#{{==:#{{session_id}},${}}},#{{==:#{{pid}}-#{{start_time}},{}-{}}}}}}}",
+        target.session_id, target.server_pid, target.server_start,
+    )
 }
 
 fn pane_selection(target: &PaneTarget) -> (String, String) {

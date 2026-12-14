@@ -45,17 +45,19 @@ import kotlinx.coroutines.launch
 @Composable
 internal fun WithProjectPicker(
     bridge: ProjectBridge?,
-    onProjectOpened: () -> Unit,
+    onProjectOpened: () -> Unit = {},
     content: @Composable (openProject: (() -> Unit)?) -> Unit,
 ) {
-    var showPicker by remember(bridge) { mutableStateOf(false) }
-    content(if (bridge == null) null else ({ showPicker = true }))
-    if (showPicker && bridge != null) {
+    // Keep an open picker bound to the bridge it started on, including while it shows an uncertain result.
+    var openedBridge by remember { mutableStateOf<ProjectBridge?>(null) }
+    content(bridge?.let { { openedBridge = it } })
+    openedBridge?.let { opened ->
         ProjectPickerDialog(
-            picker = remember(bridge) { ProjectPicker(bridge) },
-            onClose = { showPicker = false },
+            picker = remember(opened) { ProjectPicker(opened) },
+            available = opened === bridge,
+            onClose = { openedBridge = null },
             onOpened = {
-                showPicker = false
+                openedBridge = null
                 onProjectOpened()
             },
         )
@@ -64,13 +66,13 @@ internal fun WithProjectPicker(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ProjectPickerDialog(picker: ProjectPicker, onClose: () -> Unit, onOpened: () -> Unit) {
+private fun ProjectPickerDialog(picker: ProjectPicker, available: Boolean, onClose: () -> Unit, onOpened: () -> Unit) {
     val state by picker.state.collectAsState()
     val scope = rememberCoroutineScope()
     val goBack: () -> Unit = {
         val current = picker.state.value
         if (!current.launching) {
-            if (current.path.isEmpty()) onClose() else scope.launch { picker.up() }
+            if (!available || current.path.isEmpty()) onClose() else scope.launch { picker.up() }
         }
     }
     LaunchedEffect(picker) { picker.load() }
@@ -85,7 +87,7 @@ private fun ProjectPickerDialog(picker: ProjectPicker, onClose: () -> Unit, onOp
                     title = { Text("Open project") },
                     navigationIcon = {
                         IconButton(onClick = goBack, enabled = !state.launching) {
-                            val label = if (state.path.isEmpty()) "Back to agents" else "Parent folder"
+                            val label = if (!available || state.path.isEmpty()) "Back to agents" else "Parent folder"
                             Icon(painterResource(R.drawable.ic_back), contentDescription = label)
                         }
                     },
@@ -95,7 +97,7 @@ private fun ProjectPickerDialog(picker: ProjectPicker, onClose: () -> Unit, onOp
                 Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 16.dp, vertical = 8.dp)) {
                     Button(
                         onClick = { scope.launch { if (picker.open()) onOpened() } },
-                        enabled = state.canOpen,
+                        enabled = available && state.canOpen,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text(if (state.launching) "Opening…" else "Open")
@@ -115,8 +117,9 @@ private fun ProjectPickerDialog(picker: ProjectPicker, onClose: () -> Unit, onOp
                         Text("~/workspace$path", style = MaterialTheme.typography.bodyMedium, fontFamily = PlexMono)
                         if (state.loading || state.launching) LinearProgressIndicator(Modifier.fillMaxWidth())
                         state.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-                        if (state.canRetryLoad) TextButton(onClick = { scope.launch { picker.load() } }) { Text("Retry") }
-                        if (state.canOpen && state.children.isEmpty() && state.error == null) {
+                        if (!available) Text("Project browsing is unavailable.")
+                        if (available && state.canRetryLoad) TextButton(onClick = { scope.launch { picker.load() } }) { Text("Retry") }
+                        if (available && state.canOpen && state.children.isEmpty() && state.error == null) {
                             Text("No subfolders.", style = MaterialTheme.typography.bodyMedium)
                         }
                     }
@@ -124,7 +127,7 @@ private fun ProjectPickerDialog(picker: ProjectPicker, onClose: () -> Unit, onOp
                 items(state.children, key = { it.id }) { folder ->
                     ListItem(
                         headlineContent = { Text(folder.name) },
-                        modifier = Modifier.clickable(enabled = !state.loading && !state.launching) {
+                        modifier = Modifier.clickable(enabled = available && !state.loading && !state.launching) {
                             scope.launch { picker.enter(folder) }
                         },
                     )

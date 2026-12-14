@@ -73,6 +73,12 @@ Update Android and the bridge. `run-server.sh` enables Git changes, letting reac
 
 Open a live Pi chat and tap **Changes**. Review the diffs, select whole files, enter a commit message, and tap **Commit**. The bridge resolves the worktree from the pane on the PC and does not push. See the [API contract](docs/git-changes-api.md).
 
+## Open a project from Android
+
+Start the bridge with `./server/run-server.sh --enable-open-project` (add `--bind` as needed). Use only on a trusted network: reachable peers can browse project folder names and start Pi. This flag is off by default and independent of `--enable-start-agent`.
+
+On the **Agents** tab, tap **Open project**, browse the bridge host's `~/workspace`, and tap **Open** in the project folder. The bridge starts `pi` in a detached window in the sole tmux session. Make sure the bridge and tmux see `~/workspace` at the same absolute path inside the sandbox. See the [API contract](docs/open-project-api.md).
+
 ## Start Pi through the bridge
 
 `run-server.sh` lets reachable peers start Pi. Use only on a trusted network: the bridge has no authentication. To enable agent launch without pane input or the other launcher capabilities, run the bridge directly:

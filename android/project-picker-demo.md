@@ -11,4 +11,4 @@ adb shell am start -n dev.lhrb.app.glowkin/.ProjectPickerDemoActivity
 - **Terminals** has no Open project button.
 - **unreadable** shows a listing error and Retry. **rejected-launch** and **uncertain-launch** show launch errors. After an uncertain launch, Open stays disabled in that picker.
 
-The demo never connects to a bridge or starts Pi. In the regular app, Open project remains disabled until the real bridge integration exists.
+The demo never connects to a bridge or starts Pi. To use the regular app instead, start the bridge with `--enable-open-project`.

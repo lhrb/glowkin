@@ -118,6 +118,59 @@ class ConnectionUseCaseTest {
         assertEquals(PaneTarget(session, "@2", "%2"), connection.state.chatTarget(moved))
     }
 
+    @Test fun `project launch rechecks capability and exact binding but not changing panes`() {
+        val session = Workspace.Ready(SessionTarget("$0", "gen"), "work", emptyList())
+        val snapshot = Snapshot("revision", session, openProjectEnabled = true)
+        val transport = FakeTransport().apply { fetch = { snapshot } }
+        val connection = ConnectionUseCase(MemoryStore(Endpoint.parse("pc", 8787)), transport)
+        connection.connect()
+        val target = checkNotNull(ProjectTarget.from(connection.state))
+        assertTrue(target.isAvailable(connection.state)) // An empty tmux session still has a launch target.
+        for (replacement in listOf(
+            snapshot.copy(openProjectEnabled = false),
+            snapshot.copy(workspace = Workspace.MultipleSessions),
+            snapshot.copy(workspace = session.copy(target = session.target.copy(generation = "new"))),
+            snapshot.copy(revision = "restarted bridge"),
+        )) {
+            transport.fetch = { replacement }
+            connection.poll()
+            assertFalse(target.isAvailable(connection.state))
+            assertEquals(ChangeOutcome.TARGET_UNAVAILABLE, connection.openProject(target) { error("Not eligible") })
+        }
+        transport.fetch = { snapshot.copy(workspace = session.copy(panes = listOf(WorkspacePane("@1", "agent", "%1")))) }
+        connection.poll()
+        assertEquals(ChangeOutcome.APPLIED, connection.openProject(target) { ChangeOutcome.APPLIED })
+        connection.disconnect()
+        assertFalse(target.isAvailable(connection.state))
+        assertEquals(ChangeOutcome.NOT_CONNECTED, connection.openProject(target) { error("Disconnected") })
+        connection.saveEndpoint("pc", 8788)
+        connection.connect()
+        assertEquals(ChangeOutcome.TARGET_UNAVAILABLE, connection.openProject(target) { error("Different port") })
+    }
+
+    @Test fun `unexpected project delivery failure requires reconciliation and keeps a launch notice`() {
+        val session = Workspace.Ready(SessionTarget("$0", "gen"), "work", emptyList())
+        val transport = FakeTransport().apply { fetch = { Snapshot("revision", session, openProjectEnabled = true) } }
+        val connection = ConnectionUseCase(MemoryStore(Endpoint.parse("pc", 8787)), transport)
+        connection.connect()
+        val target = checkNotNull(ProjectTarget.from(connection.state))
+        val failure = IllegalStateException("unexpected delivery failure")
+        try {
+            connection.openProject(target) { throw failure }
+            fail("Expected the delivery failure to propagate")
+        } catch (caught: IllegalStateException) {
+            assertSame(failure, caught)
+        }
+        assertEquals(ChangeOutcome.UNCERTAIN, connection.state.startAgentOutcome)
+        assertNull(connection.state.changeOutcome)
+        assertTrue(connection.state.needsReconciliation)
+        assertFalse(target.isAvailable(connection.state))
+        assertEquals(ChangeOutcome.RECONCILIATION_REQUIRED, connection.openProject(target) { error("Not reconciled") })
+        connection.poll()
+        assertEquals(ChangeOutcome.UNCERTAIN, connection.state.startAgentOutcome)
+        assertEquals(ChangeOutcome.APPLIED, connection.openProject(target) { ChangeOutcome.APPLIED })
+    }
+
     @Test fun `initial unreachable or incompatible bridge never becomes connected`() {
         for (error in listOf(ConnectionError.UNREACHABLE, ConnectionError.PROTOCOL)) {
             val endpoint = Endpoint.parse("pc", 8787)

@@ -206,7 +206,7 @@ private fun AgentListNotice(
             when (state.startAgentOutcome) {
                 ChangeOutcome.APPLIED -> Text("Agent launch requested.")
                 ChangeOutcome.TARGET_UNAVAILABLE -> Text("Could not start an agent. Check the project and Pi on the PC.")
-                ChangeOutcome.REJECTED -> Text("The PC bridge rejected the launch. Check that starting agents is enabled.")
+                ChangeOutcome.REJECTED -> Text("The PC bridge rejected the launch. Check the bridge’s launch settings on the PC.")
                 ChangeOutcome.UNCERTAIN -> Text(if (state.needsReconciliation) {
                     "Launch not confirmed. Wait for a fresh agent list and check the PC before trying again."
                 } else {

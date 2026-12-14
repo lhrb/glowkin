@@ -17,6 +17,7 @@ pub(crate) struct Capabilities {
     pub(crate) pi_history: bool,
     pub(crate) pi_new_session: bool,
     pub(crate) start_agent: bool,
+    pub(crate) open_project: bool,
     pub(crate) git_changes: bool,
     pub(crate) close_window: bool,
 }

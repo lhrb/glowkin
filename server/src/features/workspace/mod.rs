@@ -16,6 +16,10 @@ pub(crate) use pi_chat::{
     send_pi_draft, stop_pi_run, stream_pi_draft,
 };
 pub(crate) use pi_chat_socket::{ChatSnapshot, REQUEST_LIMIT as CHAT_REQUEST_LIMIT};
+#[path = "adapters/outbound/project_folders.rs"]
+mod project_folders;
+
+pub(crate) use project_folders::ProjectFolders;
 pub(crate) use tmux::Tmux;
 
 pub(crate) enum Workspace {
@@ -136,4 +140,38 @@ pub(crate) enum CloseError {
 pub(crate) enum OpenError {
     Unavailable,
     Uncertain,
+}
+
+pub(crate) struct ProjectFolderId(String);
+
+impl ProjectFolderId {
+    const MAX_BYTES: usize = 4096;
+
+    pub(crate) fn new(id: String) -> Option<Self> {
+        (id.len() <= Self::MAX_BYTES && (id.is_empty() || id.split('/').all(Self::valid_component)))
+            .then_some(Self(id))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    fn valid_component(name: &str) -> bool {
+        !matches!(name, "" | "." | "..")
+            && !name
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    }
+
+    fn child(&self, name: &str) -> Option<Self> {
+        let separator = if self.0.is_empty() { "" } else { "/" };
+        (Self::valid_component(name)
+            && self.0.len() + separator.len() + name.len() <= Self::MAX_BYTES)
+            .then(|| Self(format!("{}{separator}{name}", self.0)))
+    }
+}
+
+pub(crate) struct ProjectFolder {
+    pub(crate) id: ProjectFolderId,
+    pub(crate) name: String,
 }

@@ -43,6 +43,8 @@ private enum class Reply(val mediaType: String, val shape: WireShape? = null, va
     HISTORY(JsonType, WireShape.HISTORY, 1024 * 1024),
     MODEL_SETTINGS(JsonType, WireShape.MODEL_SETTINGS, 256 * 1024),
     GIT_CHANGES(JsonType, WireShape.GIT_CHANGES, 2 * 1024 * 1024),
+    // A folder ID can occupy six bytes per byte of decoded text when JSON-escaped.
+    PROJECT_FOLDERS(JsonType, WireShape.PROJECT_FOLDERS, 16 * 1024 * 1024),
     TERMINAL("text/plain", limit = 64 * 1024),
     FEED(NdjsonType),
 }
@@ -111,6 +113,13 @@ internal interface BridgeApi {
 
     @POST
     suspend fun startAgent(@Url url: HttpUrl, @Body body: PaneRequest): Response<Unit>
+
+    @POST @ReadReply(Reply.PROJECT_FOLDERS)
+    @Headers("Accept: application/json", "Cache-Control: no-cache, no-store")
+    suspend fun listProjectFolders(@Url url: HttpUrl, @Body body: ProjectFoldersRequest): Response<ProjectFoldersDto>
+
+    @POST
+    suspend fun openProject(@Url url: HttpUrl, @Body body: OpenProjectRequest): Response<Unit>
 
     @POST
     suspend fun acknowledgeUnread(@Url url: HttpUrl, @Body body: PaneRequest): Response<Unit>

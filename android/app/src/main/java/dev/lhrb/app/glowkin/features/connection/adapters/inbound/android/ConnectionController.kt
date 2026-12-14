@@ -3,11 +3,16 @@ package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import dagger.Lazy
 import dagger.hilt.android.scopes.ViewModelScoped
 import dev.lhrb.app.glowkin.PiComposerCommands
 import dev.lhrb.app.glowkin.features.connection.adapters.outbound.http.HttpSnapshotTransport
 import dev.lhrb.app.glowkin.features.connection.domain.*
+import dev.lhrb.app.glowkin.features.openproject.domain.ProjectBridge
+import dev.lhrb.app.glowkin.features.openproject.domain.ProjectFolder
+import dev.lhrb.app.glowkin.features.openproject.domain.ProjectLaunch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.FutureTask
@@ -15,6 +20,7 @@ import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import javax.inject.Inject
+import kotlin.coroutines.resume
 
 // Each selection is distinct, even A → B → A or across foreground epochs.
 internal class PaneSelection(
@@ -190,6 +196,7 @@ internal class ConnectionController @Inject constructor(
     private var foreground = false
     private var wanted = true
     private var mutating = false
+    private var pickerBridge: PickerBridge? = null
     // A mutation reserves the idle HTTP worker before handing it any input. Reads try the same
     // reservation on the worker, so even already scheduled reads cannot jump ahead of it.
     private val network = Semaphore(1)
@@ -300,6 +307,63 @@ internal class ConnectionController @Inject constructor(
                     mutating = false
                     if (foreground) display(connection.state)
                 }, (readyAfter - SystemClock.elapsedRealtime()).coerceAtLeast(0L))
+            }
+        }
+    }
+
+    fun projectPickerBridge(shown: ConnectionState): ProjectBridge? {
+        val target = ProjectTarget.from(shown)
+        val bridge = target?.let {
+            pickerBridge?.takeIf { it.target == target && it.token == epoch } ?: PickerBridge(target, epoch)
+        }
+        pickerBridge = bridge
+        return bridge?.takeIf { it.target.isAvailable(shown) }
+    }
+
+    private inner class PickerBridge(val target: ProjectTarget, val token: Long) : ProjectBridge {
+        private fun canUse(connection: ConnectionUseCase): Boolean =
+            foreground && wanted && token == epoch && pickerBridge === this && target.isAvailable(connection.state)
+
+        override suspend fun listFolders(folder: String): List<ProjectFolder> {
+            val connection = checkNotNull(useCase)
+            check(canUse(connection))
+            val folders = transport.listProjectFolders(target.endpoint, folder)
+            check(canUse(connection))
+            return folders
+        }
+
+        override suspend fun launch(folder: String): ProjectLaunch = suspendCancellableCoroutine { result ->
+            val connection = useCase
+            if (connection == null || !canUse(connection) || inputBusy || !result.isActive) {
+                result.resume(ProjectLaunch.REJECTED)
+                return@suspendCancellableCoroutine
+            }
+            mutating = true // Reserve the mutation before queuing it behind any in-flight snapshot read.
+            display(connection.state)
+            worker.execute {
+                // Don't dispatch a queued tap after invalidation. Once sent, finish reconciliation
+                // even if the dialog's coroutine is cancelled.
+                var outcome = ChangeOutcome.UNCERTAIN
+                try {
+                    outcome = if (token == epoch && result.isActive) connection.openProject(target) {
+                        if (token == epoch && result.isActive) transport.openProject(target.endpoint, target.session, folder)
+                        else ChangeOutcome.NOT_CONNECTED
+                    } else ChangeOutcome.NOT_CONNECTED
+                } catch (failure: Exception) {
+                    Log.w("Glowkin", "Open project failed: ${failure.javaClass.simpleName}")
+                    if (failure is InterruptedException) Thread.currentThread().interrupt()
+                } finally {
+                    main.post {
+                        mutating = false
+                        if (foreground) display(connection.state)
+                        result.resume(when (outcome) {
+                            ChangeOutcome.APPLIED -> ProjectLaunch.ACCEPTED
+                            ChangeOutcome.UNCERTAIN -> ProjectLaunch.UNCERTAIN
+                            else -> ProjectLaunch.REJECTED
+                        })
+                    }
+                }
+                if (outcome == ChangeOutcome.APPLIED || outcome == ChangeOutcome.UNCERTAIN) refresh(token)
             }
         }
     }

@@ -8,6 +8,7 @@ data class Snapshot(
     val workspace: Workspace? = null,
     val startAgentEnabled: Boolean = false,
     val terminalInputEnabled: Boolean = false,
+    val openProjectEnabled: Boolean = false,
 )
 
 sealed interface Workspace {
@@ -22,6 +23,21 @@ sealed interface Workspace {
 }
 
 data class SessionTarget(val id: String, val generation: String)
+internal data class ProjectTarget(val endpoint: Endpoint, val session: SessionTarget, val revision: String) {
+    fun isAvailable(state: ConnectionState): Boolean =
+        state.status == ConnectionStatus.CONNECTED && !state.stale && !state.needsReconciliation &&
+            state.snapshot?.openProjectEnabled == true && from(state) == this
+
+    companion object {
+        fun from(state: ConnectionState): ProjectTarget? {
+            val endpoint = state.endpoint ?: return null
+            val snapshot = state.snapshot ?: return null
+            val workspace = snapshot.workspace as? Workspace.Ready ?: return null
+            return ProjectTarget(endpoint, workspace.target, snapshot.revision)
+        }
+    }
+}
+
 data class WorkspacePane(
     val windowId: String,
     val name: String?,
@@ -144,6 +160,9 @@ class ConnectionUseCase(private val store: EndpointStorePort, private val transp
         }
     }
 
+    internal fun openProject(target: ProjectTarget, send: () -> ChangeOutcome): ChangeOutcome =
+        attemptChange(startAgent = true) { current -> send.takeIf { target.isAvailable(current) } }
+
     /** Never retain the callback: only a fresh explicit edit may retry after reconciliation. */
     fun attemptChange(send: () -> ChangeOutcome): ChangeOutcome = attemptChange(startAgent = false) { send }
 
@@ -161,23 +180,27 @@ class ConnectionUseCase(private val store: EndpointStorePort, private val transp
             changeInFlight = true
             endpointGeneration to request
         }
-        val outcome = try { send() } catch (_: ConnectionFailure) { ChangeOutcome.UNCERTAIN }
-        synchronized(lock) {
-            if (endpointGeneration == token) {
-                changeInFlight = false
-                val updated = if (startAgent) state.copy(startAgentOutcome = outcome) else state
-                state = if (outcome == ChangeOutcome.UNCERTAIN) {
-                    // Reads begun before delivery completed cannot reconcile an uncertain change.
-                    generation++
-                    updated.copy(needsReconciliation = true, stale = updated.snapshot != null,
-                        changeOutcome = outcome.takeIf { !startAgent })
-                } else when (outcome) {
-                    ChangeOutcome.APPLIED, ChangeOutcome.TARGET_UNAVAILABLE, ChangeOutcome.REJECTED ->
-                        updated.copy(changeOutcome = null)
-                    else -> state
+        var outcome = ChangeOutcome.UNCERTAIN
+        try {
+            outcome = try { send() } catch (_: ConnectionFailure) { ChangeOutcome.UNCERTAIN }
+            return outcome
+        } finally {
+            synchronized(lock) {
+                if (endpointGeneration == token) {
+                    changeInFlight = false
+                    val updated = if (startAgent) state.copy(startAgentOutcome = outcome) else state
+                    state = if (outcome == ChangeOutcome.UNCERTAIN) {
+                        // Reads begun before delivery completed cannot reconcile an uncertain change.
+                        generation++
+                        updated.copy(needsReconciliation = true, stale = updated.snapshot != null,
+                            changeOutcome = outcome.takeIf { !startAgent })
+                    } else when (outcome) {
+                        ChangeOutcome.APPLIED, ChangeOutcome.TARGET_UNAVAILABLE, ChangeOutcome.REJECTED ->
+                            updated.copy(changeOutcome = null)
+                        else -> state
+                    }
                 }
             }
         }
-        return outcome
     }
 }

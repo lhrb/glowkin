@@ -1,6 +1,8 @@
 package dev.lhrb.app.glowkin.features.connection.adapters.outbound.http
 
 import dev.lhrb.app.glowkin.features.connection.domain.*
+import dev.lhrb.app.glowkin.features.openproject.domain.ProjectFolder
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -58,6 +60,92 @@ class HttpSnapshotTransportTest {
                 assertEquals(enabled, transport.fetch(endpoint).terminalInputEnabled)
             }
         }
+    }
+
+    @Test fun projectCapabilityDefaultsOffAndMustBeABoolean() {
+        fun snapshot(field: String) = 200 to """{"protocolVersion":1,"revision":"r"$field}"""
+        serve(listOf(snapshot(""), snapshot(",\"openProjectEnabled\":true"),
+            snapshot(",\"openProjectEnabled\":\"true\""), snapshot(",\"openProjectEnabled\":null"))) { endpoint ->
+            val transport = transport(1000)
+            assertFalse(transport.fetch(endpoint).openProjectEnabled)
+            assertTrue(transport.fetch(endpoint).openProjectEnabled)
+            repeat(2) { expectFailure(ConnectionError.PROTOCOL) { transport.fetch(endpoint) } }
+        }
+    }
+
+    @Test fun projectFoldersUseExactJsonAndPreserveOpaqueIds() {
+        val requests = mutableListOf<String>()
+        val id = "  π/./opaque  "
+        val response = """{"folders":[{"id":"$id","name":"π folder"}]}"""
+        serve(listOf(200 to response, 200 to """{"folders":[]}"""), requests) { endpoint ->
+            val transport = transport(1000)
+            runBlocking {
+                assertEquals(listOf(ProjectFolder(id, "π folder")), transport.listProjectFolders(endpoint, ""))
+                assertEquals(emptyList<ProjectFolder>(), transport.listProjectFolders(endpoint, id))
+            }
+        }
+        assertEquals(2, requests.size)
+        for ((request, folderId) in requests.zip(listOf("", id))) {
+            assertProjectPost(request, "list-project-folders", """{"folderId":"$folderId"}""")
+        }
+    }
+
+    @Test fun projectFolderListsRejectMalformedOrOversizedResultsAndUnavailableRoutes() {
+        val oversizedId = "π".repeat(2049)
+        val oversizedList = (1..513).joinToString(",") { """{"id":"$it","name":"dir"}""" }
+        val responses = listOf(
+            403 to "", 204 to "", 200 to """{"folders":[{"id":"","name":"root"}]}""",
+            200 to """{"folders":[{"id":1,"name":"dir"}]}""",
+            200 to """{"folders":[{"id":"id","id":"other","name":"dir"}]}""",
+            200 to """{"folders":[{"id":"id","name":"one"},{"id":"id","name":"two"}]}""",
+            200 to """{"folders":[{"id":"$oversizedId","name":"dir"}]}""",
+            200 to """{"folders":[$oversizedList]}""",
+        )
+        serve(responses) { endpoint ->
+            val transport = transport(1000)
+            runBlocking {
+                repeat(responses.size) {
+                    try {
+                        transport.listProjectFolders(endpoint, "")
+                        fail("Expected a rejected folder list at index $it")
+                    } catch (_: WireProtocolException) {
+                    }
+                }
+            }
+        }
+    }
+
+    @Test fun projectLaunchBindsExactSessionWithoutFollowingRedirectsOrRetrying503() {
+        val requests = mutableListOf<String>()
+        val session = SessionTarget("$0", "generation-1")
+        val responses = listOf(503 to "", 307 to "", 409 to "", 403 to "", 204 to "")
+        serve(responses, requests, extraHeaders = { index ->
+            when (index) {
+                0 -> "Retry-After: 0\r\n"
+                1 -> "Location: /wrong-target\r\n"
+                else -> ""
+            }
+        }) { endpoint ->
+            val transport = transport(1000)
+            val expected = listOf(ChangeOutcome.UNCERTAIN, ChangeOutcome.UNCERTAIN, ChangeOutcome.TARGET_UNAVAILABLE,
+                ChangeOutcome.REJECTED, ChangeOutcome.APPLIED)
+            expected.forEachIndexed { index, outcome ->
+                val folderId = if (index == expected.lastIndex) "" else "opaque π $index"
+                assertEquals(outcome, transport.openProject(endpoint, session, folderId))
+            }
+            assertEquals(ChangeOutcome.REJECTED, transport.openProject(endpoint, session, "π".repeat(2049)))
+        }
+        assertEquals(responses.size, requests.size)
+        requests.forEachIndexed { index, request ->
+            val folderId = if (index == requests.lastIndex) "" else "opaque π $index"
+            assertProjectPost(request, "open-project", """{"folderId":"$folderId","sessionId":"$0","generation":"generation-1"}""")
+        }
+    }
+
+    private fun assertProjectPost(request: String, action: String, body: String) {
+        assertEquals("POST /v1/workspace/$action HTTP/1.1", request.lineSequence().first())
+        assertTrue(request.lineSequence().any { it.equals("Content-Type: application/json", ignoreCase = true) })
+        assertEquals(Json.parseToJsonElement(body), Json.parseToJsonElement(request.substringAfter("\r\n\r\n")))
     }
 
     @Test fun terminalReadChecksTheTargetAndPreservesBoundedPlainText() {

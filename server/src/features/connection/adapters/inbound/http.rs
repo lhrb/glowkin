@@ -26,13 +26,16 @@ use crate::features::workspace::{
     CHAT_REQUEST_LIMIT, ChatSnapshot, CloseError, DraftText, GitError, GitTarget, InputError,
     LiteralText, OpenError, PaneActivity, PaneInput, PaneInputCommand, PaneKey, PaneMode,
     PaneTarget, PiChatError, PiCommandInvocation, PiHistoryNavigation, PiInstanceId, PiModelChange,
-    PiModelUpdate, ReadError, StopRevision, Target, Tmux, UnreadToken, Workspace, edit_pi_draft,
-    list_pi_commands, list_pi_history, navigate_pi_history, new_pi_session, pi_model_settings,
-    read_pi_chat, run_pi_command, send_pi_draft, stop_pi_run, stream_pi_draft,
+    PiModelUpdate, ProjectFolderId, ProjectFolders, ReadError, StopRevision, Target, Tmux,
+    UnreadToken, Workspace, edit_pi_draft, list_pi_commands, list_pi_history, navigate_pi_history,
+    new_pi_session, pi_model_settings, read_pi_chat, run_pi_command, send_pi_draft, stop_pi_run,
+    stream_pi_draft,
 };
 
 const SNAPSHOT_PATH: &str = "/v1/connection/snapshot";
 const START_AGENT_PATH: &str = "/v1/workspace/start-agent";
+const LIST_PROJECT_FOLDERS_PATH: &str = "/v1/workspace/list-project-folders";
+const OPEN_PROJECT_PATH: &str = "/v1/workspace/open-project";
 const OPEN_PATH: &str = "/v1/workspace/open-shell";
 const CLOSE_WINDOW_PATH: &str = "/v1/workspace/close-window";
 const READ_PATH: &str = "/v1/workspace/read-pane";
@@ -61,6 +64,7 @@ const CHAT_STOP: &str = "x-glowkin-pi-stop";
 const NDJSON: &str = "application/x-ndjson";
 
 const SNAPSHOT_BODY_LIMIT: usize = 65536;
+const PROJECT_BODY_LIMIT: usize = 32768;
 const TARGET_BODY_LIMIT: usize = 256;
 const INPUT_BODY_LIMIT: usize = 2048;
 const STOP_BODY_LIMIT: usize = 512;
@@ -70,6 +74,7 @@ pub(super) struct BridgeState {
     tmux: Tmux,
     capabilities: Capabilities,
     draft_slots: Arc<Semaphore>,
+    projects: ProjectFolders,
     git_slot: Option<Arc<Semaphore>>,
 }
 
@@ -83,6 +88,7 @@ impl BridgeState {
             tmux,
             capabilities,
             draft_slots: Arc::new(Semaphore::new(8)),
+            projects: ProjectFolders::new(),
             git_slot,
         }
     }
@@ -96,6 +102,8 @@ fn router(state: BridgeState) -> Router {
                 .fallback(|| async { (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET")]) }),
         )
         .route(START_AGENT_PATH, post(start_agent))
+        .route(LIST_PROJECT_FOLDERS_PATH, post(list_project_folders))
+        .route(OPEN_PROJECT_PATH, post(open_project))
         .route(OPEN_PATH, post(open_shell))
         .route(CLOSE_WINDOW_PATH, post(close_window))
         .route(READ_PATH, post(read_pane_response))
@@ -154,7 +162,9 @@ pub(super) async fn serve(listener: TcpListener, state: BridgeState) -> io::Resu
 async fn wire_contract(request: Request, next: Next) -> Response {
     let no_store = matches!(
         request.uri().path(),
-        CLOSE_WINDOW_PATH
+        LIST_PROJECT_FOLDERS_PATH
+            | OPEN_PROJECT_PATH
+            | CLOSE_WINDOW_PATH
             | READ_PI_CHAT_PATH
             | ACK_PI_UNREAD_PATH
             | EDIT_PI_DRAFT_PATH
@@ -392,6 +402,16 @@ fn encode_snapshot(
             }
         }
     }
+    // Advertise the picker without displacing any earlier snapshot fields.
+    let project_field = if capabilities.open_project {
+        ",\"openProjectEnabled\":true}"
+    } else {
+        ",\"openProjectEnabled\":false}"
+    };
+    if encoded.len() - 1 + project_field.len() <= SNAPSHOT_BODY_LIMIT {
+        encoded.pop(); // Closing object brace.
+        encoded.push_str(project_field);
+    }
     encoded
 }
 
@@ -431,6 +451,20 @@ fn workspace_json(workspace: &Workspace) -> Value {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct OpenRequest {
+    session_id: String,
+    generation: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ListProjectFoldersRequest {
+    folder_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct OpenProjectRequest {
+    folder_id: String,
     session_id: String,
     generation: String,
 }
@@ -669,13 +703,66 @@ async fn start_agent(State(state): State<Arc<BridgeState>>, request: Request) ->
             .tmux
             .start_agent(target)
             .await
-            .map_err(|error| match error {
-                OpenError::Unavailable => StatusCode::CONFLICT,
-                OpenError::Uncertain => StatusCode::SERVICE_UNAVAILABLE,
-            })
+            .map_err(open_error_status)
     }
     .await;
     result.map_or_else(|status| status, |()| StatusCode::NO_CONTENT)
+}
+
+async fn list_project_folders(State(state): State<Arc<BridgeState>>, request: Request) -> Response {
+    if !state.capabilities.open_project {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let result = async {
+        let body = read_json_body(request, PROJECT_BODY_LIMIT).await?;
+        let request: ListProjectFoldersRequest =
+            parse_object(&body).ok_or(StatusCode::BAD_REQUEST)?;
+        let id = ProjectFolderId::new(request.folder_id).ok_or(StatusCode::BAD_REQUEST)?;
+        state.projects.list(id).await.map_err(open_error_status)
+    }
+    .await;
+    match result {
+        Ok(folders) => {
+            let folders: Vec<_> = folders
+                .into_iter()
+                .map(|folder| json!({"id": folder.id.as_str(), "name": folder.name}))
+                .collect();
+            (
+                [(header::X_CONTENT_TYPE_OPTIONS, "nosniff")],
+                Json(json!({"folders": folders})),
+            )
+                .into_response()
+        }
+        Err(status) => status.into_response(),
+    }
+}
+
+async fn open_project(State(state): State<Arc<BridgeState>>, request: Request) -> StatusCode {
+    if !state.capabilities.open_project {
+        return StatusCode::FORBIDDEN;
+    }
+    let result = async {
+        let body = read_json_body(request, PROJECT_BODY_LIMIT).await?;
+        let request: OpenProjectRequest = parse_object(&body).ok_or(StatusCode::BAD_REQUEST)?;
+        let id = ProjectFolderId::new(request.folder_id).ok_or(StatusCode::BAD_REQUEST)?;
+        let target = session_target(&request.session_id, &request.generation)
+            .ok_or(StatusCode::BAD_REQUEST)?;
+        let path = state.projects.path(id).await.map_err(open_error_status)?;
+        state
+            .tmux
+            .open_project(target, &path)
+            .await
+            .map_err(open_error_status)
+    }
+    .await;
+    result.map_or_else(|status| status, |()| StatusCode::NO_CONTENT)
+}
+
+fn open_error_status(error: OpenError) -> StatusCode {
+    match error {
+        OpenError::Unavailable => StatusCode::CONFLICT,
+        OpenError::Uncertain => StatusCode::SERVICE_UNAVAILABLE,
+    }
 }
 
 async fn read_pane_response(State(state): State<Arc<BridgeState>>, request: Request) -> Response {
@@ -1428,6 +1515,7 @@ mod tests {
                     ..Capabilities::default()
                 },
                 draft_slots: Arc::new(Semaphore::new(8)),
+                projects: ProjectFolders::new(),
                 git_slot: None,
             }))
     }
@@ -1489,7 +1577,10 @@ mod tests {
                 .remove("terminalInputEnabled"),
             Some(json!(true))
         );
-        assert_eq!(advertised.to_string(), baseline);
+        assert_eq!(
+            advertised,
+            serde_json::from_str::<Value>(&baseline).unwrap()
+        );
 
         let full = session("p".repeat(SNAPSHOT_BODY_LIMIT - baseline.len() + "pi".len()));
         let baseline = encode_snapshot(&snapshot, &disabled, &full);

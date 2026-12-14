@@ -35,6 +35,7 @@ import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PanePre
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PiChatReopen
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PiSendNotice
 import dev.lhrb.app.glowkin.features.connection.domain.*
+import dev.lhrb.app.glowkin.features.openproject.domain.ProjectBridge
 import dev.lhrb.app.glowkin.ui.theme.GlowkinTheme
 import dev.lhrb.app.glowkin.ui.theme.PlexMono
 import dev.lhrb.app.glowkin.ui.theme.terminalMetadata
@@ -48,6 +49,7 @@ class MainActivity : ComponentActivity() {
     private var mutating by mutableStateOf(false)
     private var preview by mutableStateOf(PanePreview())
     private var recovering by mutableStateOf(true)
+    private var projectBridge by mutableStateOf<ProjectBridge?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -104,8 +106,9 @@ class MainActivity : ComponentActivity() {
                 entry<Agents> {
                     DestinationScaffold(topBar = { AgentListHeader(onConnection = openConnection) }) { modifier ->
                         val shown = state
-                        // No production bridge supports browsing yet.
-                        WithProjectPicker(bridge = null, onProjectOpened = connection::retry) { openProject ->
+                        WithProjectPicker(
+                            bridge = projectBridge.takeIf { backStack.last() == Agents && !recovering },
+                        ) { openProject ->
                             AgentList(
                                 shown, mutating, storageError, rememberLazyListState(),
                                 onRefresh = connection::retry,
@@ -443,6 +446,7 @@ class MainActivity : ComponentActivity() {
 
     private fun renderConnection(current: ConnectionState, error: String?, busy: Boolean, pane: PanePreview) {
         state = current
+        projectBridge = connection.projectPickerBridge(current)
         storageError = error
         mutating = busy
         preview = pane

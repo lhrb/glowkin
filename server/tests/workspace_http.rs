@@ -23,6 +23,9 @@ use serde_json::{Value, json};
 const SNAPSHOT: &str = "/v1/connection/snapshot";
 const START_AGENT: &str = "/v1/workspace/start-agent";
 const ENABLE_START_AGENT: &str = "--enable-start-agent";
+const LIST_PROJECT_FOLDERS: &str = "/v1/workspace/list-project-folders";
+const OPEN_PROJECT: &str = "/v1/workspace/open-project";
+const ENABLE_OPEN_PROJECT: &str = "--enable-open-project";
 const OPEN_SHELL: &str = "/v1/workspace/open-shell";
 const READ_PANE: &str = "/v1/workspace/read-pane";
 const SEND_INPUT: &str = "/v1/workspace/send-input";
@@ -181,6 +184,189 @@ fn install_fake_pi(bin: &std::path::Path) {
     let pi = bin.join("pi");
     fs::write(&pi, "#!/bin/sh\nprintf '%s\\0%s\\0' \"$PWD\" \"$#\" > \"$HOME/../launched\"\nexec /bin/sleep 300\n").unwrap();
     fs::set_permissions(pi, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn open_project_is_independent_and_launches_pi_in_the_selected_folder_without_an_anchor() {
+    let tmux = Tmux::new();
+    tmux.run(&[
+        "new-session",
+        "-d",
+        "-s",
+        "work",
+        "-n",
+        "focus",
+        "-c",
+        tmux.dir.to_str().unwrap(),
+        "/bin/sleep 300",
+    ]);
+    // The only pane is unnamed and outside the project tree.
+    let root = tmux.dir.join("home/workspace");
+    let name = "project π '\"\\$() #{uid} #(pwd) ,}";
+    let project = root.join("parent").join(name);
+    fs::create_dir_all(&project).unwrap();
+    let outside = tmux.dir.join("home/outside");
+    fs::create_dir_all(outside.join("child")).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+    fs::write(root.join("file"), "not a folder").unwrap();
+    install_fake_pi(&tmux.dir);
+
+    let path = std::env::join_paths(
+        std::iter::once(tmux.dir.clone())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let mut command = tmux.command(env!("CARGO_BIN_EXE_glowkin-bridge"));
+    command
+        .args([ENABLE_OPEN_PROJECT, "--tmux-socket"])
+        .arg(&tmux.socket)
+        .env("PATH", path);
+    let bridge = Bridge::start_command(command);
+    let (status, body) = bridge.request("GET", SNAPSHOT, "", "");
+    assert_eq!(status, 200, "{body}");
+    let snapshot: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(snapshot["openProjectEnabled"], true);
+    assert_eq!(snapshot["startAgentEnabled"], false);
+    let mut target = open_target(&snapshot["workspace"]);
+
+    let root_request = json!({"folderId": ""});
+    let list_child = |request: &Value, name: &str| {
+        let (status, _, body) = bridge.post_json(LIST_PROJECT_FOLDERS, request);
+        assert_eq!(status, 200, "{request}: {body}");
+        let response: Value = serde_json::from_str(&body).unwrap();
+        let [folder] = response["folders"].as_array().unwrap().as_slice() else {
+            panic!("expected only {name:?}: {response}");
+        };
+        assert_eq!(folder["name"], name);
+        let id = folder["id"].as_str().expect("folder ID");
+        assert!(!id.is_empty(), "child must not reuse the root ID");
+        json!(id)
+    };
+    let parent = list_child(&root_request, "parent");
+    target["folderId"] = list_child(&json!({"folderId": parent}), name);
+
+    let before = tmux.windows();
+    for args in [&[][..], &[ENABLE_START_AGENT][..]] {
+        let disabled = Bridge::start_with_input_args(&tmux, args);
+        let (status, body) = disabled.request("GET", SNAPSHOT, "", "");
+        assert_eq!(status, 200, "{body}");
+        let snapshot: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(snapshot["openProjectEnabled"], false, "{args:?}");
+        assert_eq!(
+            disabled.post_json(LIST_PROJECT_FOLDERS, &root_request).0,
+            403
+        );
+        assert_eq!(disabled.post_json(OPEN_PROJECT, &target).0, 403);
+    }
+
+    for (route, request) in [
+        (LIST_PROJECT_FOLDERS, &root_request),
+        (OPEN_PROJECT, &target),
+    ] {
+        let mut extra = request.clone();
+        extra["path"] = json!("unrecognized");
+        assert_eq!(bridge.post_json(route, &extra).0, 400, "{route}");
+        let body = request.to_string();
+        let headers = format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\nOrigin: null\r\n",
+            body.len()
+        );
+        assert_eq!(
+            bridge.request("POST", route, &headers, &body).0,
+            403,
+            "{route} accepted a browser-origin request"
+        );
+        let headers = format!(
+            "Content-Type: text/plain\r\nContent-Length: {}\r\n",
+            body.len()
+        );
+        assert_eq!(
+            bridge.request("POST", route, &headers, &body).0,
+            415,
+            "{route}"
+        );
+    }
+
+    let mut rejected = target.clone();
+    rejected["generation"] = json!("1-2");
+    assert_eq!(bridge.post_json(OPEN_PROJECT, &rejected).0, 409);
+    rejected = target.clone();
+    rejected["folderId"] = json!("missing");
+    assert_eq!(bridge.post_json(OPEN_PROJECT, &rejected).0, 409);
+    for id in [
+        "../outside",
+        outside.to_str().unwrap(),
+        "link",
+        "link/child",
+        "file",
+    ] {
+        let folder = json!({"folderId": id});
+        rejected["folderId"] = json!(id);
+        for (route, request) in [(LIST_PROJECT_FOLDERS, &folder), (OPEN_PROJECT, &rejected)] {
+            let (status, _, body) = bridge.post_json(route, request);
+            assert!(
+                (400..500).contains(&status),
+                "{route} {id:?}: {status} {body}"
+            );
+        }
+    }
+    assert_eq!(
+        tmux.windows(),
+        before,
+        "a rejected request created a window"
+    );
+    tmux.run(&["new-session", "-d", "-s", "other", "/bin/sleep 300"]);
+    let multiple = tmux.windows();
+    assert_eq!(bridge.post_json(OPEN_PROJECT, &target).0, 409);
+    assert_eq!(tmux.windows(), multiple, "launch with multiple sessions");
+    tmux.run(&["kill-session", "-t", "other"]);
+    assert!(!tmux.dir.join("launched").exists());
+
+    let (status, _, body) = bridge.post_json(OPEN_PROJECT, &target);
+    assert_eq!((status, body.as_str()), (204, ""));
+    assert_eq!(tmux.windows().len(), before.len() + 1);
+    assert_eq!(
+        tmux.run(&["display-message", "-p", "-t", "work:", "#{window_name}"]),
+        "focus"
+    );
+    let mut expected = project.as_os_str().as_bytes().to_vec();
+    expected.extend_from_slice(&[0, b'0', 0]);
+    tmux.assert_reader_bytes("launched", &expected);
+}
+
+#[test]
+fn open_project_reports_uncertainty_when_tmux_accepts_but_the_reply_is_lost() {
+    let tmux = Tmux::new();
+    tmux.run(&["new-session", "-d", "-s", "work", "/bin/sleep 300"]);
+    let root = tmux.dir.join("home/workspace");
+    fs::create_dir(&root).unwrap();
+    install_fake_pi(&tmux.dir);
+    let bridge = Bridge::start_with_tmux_wrapper(
+        &tmux,
+        &[ENABLE_OPEN_PROJECT],
+        r#"#!/bin/sh
+PATH=${PATH#*:}; export PATH
+case "$*" in
+    *"source-file -"|*"new-window "*)
+        echo attempt >> submissions
+        tmux -S "$GLOWKIN_TEST_SOCKET" "$@" >/dev/null || exit $?
+        exec /bin/sleep 15
+        ;;
+esac
+exec tmux -S "$GLOWKIN_TEST_SOCKET" "$@"
+"#,
+    );
+    let mut target = open_target(&bridge.workspace());
+    target["folderId"] = json!("");
+    assert_eq!(bridge.post_json(OPEN_PROJECT, &target).0, 503);
+    assert_eq!(tmux.windows().len(), 2);
+    assert_eq!(
+        fs::read_to_string(tmux.dir.join("submissions")).unwrap(),
+        "attempt\n"
+    );
+    let mut expected = root.as_os_str().as_bytes().to_vec();
+    expected.extend_from_slice(&[0, b'0', 0]);
+    tmux.assert_reader_bytes("launched", &expected);
 }
 
 #[test]

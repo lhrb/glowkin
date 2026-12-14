@@ -3,6 +3,7 @@ package dev.lhrb.app.glowkin.features.connection.adapters.outbound.http
 import dagger.hilt.android.scopes.ViewModelScoped
 import dev.lhrb.app.glowkin.features.connection.domain.*
 import dev.lhrb.app.glowkin.features.connection.domain.ports.SnapshotTransportPort
+import dev.lhrb.app.glowkin.features.openproject.domain.ProjectFolder
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
@@ -281,6 +282,25 @@ internal class HttpSnapshotTransport @Inject constructor(private val http: Bridg
             400, 403, 404, 405, 408, 413, 415 -> ChangeOutcome.REJECTED
             else -> ChangeOutcome.UNCERTAIN
         }
+
+    suspend fun listProjectFolders(endpoint: Endpoint, folderId: String): List<ProjectFolder> {
+        if (!folderId.isProjectFolderId()) invalidProtocol()
+        val response = api.listProjectFolders(endpoint.workspaceUrl("list-project-folders"), ProjectFoldersRequest(folderId))
+            .discardError()
+        if (response.code() != 200) invalidProtocol()
+        return response.body()?.toDomain() ?: invalidProtocol()
+    }
+
+    fun openProject(endpoint: Endpoint, target: SessionTarget, folderId: String): ChangeOutcome {
+        if (!folderId.isProjectFolderId()) return ChangeOutcome.REJECTED
+        val request = OpenProjectRequest(folderId, target.id, target.generation)
+        return when (mutate { api.openProject(endpoint.workspaceUrl("open-project"), request) }?.code()) {
+            204 -> ChangeOutcome.APPLIED
+            409 -> ChangeOutcome.TARGET_UNAVAILABLE
+            403 -> ChangeOutcome.REJECTED
+            else -> ChangeOutcome.UNCERTAIN
+        }
+    }
 
     private fun mutate(request: suspend () -> Response<Unit>): Response<Unit>? = try {
         runBlocking { request().discardError() }
