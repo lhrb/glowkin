@@ -26,7 +26,7 @@ import dev.lhrb.app.glowkin.ui.theme.GlowkinTheme
 @Composable
 private fun AgentListIndicatorsPreview() = AgentListPreview(previewInventory)
 
-@Preview(name = "Expanded projects · new agent", widthDp = 390, heightDp = 740)
+@Preview(name = "Expanded projects · Start agent", widthDp = 390, heightDp = 740)
 @Composable
 private fun AgentListNewAgentPreview() = AgentListPreview(
     previewInventory.copy(

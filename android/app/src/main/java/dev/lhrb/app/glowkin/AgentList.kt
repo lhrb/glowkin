@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.paddingFrom
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -26,6 +27,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
@@ -276,18 +278,13 @@ private fun FolderCard(
         }
         if (expanded && isProject && state.snapshot?.startAgentEnabled == true) {
             val anchor = panes.firstOrNull { state.startAgentTarget(it) != null }
-            val enabled = !mutating && anchor != null
-            Box(
-                Modifier.fillMaxWidth()
-                    .clickable(enabled = enabled, role = Role.Button) { anchor?.let(onStartAgent) }
-                    .heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 8.dp),
-                contentAlignment = Alignment.CenterStart,
+            OutlinedButton(
+                onClick = { anchor?.let(onStartAgent) },
+                enabled = !mutating && anchor != null,
+                modifier = Modifier.heightIn(min = 24.dp).padding(horizontal = 12.dp),
             ) {
-                Text(
-                    "+ new agent",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                Icon(painterResource(R.drawable.ic_add), contentDescription = null, modifier = Modifier.size(18.dp))
+                Text("Start agent", modifier = Modifier.padding(start = 4.dp))
             }
         }
     }
