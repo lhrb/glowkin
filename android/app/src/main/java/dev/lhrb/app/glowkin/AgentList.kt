@@ -19,16 +19,13 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
@@ -54,6 +51,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.LayoutDirection
@@ -65,7 +63,6 @@ import dev.lhrb.app.glowkin.features.connection.domain.PaneTarget
 import dev.lhrb.app.glowkin.features.connection.domain.PaneMode
 import dev.lhrb.app.glowkin.features.connection.domain.Workspace
 import dev.lhrb.app.glowkin.features.connection.domain.WorkspacePane
-import dev.lhrb.app.glowkin.ui.theme.Phosphor
 import dev.lhrb.app.glowkin.ui.theme.PlexMono
 import dev.lhrb.app.glowkin.ui.theme.agentBodyColor
 import dev.lhrb.app.glowkin.ui.theme.terminalMetadata
@@ -150,7 +147,7 @@ internal fun AgentList(
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 16.dp),
         ) {
             item { AgentListNotice(state, mutating, actionError, tab, visibleSections.isEmpty(), onRefresh) }
-            for (section in visibleSections) {
+            for ((index, section) in visibleSections.withIndex()) {
                 val label = section.heading
                 if (section.terminal || label == null) {
                     items(section.panes, key = rowKey) { pane -> paneRow(pane) }
@@ -158,7 +155,10 @@ internal fun AgentList(
                     item(key = section.key) {
                         // Folder keys are snapshot-local. Anchor disclosure to the session and group's first pane.
                         key(state.snapshot?.revision, workspace?.target, section.panes.first().rowKey) {
-                            FolderCard(label, section.panes, state, rowKey, paneRow, onStartAgent, mutating)
+                            FolderCard(
+                                label, section.panes, state, rowKey, paneRow, onStartAgent, mutating,
+                                modifier = Modifier.padding(top = if (index == 0) 0.dp else 24.dp),
+                            )
                         }
                     }
                 }
@@ -203,7 +203,7 @@ private fun AgentListNotice(
             }
             val guidance = when (workspace) {
                 is Workspace.Ready -> when {
-                    workspace.panes.isEmpty() -> "No agents or terminals found. Check that Herd Names is loaded on the PC."
+                    workspace.panes.isEmpty() -> "No agents or terminals found. Check the tmux session on the PC."
                     tab == AgentListTab.TERMINALS -> if (emptyTab) "No terminals found." else null
                     emptyTab -> "No agents found."
                     else -> "Choose an agent to check for Pi chat."
@@ -232,13 +232,11 @@ private fun FolderCard(
     paneRow: @Composable (WorkspacePane) -> Unit,
     onStartAgent: (WorkspacePane) -> Unit,
     mutating: Boolean,
+    modifier: Modifier = Modifier,
 ) {
     var expanded by rememberSaveable { mutableStateOf(true) }
     val isProject = panes.first().folder != null
-    OutlinedCard(
-        modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
-        colors = CardDefaults.outlinedCardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-    ) {
+    Column(modifier.fillMaxWidth()) {
         Row(
             Modifier.fillMaxWidth()
                 .clickable(role = Role.Button, onClickLabel = if (expanded) "Collapse" else "Expand") { expanded = !expanded }
@@ -248,14 +246,14 @@ private fun FolderCard(
                 }
                 .heightIn(min = 56.dp)
                 .padding(horizontal = 12.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (isProject) {
-                Icon(painterResource(R.drawable.ic_agent_folder), null, tint = MaterialTheme.colorScheme.primary)
+                Icon(painterResource(R.drawable.ic_agent_folder), null, Modifier.size(24.dp), tint = MaterialTheme.colorScheme.primary)
             }
             Column(Modifier.weight(1f)) {
-                Text(label, style = MaterialTheme.typography.titleLarge.copy(fontFamily = PlexMono))
+                Text(label, style = MaterialTheme.typography.titleMedium, fontFamily = PlexMono, fontWeight = FontWeight.SemiBold)
                 Text(
                     if (panes.size == 1) "1 agent" else "${panes.size} agents",
                     style = MaterialTheme.typography.bodySmall,
@@ -272,13 +270,11 @@ private fun FolderCard(
         if (expanded) {
             for ((index, pane) in panes.withIndex()) {
                 key(rowKey?.invoke(pane) ?: index) {
-                    HorizontalDivider(Modifier.padding(horizontal = 12.dp), color = MaterialTheme.colorScheme.outlineVariant)
                     paneRow(pane)
                 }
             }
         }
         if (expanded && isProject && state.snapshot?.startAgentEnabled == true) {
-            HorizontalDivider(Modifier.padding(horizontal = 12.dp), color = MaterialTheme.colorScheme.outlineVariant)
             val anchor = panes.firstOrNull { state.startAgentTarget(it) != null }
             val enabled = !mutating && anchor != null
             Box(
@@ -306,7 +302,7 @@ private fun AgentPaneRow(
     val terminal = pane.mode == PaneMode.TERMINAL
     val target = if (terminal) state.paneTarget(pane) else state.chatTarget(pane)
     val unread = pane.unread && !state.stale
-    val topic = pane.topic.takeUnless { state.stale }
+    val topic = pane.topic.takeUnless { terminal || state.stale }
     val activity = pane.activity.takeIf { target != null }
     val indicator = when {
         activity == PaneActivity.NEEDS_INPUT -> PaneIndicator.NEEDS_INPUT
@@ -355,7 +351,7 @@ private fun AgentPaneRow(
                     painterResource(R.drawable.ic_agent_body),
                     contentDescription = null,
                     modifier = Modifier.matchParentSize(),
-                    tint = agentBodyColor(pane.name),
+                    tint = pane.name?.let(::agentBodyColor) ?: MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Icon(
                     painterResource(R.drawable.ic_agent_details),
@@ -366,15 +362,30 @@ private fun AgentPaneRow(
             }
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            val statusStyle = MaterialTheme.typography.bodySmall.toSpanStyle()
-                .copy(color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Text(
-                text = buildAnnotatedString {
-                    append(pane.name)
-                    if (working) withStyle(statusStyle) { append("  ·\u00A0${PaneIndicator.WORKING.description}") }
-                },
-                style = MaterialTheme.typography.titleMedium,
-            )
+            if (terminal) {
+                Text(
+                    pane.workingDirectory ?: "Terminal",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontFamily = PlexMono,
+                )
+                if (working) {
+                    Text(
+                        PaneIndicator.WORKING.description,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            } else {
+                val statusStyle = MaterialTheme.typography.bodySmall.toSpanStyle()
+                    .copy(color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(
+                    text = buildAnnotatedString {
+                        append(pane.name ?: "Agent")
+                        if (working) withStyle(statusStyle) { append("  ·\u00A0${PaneIndicator.WORKING.description}") }
+                    },
+                    style = MaterialTheme.typography.titleMedium,
+                )
+            }
             if (topic != null) {
                 Text(
                     topic,
@@ -383,15 +394,6 @@ private fun AgentPaneRow(
                     maxLines = if (largeText) 2 else 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-            }
-            if (terminal) {
-                pane.folder?.let {
-                    Text(
-                        it.name,
-                        style = MaterialTheme.typography.terminalMetadata,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
             }
             val blocker = when {
                 !pane.eligible -> "A tmux hook blocks access. Check the tmux configuration on the PC."

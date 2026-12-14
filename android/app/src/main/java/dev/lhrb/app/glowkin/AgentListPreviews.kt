@@ -36,6 +36,7 @@ private fun AgentListNewAgentPreview() = AgentListPreview(
 )
 
 @Preview(name = "Workspace · Terminals tab", widthDp = 390, heightDp = 740)
+@Preview(name = "Workspace · Terminals tab, large text", widthDp = 320, heightDp = 740, fontScale = 1.4f)
 @Composable
 private fun AgentListTerminalsPreview() {
     val project = WorkspaceFolder("0", "website-redesign")
@@ -50,7 +51,14 @@ private fun AgentListTerminalsPreview() {
                     "workbench",
                     listOf(
                         WorkspacePane("@1", "Build Agent", "%1", project, mode = PaneMode.PI),
-                        WorkspacePane("@1", "Build Agent", "%2", project, mode = PaneMode.TERMINAL),
+                        WorkspacePane(
+                            "@1", "Build Agent", "%2", project,
+                            activity = PaneActivity.IDLE,
+                            mode = PaneMode.TERMINAL,
+                            topic = "Prepare the deployment",
+                            workingDirectory = "/home/dev/workspaces/website-redesign/deployment/staging-overrides",
+                        ),
+                        WorkspacePane("@1", null, "%3", project, mode = PaneMode.TERMINAL, eligible = false),
                     ),
                 ),
                 startAgentEnabled = true,
@@ -139,7 +147,7 @@ private val previewInventory = ConnectionState(
                     activity = PaneActivity.DONE,
                     mode = PaneMode.PI,
                 ),
-                WorkspacePane("@7", "Hook-blocked pane", "%7", eligible = false),
+                WorkspacePane("@7", null, "%7", eligible = false),
             ),
         ),
     ),
