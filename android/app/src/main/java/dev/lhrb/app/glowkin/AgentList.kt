@@ -1,8 +1,14 @@
 package dev.lhrb.app.glowkin
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,6 +26,7 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -36,6 +43,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -47,8 +55,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -59,14 +69,15 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import dev.lhrb.app.glowkin.features.connection.domain.ChangeOutcome
+import dev.lhrb.app.glowkin.features.connection.domain.ClosePaneImpact
 import dev.lhrb.app.glowkin.features.connection.domain.ClosePaneTarget
-import dev.lhrb.app.glowkin.features.connection.domain.closePaneTarget
 import dev.lhrb.app.glowkin.features.connection.domain.ConnectionState
 import dev.lhrb.app.glowkin.features.connection.domain.PaneActivity
 import dev.lhrb.app.glowkin.features.connection.domain.PaneTarget
 import dev.lhrb.app.glowkin.features.connection.domain.PaneMode
 import dev.lhrb.app.glowkin.features.connection.domain.Workspace
 import dev.lhrb.app.glowkin.features.connection.domain.WorkspacePane
+import dev.lhrb.app.glowkin.features.connection.domain.closePaneTarget
 import dev.lhrb.app.glowkin.ui.theme.PlexMono
 import dev.lhrb.app.glowkin.ui.theme.agentBodyColor
 import dev.lhrb.app.glowkin.ui.theme.terminalMetadata
@@ -137,16 +148,27 @@ internal fun AgentList(
         if (panes.distinctBy { it.rowKey }.size == panes.size) ({ it.rowKey }) else null
     }
     var confirmation by remember { mutableStateOf<ClosePaneConfirmation?>(null) }
+    var revealed by remember(tab, mutating, state.stale, state.needsReconciliation) {
+        mutableStateOf<ClosePaneTarget?>(null)
+    }
     val paneRow: @Composable (WorkspacePane) -> Unit = { pane ->
-        val closeTarget = onClosePane?.let { state.closePaneTarget(pane) }
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            AgentPaneRow(pane, state, onSelectPane, Modifier.weight(1f))
-            if (closeTarget != null) {
-                val label = pane.displayName
-                ClosePaneRowActions(label, closeTarget, mutating) {
-                    confirmation = ClosePaneConfirmation(closeTarget, label)
+        val closeTarget = state.closePaneTarget(pane)?.takeIf {
+            onClosePane != null && !mutating && it.impact != ClosePaneImpact.FINAL_PANE
+        }
+        SwipeCloseRow(
+            revealed = closeTarget != null && revealed == closeTarget,
+            onReveal = closeTarget?.let { target -> { show -> revealed = if (show) target else null } },
+            onClose = closeTarget?.let { target ->
+                {
+                    revealed = null
+                    confirmation = ClosePaneConfirmation(target, pane.displayName)
                 }
-            }
+            },
+        ) { closeAction ->
+            AgentPaneRow(pane, state, { target ->
+                revealed = null
+                onSelectPane(target)
+            }, closeAction)
         }
     }
     confirmation?.let { shown ->
@@ -329,7 +351,7 @@ private fun AgentPaneRow(
     pane: WorkspacePane,
     state: ConnectionState,
     onSelectPane: (PaneTarget) -> Unit,
-    modifier: Modifier,
+    closeAction: CustomAccessibilityAction?,
 ) {
     val terminal = pane.mode == PaneMode.TERMINAL
     val target = if (terminal) state.paneTarget(pane) else state.chatTarget(pane)
@@ -363,9 +385,10 @@ private fun AgentPaneRow(
     val working = indicator == PaneIndicator.WORKING
     val rowSemantics = Modifier.semantics(mergeDescendants = true) {
         if (!working && description != null) stateDescription = description
+        if (closeAction != null) customActions = listOf(closeAction)
     }
     Row(
-        modifier.then(action).then(rowSemantics)
+        Modifier.fillMaxWidth().then(action).then(rowSemantics)
             .heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -444,16 +467,38 @@ private val WorkspacePane.displayName: String
     get() = if (mode == PaneMode.TERMINAL) workingDirectory ?: "Terminal" else name ?: "Agent"
 
 @Composable
-private fun ClosePaneRowActions(label: String, target: ClosePaneTarget, busy: Boolean, onRequest: () -> Unit) {
-    var expanded by remember(target) { mutableStateOf(false) }
-    Box {
-        IconButton(onClick = { expanded = true }, enabled = !busy, modifier = Modifier.size(48.dp)) {
-            Icon(painterResource(R.drawable.ic_more_vert), contentDescription = "Pane actions for $label")
+private fun SwipeCloseRow(
+    revealed: Boolean,
+    onReveal: ((Boolean) -> Unit)?,
+    onClose: (() -> Unit)?,
+    content: @Composable (CustomAccessibilityAction?) -> Unit,
+) {
+    var travel by remember { mutableFloatStateOf(0f) }
+    val threshold = with(LocalDensity.current) { 40.dp.toPx() }
+    val dragState = rememberDraggableState { travel += it }
+    Row(
+        Modifier.fillMaxWidth().draggable(
+            dragState, Orientation.Horizontal, enabled = onReveal != null,
+            reverseDirection = LocalLayoutDirection.current == LayoutDirection.Rtl,
+            onDragStarted = { travel = 0f },
+            onDragStopped = {
+                if (travel <= -threshold) onReveal?.invoke(true)
+                if (travel >= threshold && revealed) onReveal?.invoke(false)
+            },
+        ),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.weight(1f)) {
+            content(onClose?.takeUnless { revealed }?.let { CustomAccessibilityAction("Close") { it(); true } })
         }
-        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-            ClosePaneMenuItem(target, busy) {
-                expanded = false
-                onRequest()
+        AnimatedVisibility(visible = revealed, enter = expandHorizontally(), exit = shrinkHorizontally()) {
+            TextButton(
+                onClick = { if (revealed) onClose?.invoke() },
+                enabled = revealed && onClose != null,
+                modifier = Modifier.heightIn(min = 48.dp),
+                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+            ) {
+                Text("Close")
             }
         }
     }

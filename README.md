@@ -37,7 +37,7 @@ If you start Pi in the pane and the bridge verifies its chat registration, Andro
 
 Use tmux 3.8 or later and start the bridge with `./server/run-server.sh --enable-close-pane` (add `--bind` as needed). The flag is off by default. Only enable it on a trusted network: any peer that can reach the bridge can close eligible panes and stop their running work.
 
-In **Agents** or **Terminals**, open the row’s **⋮** menu, choose **Close pane…**, then confirm. Closing a split pane leaves its siblings open. Closing a window's only pane also closes the window. Android cannot close the last pane of the tmux session. See the [API contract](docs/workspace-pane-mode-api.md#close-pane).
+In **Agents** or **Terminals**, swipe an eligible row left to reveal **Close**, then tap it and confirm. In chat, use **⋮ → Close agent**. In Terminal detail, use **⋮ → Close**. Closing a split pane leaves its siblings open. Closing a window's only pane also closes the window. Android cannot close the last pane of the tmux session. See the [API contract](docs/workspace-pane-mode-api.md#close-pane).
 
 ## Run Pi prompts and skills from Android
 

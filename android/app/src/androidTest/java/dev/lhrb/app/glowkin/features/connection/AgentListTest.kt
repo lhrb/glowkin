@@ -84,19 +84,46 @@ class AgentListTest {
         server.split = true
         click("Refresh")
         awaitWindow("Moss")
-        compose.onNodeWithContentDescription("Pane actions for Moss").assertDoesNotExist()
         compose.onNodeWithText("Fern").assertHasNoClickAction()
 
         click("Moss")
         awaitWindow("Exact sibling chat")
-        compose.onNodeWithContentDescription("Conversation actions").performClick()
-        compose.onNodeWithText("Connection").assertIsDisplayed()
-        compose.onNodeWithText("Close pane…").assertDoesNotExist()
-        pressBack()
+        openOnlyDetailAction("Conversation actions", "Close agent")
+        cancelCloseConfirmation()
         compose.onNodeWithContentDescription("Back to agents").performClick()
 
         click("Preexisting editor")
         awaitWindow("Exact editor chat")
+        compose.onNodeWithContentDescription("Conversation actions").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Back to agents").performClick()
+        compose.onNodeWithContentDescription("Settings").performClick()
+        compose.onNodeWithText("Connection").assertIsDisplayed().performClick()
+        compose.onNodeWithText("PC bridge").assertIsDisplayed()
+    }
+
+    @Test fun agentAndTerminalRowsRevealCloseWithSwipeAndRequireConfirmation() = withApp(grouped = true) { server ->
+        server.split = true
+        click("Refresh")
+        awaitWindow("Moss")
+        assertSwipeClose("Moss")
+
+        click("Terminals")
+        assertSwipeClose(ShellPath)
+    }
+
+    @Test fun terminalActionsOfferOnlyCloseWhileTheBridgeAllowsIt() = withApp(grouped = true) { server ->
+        server.split = true
+        click("Refresh")
+        awaitWindow("Moss")
+        click("Terminals")
+        click(ShellPath)
+        awaitWindow(ShellOutput)
+        openOnlyDetailAction("Terminal actions", "Close")
+        cancelCloseConfirmation()
+
+        server.closePaneEnabled = false
+        awaitWindow(ShellOutputWithCloseDisabled)
+        compose.onNodeWithContentDescription("Terminal actions").assertDoesNotExist()
     }
 
     @Test fun activityLabelsReplaceCanCheckWithoutChangingTheExactTarget() = withApp(grouped = true) { server ->
@@ -202,6 +229,38 @@ class AgentListTest {
         assertEquals(top, window.getUnclippedBoundsInRoot().top)
     }
 
+    private fun assertSwipeClose(label: String) {
+        compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasText(label))
+        val row = compose.onNodeWithText(label).assertIsDisplayed()
+        val close = compose.onNodeWithText("Close")
+        compose.onNodeWithContentDescription("Pane actions for $label").assertDoesNotExist()
+        close.assertIsNotDisplayed()
+
+        row.performTouchInput { swipeLeft() }
+        close.assertIsDisplayed().assertIsEnabled().assertHasClickAction()
+        row.performTouchInput { swipeRight() }
+        close.assertIsNotDisplayed()
+
+        row.performTouchInput { swipeLeft() }
+        close.assertIsDisplayed().performTouchInput { click() }
+        cancelCloseConfirmation()
+    }
+
+    private fun openOnlyDetailAction(description: String, label: String) {
+        compose.onNodeWithContentDescription(description).assertIsDisplayed().performClick()
+        val popupAction = hasAnyAncestor(isPopup()) and hasClickAction()
+        compose.onAllNodes(popupAction).assertCountEquals(1)
+        compose.onNode(popupAction and hasText(label)).assertIsDisplayed().performClick()
+    }
+
+    private fun cancelCloseConfirmation() {
+        val inDialog = hasAnyAncestor(isDialog())
+        compose.onNode(inDialog and hasText("Close?")).assertIsDisplayed()
+        compose.onNode(inDialog and hasText("Close")).assertIsDisplayed().assertIsEnabled().assertHasClickAction()
+        compose.onNode(inDialog and hasText("Cancel")).performClick()
+        compose.onNode(isDialog()).assertDoesNotExist()
+    }
+
     private fun assertRowsInOrder(vararg labels: String) {
         val tops = labels.map { name -> compose.onNodeWithText(name).assertIsDisplayed().getUnclippedBoundsInRoot().top }
         assertTrue(tops.zipWithNext().all { (before, after) -> before < after })
@@ -239,6 +298,7 @@ class AgentListTest {
     private class WorkspaceServer(private val longList: Boolean, private val grouped: Boolean) : AutoCloseable {
         @Volatile var moved = false
         @Volatile var split = false
+        @Volatile var closePaneEnabled = true
         @Volatile var editorActivity: String? = null
         @Volatile var snapshotGate: CountDownLatch? = null
         @Volatile var pcWindow = false
@@ -260,6 +320,7 @@ class AgentListTest {
                                 put(line.substringBefore(':').lowercase(), line.substringAfter(':').trim())
                             }
                         }
+                        var contentType = "application/json"
                         val (status, body) = when (request) {
                             "GET /v1/connection/snapshot HTTP/1.1" -> {
                                 snapshotGate?.await(8, TimeUnit.SECONDS)
@@ -287,11 +348,18 @@ class AgentListTest {
                                 }
                                 "404 Not Found" to ""
                             }
+                            "POST /v1/workspace/read-pane HTTP/1.1" -> {
+                                val json = JSONObject(reader.readBody(headers))
+                                check(grouped && split && json.targets(4, 6)) { "Unexpected terminal target: $json" }
+                                contentType = "text/plain; charset=utf-8"
+                                // Mark the read after polling observes the revoked capability.
+                                "200 OK" to if (closePaneEnabled) ShellOutput else ShellOutputWithCloseDisabled
+                            }
                             else -> error("Unexpected request: $request")
                         }
                         val payload = body.toByteArray()
                         client.getOutputStream().apply {
-                            write(("HTTP/1.1 $status\r\nContent-Type: application/json\r\n" +
+                            write(("HTTP/1.1 $status\r\nContent-Type: $contentType\r\n" +
                                 "Content-Length: ${payload.size}\r\nConnection: close\r\n\r\n").toByteArray())
                             write(payload)
                             flush()
@@ -312,14 +380,16 @@ class AgentListTest {
                 val secondKey = "opaque " // Distinct from "opaque", despite the same display name.
                 val movingKey = if (moved) secondKey else "opaque"
                 val activityField = editorActivity?.let { ",\"activity\":\"$it\"" }.orEmpty()
-                val siblings = if (split) """
+                val extraPanes = if (split) """
                     {"windowId":"@0","name":"Moss","paneId":"%4","mode":"pi","piInstanceId":"${"a".repeat(32)}","folder":{"key":"opaque","name":"work"}},
                     {"windowId":"@0","name":"Fern","paneId":"%5","folder":{"key":"opaque","name":"work"},"eligible":false},
+                    {"windowId":"@4","paneId":"%6","mode":"terminal","workingDirectory":"$ShellPath"},
                 """ else ""
-                return """{"protocolVersion":1,"revision":"bridge","workspace":{"status":"ready",
+                return """{"protocolVersion":1,"revision":"bridge","closePaneEnabled":${split && closePaneEnabled},
+                    "workspace":{"status":"ready",
                     "session":{"id":"${'$'}0","name":"work","generation":"first-generation","panes":[
                     {"windowId":"@0","name":"Preexisting editor","paneId":"%0","folder":{"key":"opaque","name":"work"}$activityField},
-                    $siblings
+                    $extraPanes
                     {"windowId":"@1","name":"Other editor","paneId":"%1","folder":{"key":"$secondKey","name":"work"}},
                     {"windowId":"@2","name":"Moving tests","paneId":"%2","folder":{"key":"$movingKey","name":"work"}},
                     {"windowId":"@3","paneId":"%3","name":"Hook-blocked pane","eligible":false}]}}}"""
@@ -379,3 +449,7 @@ class AgentListTest {
         }
     }
 }
+
+private const val ShellPath = "/fixtures/shell"
+private const val ShellOutput = "Exact terminal output"
+private const val ShellOutputWithCloseDisabled = "Close disabled; terminal still readable"

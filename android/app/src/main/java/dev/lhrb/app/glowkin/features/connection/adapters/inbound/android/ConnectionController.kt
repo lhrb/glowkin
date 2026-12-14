@@ -142,6 +142,13 @@ internal data class PanePreview(
         return state.closePaneTarget(row)?.takeIf { it.instanceId == live.instanceId }
     }
 
+    fun terminalCloseTarget(state: ConnectionState): ClosePaneTarget? {
+        val chosen = selection ?: return null
+        if (!chosen.terminal || terminal?.status != TerminalStatus.LIVE || chosen.freshMode(state) != PaneMode.TERMINAL) return null
+        val row = state.readablePane(chosen.target) ?: return null
+        return state.closePaneTarget(row)
+    }
+
     val chatCloseBusy: Boolean get() = draft?.pending != null || stop.pending || changes?.request == GitChangesRequest.COMMIT
 
     fun modelSettingsTarget(state: ConnectionState): PiWorkspaceTarget? =
@@ -336,7 +343,7 @@ internal class ConnectionController @Inject constructor(
                     connection.closePane(target) {
                         when {
                             token != epoch -> ChangeOutcome.NOT_CONNECTED
-                            chosen != null && (selection !== chosen || preview.chatCloseTarget(connection.state) != target) ->
+                            chosen != null && !matchesCloseSelection(chosen, connection.state, target) ->
                                 ChangeOutcome.TARGET_UNAVAILABLE
                             else -> transport.closePane(target)
                         }
@@ -351,6 +358,16 @@ internal class ConnectionController @Inject constructor(
                     if (foreground) display(connection.state)
                 }
             }
+        }
+    }
+
+    private fun matchesCloseSelection(chosen: PaneSelection, state: ConnectionState, target: ClosePaneTarget): Boolean {
+        if (selection !== chosen) return false
+        return if (chosen.terminal) {
+            // A queued read can detect Pi before the terminal UI receives the update.
+            chosen.terminalRead is TerminalRead.Output && preview.terminalCloseTarget(state) == target
+        } else {
+            preview.chatCloseTarget(state) == target
         }
     }
 

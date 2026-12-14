@@ -25,10 +25,10 @@ import dev.lhrb.app.glowkin.features.connection.domain.ConnectionState
 internal data class ClosePaneConfirmation(val target: ClosePaneTarget, val label: String)
 
 @Composable
-internal fun ClosePaneMenuItem(target: ClosePaneTarget, busy: Boolean, onRequest: () -> Unit) {
+internal fun ClosePaneMenuItem(label: String, target: ClosePaneTarget, busy: Boolean, onRequest: () -> Unit) {
     val finalPane = target.impact == ClosePaneImpact.FINAL_PANE
     DropdownMenuItem(
-        text = { Text("Close pane…") },
+        text = { Text(label) },
         enabled = !finalPane && !busy,
         onClick = onRequest,
     )
@@ -48,7 +48,7 @@ internal fun ClosePaneDialog(
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Close pane?") },
+        title = { Text("Close?") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Close “${confirmation.label}” and stop work running in this pane?")
@@ -58,7 +58,7 @@ internal fun ClosePaneDialog(
             }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
-        confirmButton = { TextButton(enabled = !busy, onClick = onConfirm) { Text("Close pane") } },
+        confirmButton = { TextButton(enabled = !busy, onClick = onConfirm) { Text("Close") } },
     )
 }
 

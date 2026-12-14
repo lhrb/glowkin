@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -60,6 +61,8 @@ internal fun TerminalScreen(
     onSubmit: () -> Unit,
     onKey: (TerminalInputKey) -> Unit,
     onBack: () -> Unit,
+    actions: @Composable RowScope.() -> Unit = {},
+    notice: @Composable () -> Unit = {},
 ) {
     val colors = MaterialTheme.colorScheme
     val terminalText = MaterialTheme.typography.bodyMedium.copy(fontFamily = PlexMono)
@@ -99,10 +102,12 @@ internal fun TerminalScreen(
                         Icon(painterResource(R.drawable.ic_back), contentDescription = "Back")
                     }
                 },
+                actions = actions,
             )
         },
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
+            notice()
             val status = when (pane.status) {
                 TerminalStatus.LOADING -> "Reading terminal…"
                 TerminalStatus.LIVE -> if (showInput) null else "Read-only terminal."

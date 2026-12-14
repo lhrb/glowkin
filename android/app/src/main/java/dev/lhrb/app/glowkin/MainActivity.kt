@@ -160,7 +160,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 entry<PaneDetail> { destination ->
-                    PaneDestination(destination, onBack = goBack, onConnection = openConnection)
+                    PaneDestination(destination, onBack = goBack)
                 }
             },
         )
@@ -180,7 +180,6 @@ class MainActivity : ComponentActivity() {
     private fun PaneDestination(
         destination: PaneDetail,
         onBack: () -> Unit,
-        onConnection: () -> Unit,
     ) {
         val pane = preview.takeIf {
             val target = it.selection?.target
@@ -192,6 +191,31 @@ class MainActivity : ComponentActivity() {
             workspace?.findPane(chosen.target)
         } else null
         val terminal = pane?.terminal
+        val title = if (terminal != null) workspacePane?.workingDirectory ?: "Terminal" else workspacePane?.name ?: "Pi conversation"
+        val closeTarget = if (terminal != null) pane.terminalCloseTarget(state) else pane?.chatCloseTarget(state)
+        val closeBusy = mutating || (terminal == null && pane?.chatCloseBusy == true)
+        var confirmation by remember(chosen) { mutableStateOf<ClosePaneConfirmation?>(null) }
+        confirmation?.let { shown ->
+            ClosePaneDialog(shown, closeBusy || closeTarget != shown.target,
+                onDismiss = { confirmation = null },
+                onConfirm = {
+                    confirmation = null
+                    if (chosen != null) connection.closePane(shown.target, chosen)
+                },
+            )
+        }
+        val closeActions: @Composable RowScope.() -> Unit = {
+            if (closeTarget != null) {
+                PaneActions(closeTarget, closeBusy, isTerminal = terminal != null) {
+                    confirmation = ClosePaneConfirmation(closeTarget, title)
+                }
+            }
+        }
+        val close = state.closePaneResult?.target
+        val instance = pane?.chat?.instanceId
+        val showCloseNotice = close != null && chosen != null && close.endpoint == chosen.endpoint &&
+            close.pane == chosen.target && close.bridgeRevision == chosen.revision &&
+            if (terminal != null) close.instanceId == null else instance == null || close.instanceId == instance
         if (chosen != null && terminal != null) {
             TerminalScreen(
                 workingDirectory = workspacePane?.workingDirectory,
@@ -203,43 +227,20 @@ class MainActivity : ComponentActivity() {
                 onSubmit = { connection.submitTerminal(chosen) },
                 onKey = { connection.sendTerminalKey(chosen, it) },
                 onBack = onBack,
+                actions = closeActions,
+                notice = {
+                    if (showCloseNotice) ClosePaneNotice(state, Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
+                },
             )
             return
         }
-        val title = workspacePane?.name ?: "Pi conversation"
-        val closeTarget = pane?.chatCloseTarget(state)
-        val closeBusy = mutating || pane?.chatCloseBusy == true
-        var confirmation by remember(chosen) { mutableStateOf<ClosePaneConfirmation?>(null) }
-        confirmation?.let { shown ->
-            ClosePaneDialog(shown, closeBusy || state.stale || state.needsReconciliation,
-                onDismiss = { confirmation = null },
-                onConfirm = {
-                    confirmation = null
-                    if (chosen != null) connection.closePane(shown.target, chosen)
-                },
-            )
-        }
-        DestinationScaffold(
-            topBar = {
-                AppHeader(title, onBack) {
-                    PaneActions(onConnection, closeTarget, closeBusy) {
-                        if (closeTarget != null) confirmation = ClosePaneConfirmation(closeTarget, title)
-                    }
-                }
-            },
-        ) { modifier ->
+        DestinationScaffold(topBar = { AppHeader(title, onBack, actions = closeActions) }) { modifier ->
             if (pane == null) {
                 // A restored key cannot authorize attaching to whatever is now running in this pane.
                 AgentEntryStatus(null, state.error, modifier, selectionLost = true) {}
             } else {
                 Column(modifier.fillMaxSize()) {
-                    val close = state.closePaneResult?.target
-                    val instance = pane.chat?.instanceId
-                    if (close != null && chosen != null && close.endpoint == chosen.endpoint && close.pane == chosen.target &&
-                        close.bridgeRevision == chosen.revision &&
-                        (instance == null || close.instanceId == instance)) {
-                        ClosePaneNotice(state, Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
-                    }
+                    if (showCloseNotice) ClosePaneNotice(state, Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
                     PaneTabs(pane, Modifier.weight(1f))
                 }
             }
@@ -520,19 +521,18 @@ private fun AppHeader(title: String, onBack: (() -> Unit)?, actions: @Composable
 
 @Composable
 private fun PaneActions(
-    onConnection: () -> Unit,
-    closeTarget: ClosePaneTarget?,
+    closeTarget: ClosePaneTarget,
     busy: Boolean,
+    isTerminal: Boolean,
     onClosePane: () -> Unit,
 ) {
-    var expanded by remember { mutableStateOf(false) }
+    var expanded by remember(closeTarget) { mutableStateOf(false) }
     Box {
         IconButton(onClick = { expanded = true }) {
-            Icon(painterResource(R.drawable.ic_more_vert), contentDescription = "Conversation actions")
+            Icon(painterResource(R.drawable.ic_more_vert), contentDescription = if (isTerminal) "Terminal actions" else "Conversation actions")
         }
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-            DropdownMenuItem(text = { Text("Connection") }, onClick = { expanded = false; onConnection() })
-            if (closeTarget != null) ClosePaneMenuItem(closeTarget, busy) {
+            ClosePaneMenuItem(if (isTerminal) "Close" else "Close agent", closeTarget, busy) {
                 expanded = false
                 onClosePane()
             }
