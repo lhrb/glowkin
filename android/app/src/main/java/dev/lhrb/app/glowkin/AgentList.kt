@@ -44,6 +44,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.painterResource
@@ -75,7 +76,7 @@ internal fun AgentListHeader(onConnection: () -> Unit) {
     TopAppBar(
         title = {
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                Icon(painterResource(R.drawable.ic_glowkin_mark), null, Modifier.size(24.dp), tint = Phosphor)
+                Icon(painterResource(R.drawable.ic_glowkin_mark), null, Modifier.size(32.dp), tint = Color.Unspecified)
                 Column {
                     Text("Glowkin", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text("Workspace", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
