@@ -370,6 +370,28 @@ fn encode_snapshot(
             encoded = with_topics;
         }
     }
+    // Display paths never displace existing fields and are only sent with terminal mode.
+    if let Workspace::Ready(session) = workspace
+        && let Some(entries) = body
+            .pointer_mut("/workspace/session/panes")
+            .and_then(Value::as_array_mut)
+    {
+        let mut added = false;
+        for (entry, pane) in entries.iter_mut().zip(&session.panes) {
+            if entry["mode"] == "terminal"
+                && let Some(path) = &pane.working_directory
+            {
+                entry["workingDirectory"] = json!(path);
+                added = true;
+            }
+        }
+        if added {
+            let with_paths = body.to_string();
+            if with_paths.len() <= SNAPSHOT_BODY_LIMIT {
+                encoded = with_paths;
+            }
+        }
+    }
     encoded
 }
 
@@ -380,7 +402,10 @@ fn workspace_json(workspace: &Workspace) -> Value {
                 .panes
                 .iter()
                 .map(|pane| {
-                    let mut entry = json!({"windowId": pane.window_id, "paneId": pane.pane_id, "name": pane.name});
+                    let mut entry = json!({"windowId": pane.window_id, "paneId": pane.pane_id});
+                    if let Some(name) = &pane.name {
+                        entry["name"] = json!(name);
+                    }
                     if !pane.eligible {
                         entry["eligible"] = json!(false);
                     }
@@ -1442,9 +1467,10 @@ mod tests {
                 panes: vec![Pane {
                     window_id: "@0".into(),
                     pane_id: "%0".into(),
-                    name,
+                    name: Some(name),
                     eligible: true,
                     folder: None,
+                    working_directory: None,
                     activity: None,
                     unread: false,
                     mode: Some(PaneMode::Pi),

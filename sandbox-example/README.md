@@ -14,7 +14,7 @@ Use Pi and Node installed under `/usr`, or Pi's managed install under `~/.pi/age
 
 Run `pi` in the tmux pane and log in there if needed. The project is mounted at `/workspace`; use a self-contained checkout, since linked worktrees and files outside the chosen directory may not be visible. Exit tmux to end the sandbox; detaching does not leave a server to reattach to.
 
-If [Pi signals](../pi-tmux-signals/) or [herd names](../tmux-herd-names/) are installed, the sandbox loads them automatically. You don't need to change your host tmux config. The private server is not wired up to the Android app.
+If [Pi signals](../pi-tmux-signals/) is installed, the sandbox loads it automatically. You don't need to change your host tmux config. The private server is not wired up to the Android app.
 
 ## Limits
 

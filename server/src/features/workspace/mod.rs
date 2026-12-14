@@ -34,9 +34,10 @@ pub(crate) struct Session {
 pub(crate) struct Pane {
     pub window_id: String,
     pub pane_id: String,
-    pub name: String,
+    pub name: Option<String>,
     pub eligible: bool,
     pub folder: Option<Folder>,
+    pub working_directory: Option<String>,
     pub activity: Option<PaneActivity>,
     pub unread: bool,
     pub mode: Option<PaneMode>,

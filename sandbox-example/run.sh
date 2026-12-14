@@ -60,10 +60,4 @@ if [[ -x $host_home/.local/bin/pi-tmux-signals && -f $signals/startup.tmux && -f
         --perms 0700 --dir "$home/.local/state/glowkin-pi/work")
 fi
 
-herd=$host_share/glowkin-tmux/herd.tmux
-if [[ -x $host_home/.local/bin/tmux-herd-names && -f $herd ]]; then
-    args+=(--ro-bind "$host_home/.local/bin/tmux-herd-names" "$home/.local/bin/tmux-herd-names"
-        --ro-bind "$herd" "$data/glowkin-tmux/herd.tmux")
-fi
-
 exec bwrap "${args[@]}" -- /usr/bin/tmux -S /tmp/glowkin-tmux.sock -f /sandbox.tmux.conf new-session -s sandbox

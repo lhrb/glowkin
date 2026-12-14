@@ -1,36 +1,32 @@
-# Glowkin herd names for tmux
+# Glowkin herd names for Pi
 
-Glowkin uses the nonempty pane-local `@glowkin-name` as the mobile pane name.
-New panes get unique labels on their tmux server, such as `Pip` or `Moss`.
-Once the short roster is full, new panes get numbered names such as `Pip-17`.
-Labels stay with their panes when moved. Leave `@glowkin-name` to the helper.
+The `pi-chat` extension assigns a pane-local `@glowkin-name` when it registers an interactive Pi agent in tmux. Names are unique on the tmux server, such as `Pip` or `Moss`. If the roster is full, agents get numbered names such as `Pip-17`. Pi clears its label on shutdown. Terminals do not get names, and the helper never renames tmux windows.
 
-On PC, new unnamed windows still get a short herd name when one is free.
-The first pane shares that name if it is also free among panes. When the
-window roster is full, tmux keeps its default window name. Explicit names
-from `new-window -n` or `new-session -n` are left untouched. You can rename
-any window with `Ctrl+b ,` without changing its mobile pane labels.
+## Install
 
-From the repository root, install the Rust helper and tmux config:
+Use tmux 3.8 or later and the current [`pi-chat` extension](../pi-chat/extension.ts). From the repository root:
 
 ```sh
 cargo install --locked --path tmux-herd-names --root "$HOME/.local"
-install -Dm644 tmux-herd-names/herd.tmux "$HOME/.local/share/glowkin-tmux/herd.tmux"
 ```
 
-Add this line to the tmux config for each server you want to opt in:
+Restart Pi in tmux to register with the updated extension. If the helper is missing, chat still registers without a herd name.
 
-```tmux
-source-file ~/.local/share/glowkin-tmux/herd.tmux
+## Remove the old tmux hooks
+
+If you installed the old version, remove the line sourcing `~/.local/share/glowkin-tmux/herd.tmux` from your tmux config. A fresh server needs no other cleanup. To keep an existing server, quit its Pi agents, set `socket` to that server's socket, and run:
+
+```sh
+socket=/path/to/tmux.sock
+for hook in after-new-window after-new-session after-split-window; do
+    tmux -S "$socket" set-hook -gu "${hook}[18766]"
+done
+tmux -S "$socket" list-panes -a -F '#{pane_id}' | sort -u |
+    while IFS= read -r pane; do
+        tmux -S "$socket" set-option -pqu -t "$pane" @glowkin-name
+    done
 ```
 
-Use a tmux version with the `O/p` and `O/w` format loops (verified on 3.8).
-Keep all three hooks enabled: `after-new-window`, `after-new-session`, and
-`after-split-window`. Reload the config to label new panes. Existing panes
-are not backfilled and do not appear on mobile without a label. Recreate
-those panes or restart the tmux server after saving your work. The helper
-does not require Pi or Pi signals.
+Restart Pi to assign agent names. Leave existing window names intact: tmux does not distinguish an old generated window name from a manually set one.
 
-For automatic Pi conversation topics beside herd names in `Ctrl+b w`, see [Pi signals](../pi-tmux-signals/README.md).
-
-Verify on a private server with `bash tmux-herd-names/tests/verify.sh`.
+Verify the helper on a private server with `bash tmux-herd-names/tests/verify.sh`.

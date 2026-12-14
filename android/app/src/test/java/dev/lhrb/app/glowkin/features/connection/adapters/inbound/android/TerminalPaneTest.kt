@@ -8,7 +8,7 @@ class TerminalPaneTest {
     private val endpoint = Endpoint.parse("localhost", 8080)
     private val session = SessionTarget("session", "generation")
     private val target = PaneTarget(session, "window", "pane")
-    private val window = WorkspacePane("window", "shell", "pane", mode = PaneMode.TERMINAL)
+    private val window = WorkspacePane("window", null, "pane", mode = PaneMode.TERMINAL, workingDirectory = "/home/user")
 
     private fun state(window: WorkspacePane = this.window, input: Boolean = true) = ConnectionState(
         endpoint, ConnectionStatus.CONNECTED, Snapshot(
@@ -28,6 +28,16 @@ class TerminalPaneTest {
         assertTrue(open.terminal)
         assertTrue(open.allowsTerminalInput(unknown))
         assertFalse(open.allowsTerminalInput(pi))
+    }
+
+    @Test fun changingDirectoryKeepsTheSameUnnamedTerminalTarget() {
+        val before = state()
+        val moved = window.copy(workingDirectory = "/home/user/projects")
+        val after = state(moved)
+        val chosen = PaneSelection.forOpen(before, after, target)!!
+        assertEquals(target, after.paneTarget(moved))
+        assertTrue(chosen.terminal)
+        assertTrue(chosen.allowsTerminalInput(after))
     }
 
     @Test fun terminalInputRequiresAnOptInAndAFreshExactTarget() {

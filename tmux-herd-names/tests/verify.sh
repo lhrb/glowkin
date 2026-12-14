@@ -3,7 +3,7 @@ set -euo pipefail
 
 product=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 tmp=$(mktemp -d)
-t() { tmux -S "$tmp/socket" "$@"; }
+t() { tmux -N -S "$tmp/socket" "$@"; }
 cleanup() {
   t kill-server >/dev/null 2>&1 || true
   rm -rf -- "$tmp"
@@ -14,11 +14,11 @@ cargo build --quiet --locked --manifest-path "$product/Cargo.toml" --target-dir 
 export HOME=$tmp/home SHELL=/bin/sh
 bin=$HOME/.local/bin/tmux-herd-names
 install -Dm755 "$tmp/target/debug/tmux-herd-names" "$bin"
-name() { t display-message -p -t "$1" '#{window_name}'; }
-pane() { t display-message -p -t "$1" '#{pane_id}'; }
+
 label() { t show-options -pqv -t "$1" @glowkin-name; }
-new() { t new-window -dP -F '#{window_id}' -t "$1:" "${@:2}"; }
-split() { t split-window -dP -F '#{pane_id}' -t "$1"; }
+marker() { t set-option -p -t "$1" @glowkin-chat "$2"; }
+allocate() { "$bin" "$tmp/socket" "$1" "$2" "$3"; }
+windows() { t list-windows -a -F '#{window_id} #{window_name} #{automatic-rename}' | sort; }
 expect() {
   if [[ $1 != "$2" ]]; then
     printf 'Expected <%s>, got <%s>\n' "$2" "$1" >&2
@@ -26,119 +26,73 @@ expect() {
   fi
 }
 
-# The first new-session loads the hook and names its own window.
-t -f "$product/herd.tmux" new-session -ds one
-expect "$(name @0)" Pip
-expect "$(label %0)" Pip
+first=$(tmux -S "$tmp/socket" -f /dev/null new-session -dPs one -F '#{pane_id}')
+second=$(t split-window -dP -t "$first" -F '#{pane_id}')
+expect "$(t display-message -p -t one: '#{pane_id}')" "$first"
+expect "$(label "$first")" ''
+expect "$(label "$second")" ''
+original_windows=$(windows)
 
-# Simulate a pre-install pane and a default-named window that grouping must not touch.
-t set-option -pu -t %0 @glowkin-name
-t rename-window -t one: seed
-t set-window-option -g automatic-rename off
-t set-window-option -u -t one: automatic-rename
-t new-session -ds two -n Pip
-t set-option -p -t "$(pane @1)" @glowkin-name existing
-t set-hook -g 'after-new-window[18765]' 'set-option -sq @other-hook ran'
-t source-file "$product/herd.tmux"
-t source-file "$product/herd.tmux"
-t new-session -ds grouped -t one
-expect "$(name @0)" seed
-expect "$(label %0)" ''
-t kill-session -t grouped
-t rename-window -t @0 seed
-t new-session -ds fresh
-expect "$(name fresh:)" Moss
-expect "$(label "$(pane fresh:)")" Moss  # Prefer the new PC name even though Pip is free.
-t kill-session -t fresh
-t new-session -ds group-leader -t new-group
-expect "$(name group-leader:)" Moss
-expect "$(label "$(pane group-leader:)")" Moss
-t kill-session -t group-leader
-t new-session -ds named -n custom
-expect "$(name named:)" custom
-expect "$(label "$(pane named:)")" Pip
-t kill-session -t named
-t set-window-option -g automatic-rename on
+generation=$(t display-message -p -t "$first" '#{pid}-#{start_time}')
+active=active:0123456789abcdef0123456789abcdef
+replacement=active:fedcba9876543210fedcba9876543210
 
-# An inherited option is not a pane label and must not reserve a roster name.
+# Inherited options are neither active registrations nor reserved pane names.
+t set-option -gw @glowkin-chat "$active"
 t set-option -gw @glowkin-name Pip
-explicit=$(new two -n Fern)
-first=$(new one)
-expect "$(name "$first")" Moss
-expect "$(label "$(pane "$first")")" Moss
-expect "$(name "$explicit")" Fern
-expect "$(label "$(pane "$explicit")")" Pip
-expect "$(label %0)" ''
-expect "$(name @0)" seed
-expect "$(name @1)" Pip
-expect "$(t show-options -sv @other-hook)" ran
-t rename-window -t "$first" custom
-second=$(new two)
-expect "$(name "$first")" custom
-expect "$(label "$(pane "$first")")" Moss
-expect "$(name "$second")" Moss
-expect "$(label "$(pane "$second")")" Fern
-t kill-window -t "$second"
-t set-window-option -g automatic-rename off
-expect "$(name "$(new one)")" Moss
+allocate "$first" "$generation" "$active"
+expect "$(label "$first")" ''
+t set-option -gwu @glowkin-chat
 
-# Fill the remaining 13 slots from both sessions at once.
-workers=()
-for i in {1..13}; do
+marker "$first" "$active"
+allocate "$first" "${generation%-*}-1" "$active"
+expect "$(label "$first")" ''
+allocate "$first" "$generation" "$replacement"
+expect "$(label "$first")" ''
+allocate "$first" "$generation" "$active"
+expect "$(label "$first")" Pip
+
+marker "$second" "$active"
+allocate "$second" "$generation" "$active"
+allocate "$second" "$generation" "$active"
+expect "$(label "$second")" Moss
+expect "$(windows)" "$original_windows"
+
+# Simulate Pi releasing the first pane and replacing the second registration.
+t set-option -pu -t "$first" @glowkin-chat \; set-option -pu -t "$first" @glowkin-name
+marker "$second" "$replacement"
+allocate "$first" "$generation" "$active"
+expect "$(label "$first")" ''
+allocate "$second" "$generation" "$replacement"
+expect "$(label "$second")" Moss  # Keep the existing name even though Pip is free.
+
+# Concurrent registrations share one roster across sessions and get unique overflow labels.
+other=$(t new-session -dPs two -n custom -F '#{pane_id}')
+panes=("$other")
+for i in {1..16}; do
   session=one
   (( i % 2 )) || session=two
-  new "$session" > "$tmp/window-$i" &
-  workers+=("$!")
+  panes+=("$(t new-window -dP -t "$session:" -F '#{pane_id}')")
 done
-for worker in "${workers[@]}"; do wait "$worker"; done
-for i in {1..13}; do name "$(<"$tmp/window-$i")"; done > "$tmp/names"
-expect "$(sort -u "$tmp/names" | wc -l)" 13
-t set-window-option -g automatic-rename on
-expect "$(t list-windows -a -F '#{automatic-rename}' | sort -u)" 0
-expect "$(t list-windows -a -F '#{window_name}' | sort -u | wc -l)" 18
-fallback=$(new two)
-expect "$(t display-message -p -t "$fallback" '#{automatic-rename}')" 1
-fallback_pane=$(pane "$fallback")
-[[ $(label "$fallback_pane") =~ ^Pip-[0-9]+$ ]]
-
-# A detached split must name the new pane, not the active pane in that window.
-parent=$(pane "$explicit")
-child=$(split "$parent")
-expect "$(pane "$explicit")" "$parent"
-expect "$(label "$parent")" Pip
-child_label=$(label "$child")
-expect "$child_label" "Pip-$((${child#%} + 1))"
-
-# Mix window and split hook clients; every live, eligible pane keeps a unique label.
+original_windows=$(windows)
 workers=()
-for i in {1..4}; do
-  (window=$(new two -n parallel); split "$(pane "$window")" > /dev/null) &
-  workers+=("$!")
-  split "$(pane "$(<"$tmp/window-$i")")" > /dev/null &
+for id in "${panes[@]}"; do
+  (marker "$id" "$active"; allocate "$id" "$generation" "$active") &
   workers+=("$!")
 done
 for worker in "${workers[@]}"; do wait "$worker"; done
-pane_ids=$(t list-panes -a -F '#{pane_id}' | sort -u)
-while read -r id; do
-  [[ $id != %0 ]] || continue
+for id in "${panes[@]}"; do
   value=$(label "$id")
-  [[ -n $value ]]
+  case $value in
+    Pip-*) expect "$value" "Pip-$((${id#%} + 1))" ;;
+    *) [[ -n $value ]] ;;
+  esac
   printf '%s\n' "$value"
-done <<< "$pane_ids" > "$tmp/labels"
-expect "$(sort -u "$tmp/labels" | wc -l)" "$(wc -l < "$tmp/labels")"
-
-t join-pane -d -s "$child" -t "$first"
-expect "$(t display-message -p -t "$child" '#{window_id}')" "$first"
-expect "$(label "$child")" "$child_label"
-"$bin" "$tmp/socket" "$child"
-expect "$(label "$child")" "$child_label"
-expect "$(name "$first")" custom
-expect "$(name "$explicit")" Fern
-
-t kill-window -t "$(<"$tmp/window-1")"
-mv -- "$bin" "$tmp/helper-disabled"
-opened=$(t new-window -dP -F 'opened #{window_id}' -t two:)
-expect "${opened%% *}" opened
-expect "$(t display-message -p -t "${opened#* }" '#{automatic-rename}')" 1
-expect "$(label "$(split "$(pane "${opened#* }")")")" ''
-printf '%s\n' 'tmux herd names verified'
+done > "$tmp/labels"
+printf '%s\n' "$(label "$second")" >> "$tmp/labels"
+expect "$(sort -u "$tmp/labels" | wc -l)" 18
+expect "$(grep -v '^Pip-' "$tmp/labels" | sort | paste -sd ' ' -)" \
+  'Bramble Clover Fawn Fern Finch Lark Moss Moth Nettle Newt Otter Pip Tansy Thistle Wisp Wren'
+expect "$(windows)" "$original_windows"
+expect "$(label "$first")" ''
+printf '%s\n' 'tmux agent herd names verified'

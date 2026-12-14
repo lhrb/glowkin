@@ -8,7 +8,7 @@ const HERD: &[&str] = &[
 ];
 const PANE_NAME: &str = "@glowkin-name";
 const LOCAL_PANE_NAME: &str = "#{O/p:#{?#{==:#{option_name},@glowkin-name},#{option_value},}}";
-const LOCAL_AUTO_RENAME: &str = "#{O/w:#{?#{==:#{option_name},automatic-rename},1,}}";
+const LOCAL_MARKER: &str = "#{O/p:#{?#{==:#{option_name},@glowkin-chat},#{option_value},}}";
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
@@ -23,88 +23,80 @@ fn main() -> ExitCode {
 }
 
 fn assign(args: &[OsString]) -> std::io::Result<bool> {
-    let (socket, pane, window) = match args {
-        [socket, pane] => (socket, pane, None),
-        [socket, pane, window] => {
-            let Some((window, _)) = tmux_id(window, '@') else {
-                return Ok(false);
-            };
-            (socket, pane, Some(window))
-        }
-        _ => return Ok(false),
+    let [socket, pane, generation, marker] = args else {
+        return Ok(false);
     };
-    let Some((pane, id)) = tmux_id(pane, '%') else {
+    let path = socket.as_encoded_bytes();
+    if path.len() < 2 || !path.starts_with(b"/") || path.contains(&0) || path.contains(&b'\n') {
+        return Ok(false);
+    }
+    let Some((pane, id)) = pane.to_str().and_then(pane_id) else {
+        return Ok(false);
+    };
+    let Some(generation) = generation.to_str().filter(|value| valid_generation(value)) else {
+        return Ok(false);
+    };
+    let Some(marker) = marker.to_str().filter(|value| active_marker(value)) else {
         return Ok(false);
     };
 
-    // Pane IDs are unique on this server, including after a pane move.
-    let choice = first_free(pane_taken, format!("{}-{}", HERD[0], id + 1));
-    let assign = assign_pane(pane, &choice);
-    let commands = if let Some(window) = window {
-        let window_choice = first_free(window_taken, String::new());
-        let preferred = prefer_new_window_name(window, &choice);
-        let assign_preferred = assign_pane(pane, &preferred);
-        // A local automatic-rename option means tmux got an explicit name
-        // (or the window was already named). Ignore the inherited setting.
-        format!(
-            "if-shell -F -t {window} '#{{&&:#{{==:{LOCAL_AUTO_RENAME},}},#{{!=:{window_choice},}}}}' {{ \
-                rename-window -t {window} '{window_choice}' ; {assign_preferred} \
-            }} {{ {assign} }}"
-        )
-    } else {
-        assign
-    };
+    let guard = [
+        format!("#{{==:#{{pane_id}},{pane}}}"),
+        format!("#{{==:#{{pid}}-#{{start_time}},{generation}}}"),
+        format!("#{{==:{LOCAL_MARKER},{marker}}}"),
+        "#{==:#{pane_dead},0}".into(),
+        format!("#{{==:{LOCAL_PANE_NAME},}}"),
+    ]
+    .into_iter()
+    .reduce(|left, right| format!("#{{&&:{left},{right}}}"))
+    .expect("nonempty guard");
 
-    // Select and set on one tmux command queue, without a shell or wait
-    // between them. Concurrent hook clients cannot reserve the same label.
+    // Pane IDs are unique on this server, including after a pane move.
+    let choice = HERD.iter().rev().fold(
+        format!("{}-{}", HERD[0], u64::from(id) + 1),
+        |rest, name| format!("#{{?{},{rest},{name}}}", pane_taken(name)),
+    );
+    let assign = format!("set-option -pF -t {pane} {PANE_NAME} '{choice}'");
+
+    // Keep the guard, scan and write on one tmux queue with no wait between them.
     Ok(Command::new("tmux")
-        .arg("-S")
+        .args(["-N", "-S"])
         .arg(socket)
-        .args(["if-shell", "-F", "1", &commands])
+        .args(["if-shell", "-F", "-t", pane, &guard, &assign])
         .status()?
         .success())
 }
 
-fn assign_pane(pane: &str, choice: &str) -> String {
-    format!(
-        "if-shell -F -t {pane} '#{{==:{LOCAL_PANE_NAME},}}' {{ \
-            set-option -pF -t {pane} {PANE_NAME} '{choice}' \
-        }}"
-    )
-}
-
-fn prefer_new_window_name(window: &str, fallback: &str) -> String {
-    let preferred = "#{window_name}";
-    // Inside the server-wide scan, window_name would refer to each scanned
-    // pane's window. Match the newly named window outside the scan instead.
-    let taken: String = HERD
-        .iter()
-        .map(|name| format!("#{{?#{{==:{preferred},{name}}},{},}}", pane_taken(name)))
-        .collect();
-    let prefer = format!("#{{&&:#{{==:#{{window_id}},{window}}},#{{==:{taken},}}}}");
-    format!("#{{?{prefer},{preferred},{fallback}}}")
-}
-
-fn tmux_id(value: &OsString, prefix: char) -> Option<(&str, u64)> {
-    let value = value.to_str()?;
-    let id = value.strip_prefix(prefix)?;
-    if !id.bytes().all(|byte| byte.is_ascii_digit()) {
+fn pane_id(value: &str) -> Option<(&str, u32)> {
+    let id = value.strip_prefix('%')?;
+    if id.len() > 10 || !id.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
-    // tmux IDs are unsigned ints. Widen before generating overflow labels.
-    Some((value, u64::from(id.parse::<u32>().ok()?)))
+    Some((value, id.parse().ok()?))
 }
 
-fn first_free(taken: impl Fn(&str) -> String, fallback: String) -> String {
-    HERD.iter().rev().fold(fallback, |rest, name| {
-        format!("#{{?{},{rest},{name}}}", taken(name))
+fn valid_generation(value: &str) -> bool {
+    value.split_once('-').is_some_and(|(pid, start)| {
+        positive_decimal(pid)
+            && pid.parse::<u32>().is_ok()
+            && positive_decimal(start)
+            && start.parse::<u64>().is_ok()
+    })
+}
+
+fn positive_decimal(value: &str) -> bool {
+    !value.is_empty() && !value.starts_with('0') && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn active_marker(value: &str) -> bool {
+    value.strip_prefix("active:").is_some_and(|nonce| {
+        nonce.len() == 32
+            && nonce
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     })
 }
 
 fn pane_taken(name: &str) -> String {
     format!("#{{S:#{{W:#{{P:#{{?#{{==:{LOCAL_PANE_NAME},{name}}},1,}}}}}}}}")
-}
-
-fn window_taken(name: &str) -> String {
-    format!("#{{S:#{{W:#{{?#{{==:#{{window_name}},{name}}},1,}}}}}}")
 }

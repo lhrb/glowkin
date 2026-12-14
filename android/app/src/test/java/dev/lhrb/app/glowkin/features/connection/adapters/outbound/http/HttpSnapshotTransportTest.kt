@@ -179,6 +179,49 @@ class HttpSnapshotTransportTest {
         }
     }
 
+    @Test fun optionalPaneNamesAndTerminalDirectoriesPreservePaneTargets() {
+        val body = """{"protocolVersion":1,"revision":"r","workspace":{
+            "status":"ready","session":{"id":"${'$'}0","generation":"g","name":"session","panes":[
+                {"windowId":"@1","paneId":"%1","mode":"terminal","workingDirectory":"/home/π repo ","folder":{"key":"repo","name":"project"}},
+                {"windowId":"@1","name":"  ","paneId":"%2","mode":"terminal","eligible":false},
+                {"windowId":"@1","name":" build π ","paneId":"%3","mode":"pi","workingDirectory":"/tmp"},
+                {"windowId":"@2","paneId":"%4","workingDirectory":"/tmp"}
+            ]}}}"""
+        serve(listOf(200 to body, 200 to body.replace("/home/π repo ", "/"))) { endpoint ->
+            val transport = transport(timeoutMillis = 1000)
+            val workspace = transport.fetch(endpoint).workspace as Workspace.Ready
+            val terminal = WorkspacePane("@1", null, "%1", WorkspaceFolder("repo", "project"),
+                mode = PaneMode.TERMINAL, workingDirectory = "/home/π repo ")
+            assertEquals(listOf(
+                terminal,
+                WorkspacePane("@1", null, "%2", mode = PaneMode.TERMINAL, eligible = false),
+                WorkspacePane("@1", " build π ", "%3", mode = PaneMode.PI),
+                WorkspacePane("@2", null, "%4"),
+            ), workspace.panes)
+            val target = PaneTarget(SessionTarget("\$0", "g"), "@1", "%1")
+            assertEquals(terminal, workspace.findPane(target))
+            val updated = transport.fetch(endpoint).workspace as Workspace.Ready
+            assertEquals(terminal.copy(workingDirectory = "/"), updated.findPane(target))
+        }
+    }
+
+    @Test fun malformedTerminalDirectoriesDoNotInvalidatePanes() {
+        val invalid = listOf("null", "{}", "[]", "42", "false", "\"\"", "\"relative/path\"",
+            """"/line\nbreak"""", """"/control\u0085"""", """"/line\u2028separator"""", """"/paragraph\u2029separator"""",
+        )
+        val panes = invalid.mapIndexed { index, value ->
+            """{"windowId":"@1","paneId":"%$index","mode":"terminal","workingDirectory":$value}"""
+        }
+        val body = """{"protocolVersion":1,"revision":"r","workspace":{
+            "status":"ready","session":{"id":"${'$'}0","generation":"g","name":"session",
+            "panes":[${panes.joinToString()}]}}}"""
+        serve(listOf(200 to body)) { endpoint ->
+            val workspace = transport(timeoutMillis = 1000).fetch(endpoint).workspace as Workspace.Ready
+            assertEquals(invalid.indices.map { WorkspacePane("@1", null, "%$it", mode = PaneMode.TERMINAL) },
+                workspace.panes)
+        }
+    }
+
     @Test fun optionalModeDefaultsToUnknownAndDoesNotOverrideEligibility() {
         val body = """{"protocolVersion":1,"revision":"r","workspace":{
             "status":"ready","session":{"id":"${'$'}0","generation":"g","name":"session","panes":[
@@ -204,7 +247,7 @@ class HttpSnapshotTransportTest {
             """"windows":[$valid]""",
             """"panes":[{"id":"@1","paneId":"%2","name":"build"}]""",
             """"panes":[{"windowId":"@1","name":"build"}]""",
-            """"panes":[{"windowId":"@1","paneId":"%2"}]""",
+            """"panes":[{"windowId":"@1","paneId":"%2","name":{}}]""",
             """"panes":[${valid.replace("@1", "%1")}]""",
             """"panes":[${valid.replace("%2", "@2")}]""",
             """"panes":[${valid.dropLast(1)},"eligible":"false"}]""",

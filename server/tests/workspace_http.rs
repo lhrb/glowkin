@@ -819,7 +819,7 @@ impl Drop for PiSocket {
 }
 
 #[test]
-fn inventory_uses_only_exact_pane_local_names() {
+fn inventory_lists_unnamed_panes_and_uses_only_exact_pane_local_names() {
     let tmux = Tmux::new();
     tmux.run(&[
         "new-session",
@@ -842,15 +842,23 @@ fn inventory_uses_only_exact_pane_local_names() {
         "Inherited name",
     ]);
     let bridge = Bridge::start(&tmux);
-    let empty = bridge.workspace();
-    let target = open_target(&empty);
-    assert_eq!(empty["session"]["name"], "work");
-    assert!(panes(&empty).is_empty());
+    let initial = bridge.workspace();
+    let target = open_target(&initial);
+    assert_eq!(initial["session"]["name"], "work");
+    let [pane] = panes(&initial) else {
+        panic!("expected one pane: {initial}");
+    };
+    assert!(pane.get("name").is_none());
+    assert_eq!(pane["mode"], "terminal");
+    assert_eq!(pane["workingDirectory"], tmux.dir.to_str().unwrap());
+    let initial_pane_target = target_for_pane(&initial, pane);
+    assert_eq!(bridge.read(&initial_pane_target, "").0, 200);
 
     tmux.name_pane("%0", "Editor");
     let first = bridge.workspace();
     assert_eq!(panes(&first).len(), 1);
     let editor_target = pane_target(&first, "Editor");
+    assert_eq!(editor_target, initial_pane_target);
     let editor_window = editor_target["windowId"].as_str().unwrap();
     tmux.run(&["rename-window", "-t", editor_window, "Renamed editor"]);
     assert_eq!(bridge.workspace(), first);
@@ -891,7 +899,14 @@ fn inventory_uses_only_exact_pane_local_names() {
     );
     let refreshed = bridge.workspace();
     assert_eq!(open_target(&refreshed), target);
-    assert_eq!(panes(&refreshed).len(), 2);
+    assert_eq!(panes(&refreshed).len(), 3);
+    let unnamed_pane = panes(&refreshed)
+        .iter()
+        .find(|pane| pane["paneId"] == unnamed)
+        .unwrap();
+    assert!(unnamed_pane.get("name").is_none());
+    assert!(unnamed_pane.get("mode").is_none());
+    assert!(unnamed_pane.get("workingDirectory").is_none());
     assert_eq!(pane_target(&refreshed, "Editor"), editor_target);
     let pane = pane_named(&refreshed, name);
     assert_eq!(pane["paneId"], sibling);
@@ -900,7 +915,14 @@ fn inventory_uses_only_exact_pane_local_names() {
     assert_eq!(pane["folder"], pane_named(&refreshed, "Editor")["folder"]);
 
     tmux.run(&["set-option", "-pu", "-t", "%0", "@glowkin-name"]);
-    assert_eq!(panes(&bridge.workspace()).len(), 1);
+    let after_unset = bridge.workspace();
+    assert_eq!(panes(&after_unset).len(), 3);
+    let editor = panes(&after_unset)
+        .iter()
+        .find(|pane| pane["paneId"] == editor_target["paneId"])
+        .unwrap();
+    assert!(editor.get("name").is_none());
+    assert_eq!(target_for_pane(&after_unset, editor), editor_target);
     assert_eq!(bridge.read(&editor_target, "").0, 200);
 }
 
@@ -1024,7 +1046,29 @@ fn snapshot_groups_exact_working_directories_without_changing_pane_targets() {
     }
 
     tmux.run(&["set-hook", "-gu", "after-capture-pane"]);
-    let target = pane_target(&bridge.workspace(), "moving");
+    let eligible = bridge.workspace();
+    assert_eq!(
+        pane_named(&eligible, "moving")["workingDirectory"],
+        left.to_str().unwrap()
+    );
+    for name in [
+        "raw",
+        "same raw",
+        "other raw",
+        "unsafe name",
+        "blank",
+        "invalid name",
+        "deleted",
+        "looks deleted",
+    ] {
+        assert!(
+            pane_named(&eligible, name)
+                .get("workingDirectory")
+                .is_none(),
+            "{name}"
+        );
+    }
+    let target = pane_target(&eligible, "moving");
     let pane = target["paneId"].as_str().unwrap();
     tmux.run(&[
         "send-keys",
@@ -1043,6 +1087,10 @@ fn snapshot_groups_exact_working_directories_without_changing_pane_targets() {
     assert_ne!(
         pane_named(&next, "moving")["folder"],
         pane_named(&next, "left")["folder"]
+    );
+    assert_eq!(
+        pane_named(&next, "moving")["workingDirectory"],
+        right.to_str().unwrap()
     );
     assert_eq!(pane_target(&next, "moving"), target);
     let (status, screen) = bridge.read(&target, "");
@@ -1381,7 +1429,6 @@ fn opening_a_shell_creates_one_interactive_home_window_and_leaves_panes_alive() 
         "expected one new window: {after:?}"
     );
     let new_window = after.keys().find(|id| !before.contains_key(*id)).unwrap();
-    assert_eq!(bridge.workspace(), workspace);
 
     // Probe only the new pane. A sleeping process (the tmux default-command) cannot answer.
     tmux.run(&[
@@ -1413,6 +1460,16 @@ fn opening_a_shell_creates_one_interactive_home_window_and_leaves_panes_alive() 
         "expected interactive shell, got flags {flags:?}"
     );
     assert_eq!(cwd, tmux.dir.join("home"));
+    let refreshed = bridge.workspace();
+    assert_eq!(open_target(&refreshed), target);
+    assert_eq!(panes(&refreshed).len(), 2);
+    let new_pane = panes(&refreshed)
+        .iter()
+        .find(|pane| pane["windowId"] == new_window.as_str())
+        .unwrap();
+    assert!(new_pane.get("name").is_none());
+    assert_eq!(new_pane["mode"], "terminal");
+    assert_eq!(new_pane["workingDirectory"], cwd.to_str().unwrap());
 
     // Every HTTP request closed its connection. Stopping the bridge must also spare all panes.
     let panes_after = tmux.panes();
@@ -1862,6 +1919,7 @@ fn optional_snapshot_metadata_leaves_exact_pane_ids_at_the_response_limit() {
         let pane = pane.as_object_mut().unwrap();
         assert!(pane.remove("folder").is_some());
         pane.remove("mode");
+        pane.remove("workingDirectory");
     }
     let last_name = "z".repeat(65536 - minimal.to_string().len() + 1);
     tmux.name_pane(&last, &last_name);
@@ -1897,7 +1955,8 @@ fn optional_snapshot_metadata_leaves_exact_pane_ids_at_the_response_limit() {
     assert!(panes(workspace).iter().all(|p| p["paneId"].is_string()
         && p.get("folder").is_none()
         && p.get("activity").is_none()
-        && p.get("topic").is_none()));
+        && p.get("topic").is_none()
+        && p.get("workingDirectory").is_none()));
     assert_eq!(bridge.read(&pane_target(workspace, "work"), "").0, 200);
 }
 

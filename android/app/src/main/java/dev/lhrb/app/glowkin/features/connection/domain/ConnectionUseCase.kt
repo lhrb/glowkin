@@ -24,7 +24,7 @@ sealed interface Workspace {
 data class SessionTarget(val id: String, val generation: String)
 data class WorkspacePane(
     val windowId: String,
-    val name: String,
+    val name: String?,
     val paneId: String,
     val folder: WorkspaceFolder? = null,
     val activity: PaneActivity? = null,
@@ -32,6 +32,7 @@ data class WorkspacePane(
     val mode: PaneMode = PaneMode.UNKNOWN,
     val topic: String? = null,
     val eligible: Boolean = true,
+    val workingDirectory: String? = null,
 )
 enum class PaneMode { UNKNOWN, TERMINAL, PI }
 enum class PaneActivity { BUSY, IDLE, DONE, NEEDS_INPUT, PERMISSION }

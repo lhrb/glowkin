@@ -1,5 +1,6 @@
 package dev.lhrb.app.glowkin
 
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -30,6 +31,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -39,7 +41,6 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.TerminalPane
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.TerminalStatus
@@ -51,7 +52,7 @@ import dev.lhrb.app.glowkin.ui.theme.PlexMono
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun TerminalScreen(
-    title: String,
+    workingDirectory: String?,
     pane: TerminalPane,
     showInput: Boolean,
     canInput: Boolean,
@@ -78,7 +79,21 @@ internal fun TerminalScreen(
         modifier = Modifier.fillMaxSize().imePadding(),
         topBar = {
             TopAppBar(
-                title = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                title = {
+                    if (workingDirectory == null) {
+                        Text("Terminal")
+                    } else {
+                        key(workingDirectory) {
+                            Text(
+                                workingDirectory,
+                                Modifier.horizontalScroll(rememberScrollState()),
+                                fontFamily = PlexMono,
+                                softWrap = false,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(painterResource(R.drawable.ic_back), contentDescription = "Back")

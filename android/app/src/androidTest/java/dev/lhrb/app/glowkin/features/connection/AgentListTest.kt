@@ -54,7 +54,7 @@ class AgentListTest {
         server.pcWindow = false
         server.empty = true
         click("Refresh")
-        awaitWindow("No agents or terminals found. Check that Herd Names is loaded on the PC.")
+        awaitWindow("No agents or terminals found. Check the tmux session on the PC.")
         compose.onNodeWithText("Preexisting editor").assertDoesNotExist()
     }
 

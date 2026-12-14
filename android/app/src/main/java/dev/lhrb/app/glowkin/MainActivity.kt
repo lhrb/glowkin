@@ -178,13 +178,13 @@ class MainActivity : ComponentActivity() {
         }
         val chosen = pane?.selection
         val workspace = state.snapshot?.workspace as? Workspace.Ready
-        val title = if (chosen != null && state.snapshot?.revision == chosen.revision) {
-            workspace?.findPane(chosen.target)?.name
+        val workspacePane = if (chosen != null && state.endpoint == chosen.endpoint && state.snapshot?.revision == chosen.revision) {
+            workspace?.findPane(chosen.target)
         } else null
         val terminal = pane?.terminal
         if (chosen != null && terminal != null) {
             TerminalScreen(
-                title = title ?: "Terminal",
+                workingDirectory = workspacePane?.workingDirectory,
                 pane = terminal,
                 showInput = state.endpoint == chosen.endpoint && state.snapshot?.revision == chosen.revision &&
                     state.snapshot?.terminalInputEnabled == true,
@@ -198,7 +198,7 @@ class MainActivity : ComponentActivity() {
         }
         DestinationScaffold(
             topBar = {
-                AppHeader(title ?: "Pi conversation", onBack) {
+                AppHeader(workspacePane?.name ?: "Pi conversation", onBack) {
                     PaneActions(onConnection)
                 }
             },

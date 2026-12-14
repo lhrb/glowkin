@@ -22,16 +22,20 @@ private fun TerminalOutputPreview() = TerminalPreview(
 
 @Preview(name = "Terminal · compact, large text", widthDp = 320, heightDp = 420, fontScale = 1.4f)
 @Composable
-private fun TerminalCommandPreview() = TerminalPreview(
-    output = "~/website ${'$'} pwd\n/home/dev/website",
-    draft = "./scripts/serve.sh",
-)
+private fun TerminalCommandPreview() {
+    val path = "/home/dev/workspaces/website-redesign/deployment/staging-overrides"
+    TerminalPreview(output = "${'$'} pwd\n$path", draft = "./scripts/serve.sh", workingDirectory = path)
+}
+
+@Preview(name = "Terminal · no path", widthDp = 320, heightDp = 420)
+@Composable
+private fun TerminalWithoutPathPreview() = TerminalPreview(output = "${'$'} echo 'Ready'\nReady", workingDirectory = null)
 
 @Composable
-private fun TerminalPreview(output: String, draft: String = "") {
+private fun TerminalPreview(output: String, draft: String = "", workingDirectory: String? = "/home/dev/website") {
     GlowkinTheme {
         TerminalScreen(
-            title = "Shell",
+            workingDirectory = workingDirectory,
             pane = TerminalPane(output, TerminalStatus.LIVE, draft),
             showInput = true,
             canInput = true,

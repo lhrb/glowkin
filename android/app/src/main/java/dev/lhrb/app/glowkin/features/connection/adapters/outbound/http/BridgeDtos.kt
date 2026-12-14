@@ -103,7 +103,7 @@ internal data class SessionDto(val id: String, val generation: String, val name:
 @JsonIgnoreUnknownKeys
 internal data class PaneDto(
     val windowId: String,
-    val name: String,
+    val name: String? = null,
     val paneId: String,
     val eligible: JsonElement = JsonPrimitive(true),
     val folder: JsonElement? = null,
@@ -111,12 +111,21 @@ internal data class PaneDto(
     val unread: JsonElement? = null,
     val mode: JsonElement? = null,
     val topic: JsonElement? = null,
+    val workingDirectory: JsonElement? = null,
 ) {
-    fun toDomain() = WorkspacePane(
-        windowId.requireTmuxId('@'), name, paneId.requireTmuxId('%'), folder.toFolder(),
-        activity.toActivity(), unread?.booleanOrNull() ?: false,
-        mode = mode.toPaneMode(), topic = topic.stringOrNull(), eligible = eligible.strictBoolean(),
-    )
+    fun toDomain(): WorkspacePane {
+        val paneMode = mode.toPaneMode()
+        return WorkspacePane(
+            windowId.requireTmuxId('@'), name?.takeIf(String::isNotBlank), paneId.requireTmuxId('%'), folder.toFolder(),
+            activity.toActivity(), unread?.booleanOrNull() ?: false,
+            mode = paneMode, topic = topic.stringOrNull(), eligible = eligible.strictBoolean(),
+            workingDirectory = if (paneMode == PaneMode.TERMINAL) workingDirectory.toWorkingDirectory() else null,
+        )
+    }
+}
+
+private fun JsonElement?.toWorkingDirectory(): String? = stringOrNull()?.takeIf { path ->
+    path.startsWith('/') && path.none { it.isISOControl() || it == '\u2028' || it == '\u2029' }
 }
 
 private fun String.requireTmuxId(prefix: Char) =

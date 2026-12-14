@@ -1,16 +1,18 @@
 # Workspace pane mode
 
-`GET /v1/connection/snapshot` (protocol v1) lists panes in `workspace.session.panes` when the workspace is ready. Each row has a `paneId`, a parent `windowId`, and a `name` from the pane-local `@glowkin-name` option. Unnamed panes are omitted; a session without any named panes has an empty list. Rows with `eligible: false` cannot be opened. An eligible live pane can include an optional `mode`:
+`GET /v1/connection/snapshot` (protocol v1) lists all panes in the sole tmux session in `workspace.session.panes`. Each row has a `paneId` and a parent `windowId`. An optional `name` comes only from a nonempty pane-local `@glowkin-name` option. Rows with `eligible: false` cannot be opened. An eligible live pane can include an optional `mode`:
 
 | Value | Meaning |
 | --- | --- |
-| `terminal` | The bridge observed a foreground command and no active Pi registration. The command can be a wshell or a running program. |
+| `terminal` | The bridge observed a foreground command and no active Pi registration. The command can be a shell or a running program. |
 | `pi` | The registered Pi instance answered a chat read for that pane. The check does not acknowledge unread activity. |
 | Omitted | The bridge could not classify the pane. Android also treats unrecognized values as unknown. |
 
 Mode is advisory, not authorization or a guarantee about what is running now. Opening chat still verifies the exact pane and Pi instance. A failed Pi check does not imply terminal mode. Panes without an observable foreground command and ineligible panes can be unknown.
 
-Android lists known terminals separately from the project groups. The folder remains available for display and agent launch, but changing directory does not move a terminal row between project groups. Pi and unknown panes retain the existing folder grouping and chat-entry flow. Split siblings show their own herd names and open independently. Android does not show tmux IDs.
+Only rows with `mode: "terminal"` can include `workingDirectory`, an absolute path on the PC. The bridge omits it if the path is unavailable, unsafe to display, or would exceed the snapshot size limit. Full paths are visible to clients that can reach the bridge; use a trusted network.
+
+Android lists known terminals separately from the project groups. Terminal rows and titles use `workingDirectory` instead of `name`, or show “Terminal” if no path is available. The existing `folder` remains available for agent grouping and launch. Changing directory does not change a pane's target identity. Split siblings open independently. Android does not show tmux IDs.
 
 ## Terminal v1
 

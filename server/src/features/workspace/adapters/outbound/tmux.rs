@@ -33,7 +33,7 @@ const PI_ACTIVE: &str = "#{m:active:?*,#{@glowkin-chat}}";
 // tmux executes after-capture-pane even with -p. Refuse hooks rather than
 // running arbitrary PC actions or temporarily changing tmux configuration.
 const PANE_READ_ELIGIBLE: &str = "#{==:#{after-capture-pane},}";
-const FOLDER_FIELD: &str = "#{?#{==:#{pane_dead},0},#{q:pane_current_path},}\t";
+const PATH_FIELD: &str = "#{?#{==:#{pane_dead},0},#{q:pane_current_path},}\t";
 const MODE_FIELDS: &str =
     "#{?#{==:#{pane_dead},0},#{q:pane_current_command},}\t#{q:@glowkin-chat}\t";
 const MODE_BUDGET: Duration = Duration::from_millis(400);
@@ -126,19 +126,19 @@ impl Tmux {
 
     async fn list_panes(
         &self,
-        with_folders: bool,
+        with_path: bool,
         with_signals: bool,
         with_modes: bool,
         with_topics: bool,
     ) -> io::Result<std::process::Output> {
-        let folder_field = if with_folders { FOLDER_FIELD } else { "" };
+        let path_field = if with_path { PATH_FIELD } else { "" };
         let mode_fields = if with_modes { MODE_FIELDS } else { "" };
         // list-commands expands inventory without after-list-panes or after-display-message hooks.
-        // Keep the session header even when there are no named panes. The scoped
-        // option loop excludes inherited window options, and q frames literal names.
+        // Emit a row per pane. The scoped option loop excludes inherited window options,
+        // and q frames literal names.
+        let name_field = "#{O/p:#{?#{==:#{option_name},@glowkin-name},#{q:option_value},}}";
         let fields = format!(
-            "#{{O/p:#{{?#{{&&:#{{==:#{{option_name}},@glowkin-name}},#{{!=:#{{option_value}},}}}},\
-             #{{q:option_value}}\t{folder_field}{mode_fields}#{{window_id}}\t#{{pane_id}}\t{PANE_READ_ELIGIBLE}\n,}}}}"
+            "{name_field}\t{path_field}{mode_fields}#{{window_id}}\t#{{pane_id}}\t{PANE_READ_ELIGIBLE}\n"
         );
         let rows = format!(
             "#{{S:#{{pid}}\t#{{start_time}}\t#{{session_id}}\t#{{session_name}}\n#{{W:#{{P:{fields}}}}}}}"
@@ -766,7 +766,7 @@ async fn read_bounded(
 
 fn parse_inventory(
     bytes: &[u8],
-    with_folders: bool,
+    with_path: bool,
     with_signals: bool,
     with_modes: bool,
     with_topics: bool,
@@ -808,20 +808,10 @@ fn parse_inventory(
             break;
         }
         let (name, mut row) = read_quoted_field(bytes)?;
-        if name.is_empty() {
-            return None;
-        }
-        let folder = if with_folders {
+        let path = if with_path {
             let (path, rest) = read_quoted_field(row)?;
             row = rest;
-            folder_name(&path).map(str::to_owned).map(|name| {
-                let next_key = keys.len();
-                let key = *keys.entry(path).or_insert(next_key);
-                Folder {
-                    key: key.to_string(),
-                    name,
-                }
-            })
+            Some(path)
         } else {
             None
         };
@@ -851,12 +841,29 @@ fn parse_inventory(
             Some(ModeHint::Pi(instance)) => (None, Some(instance)),
             None => (None, None),
         };
+        let working_directory = path
+            .as_deref()
+            .filter(|path| {
+                matches!(mode, Some(PaneMode::Terminal)) && is_observed_absolute_path(path)
+            })
+            .and_then(display_safe_path_text)
+            .map(str::to_owned);
+        let folder = path.and_then(|path| {
+            let name = folder_name(&path)?.to_owned();
+            let next_key = keys.len();
+            let key = *keys.entry(path).or_insert(next_key);
+            Some(Folder {
+                key: key.to_string(),
+                name,
+            })
+        });
         session.panes.push(Pane {
             window_id: window_id.to_owned(),
             pane_id: pane_id.to_owned(),
-            name: String::from_utf8_lossy(&name).into_owned(),
+            name: (!name.is_empty()).then(|| String::from_utf8_lossy(&name).into_owned()),
             eligible,
             folder,
+            working_directory,
             activity: None,
             unread: false,
             mode,
@@ -1038,10 +1045,22 @@ fn read_quoted_field(mut bytes: &[u8]) -> Option<(Vec<u8>, &[u8])> {
     None
 }
 
-fn folder_name(path: &[u8]) -> Option<&str> {
+fn is_observed_absolute_path(path: &[u8]) -> bool {
     // Linux tmux reads at most PATH_MAX bytes from procfs. A path at that
     // limit may be truncated. A deleted cwd has an ambiguous kernel suffix.
-    if !path.starts_with(b"/") || path.len() >= 4096 || path.ends_with(b" (deleted)") {
+    path.starts_with(b"/") && path.len() < 4096 && !path.ends_with(b" (deleted)")
+}
+
+fn display_safe_path_text(bytes: &[u8]) -> Option<&str> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    (!text
+        .chars()
+        .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}')))
+    .then_some(text)
+}
+
+fn folder_name(path: &[u8]) -> Option<&str> {
+    if !is_observed_absolute_path(path) {
         return None;
     }
     let basename = if path == b"/" {
@@ -1049,12 +1068,7 @@ fn folder_name(path: &[u8]) -> Option<&str> {
     } else {
         path.rsplit(|&byte| byte == b'/').next()?
     };
-    let name = std::str::from_utf8(basename).ok()?;
-    (!name.trim().is_empty()
-        && !name
-            .chars()
-            .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}')))
-    .then_some(name)
+    display_safe_path_text(basename).filter(|name| !name.trim().is_empty())
 }
 
 fn quote_tmux_argument(arg: &OsStr) -> String {
