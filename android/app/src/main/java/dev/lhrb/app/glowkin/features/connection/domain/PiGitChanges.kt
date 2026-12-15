@@ -2,7 +2,8 @@ package dev.lhrb.app.glowkin.features.connection.domain
 
 internal data class GitChangedFile(val path: String, val diffLines: List<String>)
 
-internal data class GitChangesSnapshot(val worktree: String, val branch: String, val revision: String, val files: List<GitChangedFile>)
+// Each read is a distinct review, even if its contents and revision match a previous read.
+internal class GitChangesSnapshot(val worktree: String, val branch: String, val revision: String, val files: List<GitChangedFile>)
 
 internal data class GitCommit(val revision: String, val paths: List<String>, val message: String)
 

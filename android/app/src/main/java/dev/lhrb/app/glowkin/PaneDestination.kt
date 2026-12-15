@@ -11,6 +11,9 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import androidx.core.view.SoftwareKeyboardControllerCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChangesRoute
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChangesViewModel
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChatRoute
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChatStatus
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChatViewModel
@@ -32,6 +35,7 @@ internal fun PaneDestination(
     connection: ConnectionController,
     chatViewModel: ChatViewModel,
     historyViewModel: HistoryViewModel,
+    changesViewModel: ChangesViewModel,
     terminalViewModel: TerminalViewModel,
     onBack: () -> Unit,
 ) {
@@ -82,7 +86,7 @@ internal fun PaneDestination(
         } else {
             Column(modifier.fillMaxSize()) {
                 if (showCloseNotice) ClosePaneNotice(state, Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
-                PaneTabs(pane, chosen, state, connection, chatViewModel, historyViewModel, Modifier.weight(1f))
+                PaneTabs(pane, chosen, state, chatViewModel, historyViewModel, changesViewModel, Modifier.weight(1f))
             }
         }
     }
@@ -93,35 +97,31 @@ private fun PaneTabs(
     pane: PanePreview,
     chosen: PaneSelection,
     state: ConnectionState,
-    connection: ConnectionController,
     chatViewModel: ChatViewModel,
     historyViewModel: HistoryViewModel,
+    changesViewModel: ChangesViewModel,
     modifier: Modifier,
 ) {
     val target = pane.liveWorkspaceTarget(state)
-    val changes = pane.changes
+    val shownChanges by changesViewModel.uiState.collectAsStateWithLifecycle()
+    val changeCount = shownChanges.snapshot?.files?.size?.takeIf {
+        target != null && shownChanges.target == target && shownChanges.selectionKey === chosen.uiKey
+    }
     val view = LocalView.current
-    // Keep History selected through a disconnect or exit; the controller still invalidates its reads.
+    // Keep the selected tab through a disconnect or exit.
     key(chosen.endpoint, chosen.target, chosen.revision) {
         var tab by rememberSaveable { mutableStateOf(PiPaneTab.CHAT) }
-        var selectedPath by remember(changes?.snapshot, target) { mutableStateOf<String?>(null) }
+        var diffReset by remember { mutableIntStateOf(0) }
         val chatState = key(chosen.uiKey, pane.chat?.instanceId) { rememberSaveableStateHolder() }
-        val needsRead = changes == null || (changes.committed && changes.snapshot == null &&
-            changes.request == null && changes.readFailure == null)
-        LaunchedEffect(tab, target, needsRead) {
-            if (tab == PiPaneTab.CHANGES && target != null && needsRead) connection.refreshGitChanges(target)
-        }
         fun selectTab(next: PiPaneTab) {
             if (tab != next) SoftwareKeyboardControllerCompat(view).hide()
-            selectedPath = null
+            if (tab == PiPaneTab.CHANGES && next == tab) diffReset++
             tab = next
         }
-        BackHandler(enabled = tab != PiPaneTab.CHAT) {
-            if (tab == PiPaneTab.CHANGES && selectedPath != null) selectedPath = null else selectTab(PiPaneTab.CHAT)
-        }
+        BackHandler(enabled = tab != PiPaneTab.CHAT) { selectTab(PiPaneTab.CHAT) }
         Column(modifier.fillMaxSize()) {
             if (target != null || tab != PiPaneTab.CHAT) {
-                PiPaneTabs(tab, changes?.snapshot?.files?.size?.takeIf { target != null },
+                PiPaneTabs(tab, changeCount,
                     canOpenChanges = target != null || tab == PiPaneTab.CHANGES,
                     canOpenHistory = target != null || tab == PiPaneTab.HISTORY,
                     onSelect = ::selectTab)
@@ -139,27 +139,13 @@ private fun PaneTabs(
                     ChatRoute(chatViewModel, chosen.uiKey, pane.chat?.instanceId, Modifier.weight(1f))
                 }
                 PiPaneTab.HISTORY -> Unit
-                PiPaneTab.CHANGES -> {
-                    val snapshot = changes?.snapshot
-                    LivePiChanges(
-                        changes = changes,
-                        live = target != null,
-                        selectedPath = selectedPath,
-                        onSelectFile = { selectedPath = it },
-                        onSelectPaths = { paths ->
-                            if (target != null && snapshot != null) connection.selectGitPaths(target, snapshot, paths)
-                        },
-                        onMessage = { if (target != null) connection.editGitMessage(target, it) },
-                        onRefresh = { if (target != null) connection.refreshGitChanges(target) },
-                        onCommit = {
-                            if (target != null && snapshot != null) {
-                                SoftwareKeyboardControllerCompat(view).hide()
-                                connection.commitGitChanges(target, snapshot)
-                            }
-                        },
-                        modifier = Modifier.weight(1f),
-                    )
-                }
+                PiPaneTab.CHANGES -> ChangesRoute(
+                    viewModel = changesViewModel,
+                    selectionKey = chosen.uiKey,
+                    instanceId = pane.chat?.instanceId,
+                    diffReset = diffReset,
+                    modifier = Modifier.weight(1f),
+                )
             }
         }
     }

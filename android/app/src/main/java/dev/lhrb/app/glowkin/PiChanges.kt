@@ -33,9 +33,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
-import dev.lhrb.app.glowkin.features.connection.domain.GitChangesFailure
-import dev.lhrb.app.glowkin.features.connection.domain.GitChangesRequest
-import dev.lhrb.app.glowkin.features.connection.domain.PiGitChanges
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChangesUiState
 import dev.lhrb.app.glowkin.ui.theme.GlowkinTheme
 import dev.lhrb.app.glowkin.ui.theme.PlexMono
 import dev.lhrb.app.glowkin.ui.theme.terminalMetadata
@@ -49,9 +47,8 @@ private data class WorktreeChangedFile(val path: String, val diffLines: List<Str
 }
 
 @Composable
-internal fun LivePiChanges(
-    changes: PiGitChanges?,
-    live: Boolean,
+internal fun ChangesContent(
+    state: ChangesUiState,
     selectedPath: String?,
     onSelectFile: (String?) -> Unit,
     onSelectPaths: (Set<String>) -> Unit,
@@ -60,32 +57,23 @@ internal fun LivePiChanges(
     onCommit: () -> Unit,
     modifier: Modifier,
 ) {
-    val snapshot = changes?.snapshot?.takeIf { live }
-    val files = remember(snapshot) { snapshot?.files.orEmpty().map { WorktreeChangedFile(it.path, it.diffLines) } }
-    val request = changes?.request
+    val files = remember(state.snapshot) { state.files.map { WorktreeChangedFile(it.path, it.diffLines) } }
     PiChanges(
-        worktree = snapshot?.worktree,
-        branch = snapshot?.branch,
+        worktree = state.snapshot?.worktree,
+        branch = state.snapshot?.branch,
         files = files,
         selectedFile = files.firstOrNull { it.path == selectedPath },
         onSelectFile = { onSelectFile(it?.path) },
-        selectedPaths = changes?.paths.orEmpty(),
+        selectedPaths = state.checkedPaths,
         onSelectPaths = onSelectPaths,
-        message = changes?.message.orEmpty(),
-        onMessage = onMessage.takeIf { live && request == null },
-        onRefresh = onRefresh.takeIf { live && request == null },
-        onCommit = onCommit.takeIf { snapshot != null && changes?.commit(snapshot) != null },
+        message = state.message,
+        onMessage = onMessage.takeIf { state.canEditMessage },
+        onRefresh = onRefresh.takeIf { state.canRefresh },
+        onCommit = onCommit.takeIf { state.canCommit },
         modifier = modifier,
-        status = when {
-            !live -> "Changes unavailable. Reconnect to the same Pi conversation."
-            request == GitChangesRequest.COMMIT -> "Creating commit…"
-            request == GitChangesRequest.REFRESH -> "Reading changes…"
-            changes?.readFailure != null -> changes.readFailure.readNotice()
-            changes == null -> "Ready to read changes."
-            else -> null
-        },
-        commitNotice = changes?.commitFailure?.commitNotice() ?: "Commit created.".takeIf { changes?.committed == true },
-        busy = request != null,
+        status = state.status ?: state.readError,
+        commitNotice = state.commitOutcome,
+        busy = state.loading,
     )
 }
 
@@ -239,22 +227,6 @@ private fun PiChanges(
             FileDiff(selectedFile, content)
         }
     }
-}
-
-private fun GitChangesFailure.readNotice(): String = when (this) {
-    GitChangesFailure.UNSUPPORTED -> "Changes are disabled or unsupported by this PC bridge."
-    GitChangesFailure.STALE -> "The Pi target changed. Refresh or reopen the chat."
-    GitChangesFailure.REJECTED -> "This worktree or its changes aren’t supported. Review them on the PC."
-    GitChangesFailure.TOO_LARGE -> "Too many changes to display. Review them on the PC."
-    GitChangesFailure.UNAVAILABLE -> "Could not read changes. Refresh to try again."
-}
-
-private fun GitChangesFailure.commitNotice(): String = when (this) {
-    GitChangesFailure.UNAVAILABLE -> "Commit outcome unknown. Check Git history on the PC before trying again."
-    GitChangesFailure.UNSUPPORTED -> "Commit is disabled or unsupported. Refresh to review changes again."
-    GitChangesFailure.STALE -> "Changes or the Pi target changed. Refresh and review before committing."
-    GitChangesFailure.REJECTED -> "Git or the workspace rejected the commit. Refresh and review before committing."
-    GitChangesFailure.TOO_LARGE -> "The commit request was too large. Refresh and review before committing."
 }
 
 @Composable

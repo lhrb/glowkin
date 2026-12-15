@@ -23,6 +23,7 @@ import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
 import androidx.navigation3.ui.NavDisplay
 import dagger.hilt.android.AndroidEntryPoint
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.AgentListViewModel
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChangesViewModel
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChatViewModel
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ConnectionController
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ConnectionViewModel
@@ -45,6 +46,9 @@ class MainActivity : ComponentActivity() {
     }
     private val historyViewModel: HistoryViewModel by viewModels {
         viewModelFactory { initializer { HistoryViewModel(connection) } }
+    }
+    private val changesViewModel: ChangesViewModel by viewModels {
+        viewModelFactory { initializer { ChangesViewModel(connection) } }
     }
     private val terminalViewModel: TerminalViewModel by viewModels {
         viewModelFactory { initializer { TerminalViewModel(connection) } }
@@ -168,6 +172,7 @@ class MainActivity : ComponentActivity() {
                         connection = connection,
                         chatViewModel = chatViewModel,
                         historyViewModel = historyViewModel,
+                        changesViewModel = changesViewModel,
                         terminalViewModel = terminalViewModel,
                         onBack = goBack,
                     )

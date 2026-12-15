@@ -215,7 +215,7 @@ private class PendingSend(val attempt: PiSendAttempt, val handoffDeadline: Long?
 internal class ConnectionController @Inject constructor(
     private val transport: HttpSnapshotTransport,
     useCaseProvider: Lazy<ConnectionUseCase>,
-) : AgentListActions, ChatActions, TerminalActions, HistoryActions {
+) : AgentListActions, ChatActions, TerminalActions, HistoryActions, ChangesActions {
     private val _presentation = MutableStateFlow(ConnectionPresentation())
     override val presentation: StateFlow<ConnectionPresentation> = _presentation.asStateFlow()
     private val _agentListResult = MutableStateFlow(AgentListResult())
@@ -694,7 +694,7 @@ internal class ConnectionController @Inject constructor(
         return true
     }
 
-    fun refreshGitChanges(target: PiWorkspaceTarget) {
+    override fun refreshGitChanges(target: PiWorkspaceTarget) {
         val chosen = liveChangesRoute(target) ?: return
         val current = gitChanges ?: PiGitChanges(target)
         if (current.target != target || current.request != null) return
@@ -706,21 +706,21 @@ internal class ConnectionController @Inject constructor(
         }
     }
 
-    fun selectGitPaths(target: PiWorkspaceTarget, shown: GitChangesSnapshot, paths: Set<String>) {
+    override fun selectGitPaths(target: PiWorkspaceTarget, shown: GitChangesSnapshot, paths: Set<String>) {
         if (liveChangesRoute(target) == null) return
         val current = gitChanges?.takeIf { it.target == target } ?: return
         gitChanges = current.select(shown, paths)
         display(useCase!!.state)
     }
 
-    fun editGitMessage(target: PiWorkspaceTarget, message: String) {
+    override fun editGitMessage(target: PiWorkspaceTarget, message: String) {
         val current = gitChanges?.takeIf { it.target == target && it.request == null } ?: return
         if (liveChangesRoute(target) == null) return
         gitChanges = current.copy(message = message)
         display(useCase!!.state)
     }
 
-    fun commitGitChanges(target: PiWorkspaceTarget, shown: GitChangesSnapshot) {
+    override fun commitGitChanges(target: PiWorkspaceTarget, shown: GitChangesSnapshot) {
         if (closingPane) return
         val chosen = liveChangesRoute(target) ?: return
         val commit = gitChanges?.takeIf { it.target == target }?.commit(shown) ?: return
