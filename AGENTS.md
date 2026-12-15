@@ -1,6 +1,7 @@
 # Project instructions
 
 - Read [architecture.md](architecture.md) before designing or changing code.
+- For work under `android/` or `server/`, read [android/AGENTS.md](android/AGENTS.md) or [server/AGENTS.md](server/AGENTS.md), respectively.
 - Read [android/design.md](android/design.md) before designing or changing Android UI.
 - Make the smallest working change. Preserve guarantees; avoid scaffolding and unrelated changes.
 - Choose routine design and UX defaults. Escalate consequential product, security, privacy, data-lifecycle, or compatibility decisions.
@@ -18,4 +19,4 @@
 
 - `android/`: Kotlin. Pi extensions: JS/TS.
 - New Linux code: Rust, including the standalone Pi signal receiver. Use GPUI for desktop UI only. For Rust work, read [rust-conventions.md](rust-conventions.md).
-- `server/`: Standalone Rust bridge. Preserve the Android-facing contract.
+- `server/`: Standalone Rust bridge.
