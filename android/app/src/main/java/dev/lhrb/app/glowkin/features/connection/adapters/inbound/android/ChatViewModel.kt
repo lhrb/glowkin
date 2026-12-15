@@ -5,6 +5,7 @@ import androidx.lifecycle.viewModelScope
 import dev.lhrb.app.glowkin.PiChatMessage
 import dev.lhrb.app.glowkin.PiChatRole
 import dev.lhrb.app.glowkin.PiCommandCallbacks
+import dev.lhrb.app.glowkin.closePaneMessage
 import dev.lhrb.app.glowkin.features.connection.domain.*
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.SharingStarted
@@ -17,6 +18,7 @@ import kotlinx.coroutines.flow.stateIn
 // The retained adapter executes existing use cases and owns delivery and foreground I/O.
 internal interface ChatActions {
     val presentation: StateFlow<ConnectionPresentation>
+    fun closePane(target: ClosePaneTarget, chosen: PaneSelection?)
     fun discardDraftRecovery(chosen: PaneSelection)
     fun stopTrackingSend(chosen: PaneSelection, attempt: PiSendAttempt)
     fun stopPiRun(chosen: PaneSelection, shown: PiStopRun)
@@ -32,6 +34,7 @@ internal interface ChatActions {
 internal data class ChatUiState(
     val selectionKey: Any?,
     val instanceId: String?,
+    val header: ChatHeaderUi,
     val status: ChatStatusUi?,
     val transcript: ChatTranscriptUi?,
     val draftRecovery: String?,
@@ -46,6 +49,18 @@ internal data class ChatUiState(
     val canReopen: Boolean,
     val sessionActionsLocked: Boolean,
 )
+
+private const val DefaultChatTitle = "Pi conversation"
+
+internal data class ChatHeaderUi(
+    val title: String = DefaultChatTitle,
+    val closeTarget: ClosePaneTarget? = null,
+    val closeBusy: Boolean = false,
+    val closeNotice: String? = null,
+) {
+    fun canConfirmClose(target: ClosePaneTarget): Boolean =
+        !closeBusy && closeTarget == target && target.impact != ClosePaneImpact.FINAL_PANE
+}
 
 internal data class ChatStatusUi(val title: String, val detail: String)
 
@@ -108,6 +123,15 @@ internal class ChatViewModel(private val actions: ChatActions) : ViewModel() {
 
     private inline fun withSelection(shown: ChatUiState, action: (PaneSelection) -> Unit) {
         current(shown)?.pane?.selection?.let(action)
+    }
+
+    fun close(shown: ChatUiState, target: ClosePaneTarget) {
+        // Confirmation may outlive the displayed availability, even before Compose receives it.
+        val current = current(shown) ?: return
+        val chosen = current.pane.selection ?: return
+        if (shown.header.canConfirmClose(target) && current.toChatHeaderUi().canConfirmClose(target)) {
+            actions.closePane(target, chosen)
+        }
     }
 
     fun editDraft(shown: ChatUiState, before: String, text: String) = withSelection(shown) { actions.editPiDraft(it, before, text) }
@@ -219,6 +243,7 @@ private fun ConnectionPresentation.toChatUiState(
     return ChatUiState(
         selectionKey = chosen?.uiKey,
         instanceId = chat?.instanceId,
+        header = toChatHeaderUi(),
         status = if (transcript == null && !pane.sessionActionsLocked) chatStatus(pane.route, state.error) else null,
         transcript = transcript,
         draftRecovery = pane.draft?.recovery,
@@ -232,6 +257,22 @@ private fun ConnectionPresentation.toChatUiState(
         reopenStatus = pane.chatReopen,
         canReopen = !busy && chosen?.reopenRevision(state) != null,
         sessionActionsLocked = pane.sessionActionsLocked,
+    )
+}
+
+private fun ConnectionPresentation.toChatHeaderUi(): ChatHeaderUi {
+    val chosen = pane.selection?.takeUnless { it.terminal } ?: return ChatHeaderUi()
+    val snapshot = state.snapshot?.takeIf { state.endpoint == chosen.endpoint && it.revision == chosen.revision }
+    val title = (snapshot?.workspace as? Workspace.Ready)?.findPane(chosen.target)?.name
+    val close = state.closePaneResult?.target
+    val instance = pane.chat?.instanceId
+    val showCloseNotice = close != null && close.endpoint == chosen.endpoint && close.pane == chosen.target &&
+        close.bridgeRevision == chosen.revision && (instance == null || close.instanceId == instance)
+    return ChatHeaderUi(
+        title = title ?: DefaultChatTitle,
+        closeTarget = pane.chatCloseTarget(state),
+        closeBusy = busy || pane.chatCloseBusy,
+        closeNotice = state.closePaneMessage.takeIf { showCloseNotice },
     )
 }
 

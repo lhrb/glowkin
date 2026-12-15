@@ -22,9 +22,9 @@ internal data class ProjectPickerState(
     val children: List<ProjectFolder> = emptyList(),
     val loading: Boolean = false,
     val launching: Boolean = false,
-    val error: String? = null,
+    val launchOutcome: ProjectLaunch? = null,
+    val failedListing: List<ProjectFolder>? = null,
     val canOpen: Boolean = false,
-    val canRetryLoad: Boolean = false,
 )
 
 internal class ProjectPicker(private val bridge: ProjectBridge) {
@@ -32,14 +32,7 @@ internal class ProjectPicker(private val bridge: ProjectBridge) {
     private val mutableState = MutableStateFlow(ProjectPickerState())
     val state: StateFlow<ProjectPickerState> = mutableState.asStateFlow()
 
-    private var retryPath: List<ProjectFolder>? = null
-    private var terminalLaunch: ProjectLaunch? = null
-    private val launchWarning: String?
-        get() = if (terminalLaunch == ProjectLaunch.UNCERTAIN) {
-            "Couldn't confirm whether the project opened. Check the PC before trying again."
-        } else null
-
-    suspend fun load() = read { retryPath ?: it.path }
+    suspend fun load() = read { it.failedListing ?: it.path }
 
     suspend fun enter(folder: ProjectFolder) = read { current ->
         current.children.firstOrNull { it.id == folder.id }?.let { current.path + it }
@@ -56,8 +49,7 @@ internal class ProjectPicker(private val bridge: ProjectBridge) {
             val current = state.value
             if (!current.canOpen) return false
             currentCoroutineContext().ensureActive()
-            retryPath = null
-            mutableState.value = current.copy(launching = true, error = null, canOpen = false, canRetryLoad = false)
+            mutableState.value = current.copy(launching = true, launchOutcome = null, failedListing = null, canOpen = false)
             val result = try {
                 bridge.launch(current.path.folderId())
             } catch (e: CancellationException) {
@@ -74,14 +66,10 @@ internal class ProjectPicker(private val bridge: ProjectBridge) {
     }
 
     private fun finishLaunch(current: ProjectPickerState, result: ProjectLaunch) {
-        if (result != ProjectLaunch.REJECTED) terminalLaunch = result
-        val error = if (result == ProjectLaunch.REJECTED) {
-            "The PC couldn't open this project. Check the PC and try again."
-        } else launchWarning
         mutableState.value = current.copy(
-            error = error,
-            canOpen = terminalLaunch == null,
-            canRetryLoad = false,
+            launchOutcome = result,
+            failedListing = null,
+            canOpen = result == ProjectLaunch.REJECTED,
         )
     }
 
@@ -91,23 +79,20 @@ internal class ProjectPicker(private val bridge: ProjectBridge) {
             val current = state.value
             val path = destination(current) ?: return
             currentCoroutineContext().ensureActive()
+            val terminalLaunch = current.launchOutcome?.takeUnless { it == ProjectLaunch.REJECTED }
             mutableState.value = current.copy(
-                loading = true, error = launchWarning, canOpen = false, canRetryLoad = false,
+                loading = true, launchOutcome = terminalLaunch, failedListing = null, canOpen = false,
             )
             mutableState.value = try {
                 val children = bridge.listFolders(path.folderId())
-                retryPath = null
                 ProjectPickerState(
-                    path = path, children = children, error = launchWarning, canOpen = terminalLaunch == null,
+                    path = path, children = children, launchOutcome = terminalLaunch, canOpen = terminalLaunch == null,
                 )
             } catch (e: CancellationException) {
                 mutableState.value = current
                 throw e
             } catch (_: Exception) {
-                retryPath = path
-                val folder = path.lastOrNull()?.name ?: "~/workspace"
-                val error = "Couldn't load folders in $folder. Try again."
-                current.copy(error = launchWarning?.let { "$it $error" } ?: error, canRetryLoad = true)
+                current.copy(launchOutcome = terminalLaunch, failedListing = path)
             }
         } finally {
             action.unlock()

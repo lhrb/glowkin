@@ -215,7 +215,7 @@ private class PendingSend(val attempt: PiSendAttempt, val handoffDeadline: Long?
 internal class ConnectionController @Inject constructor(
     private val transport: HttpSnapshotTransport,
     useCaseProvider: Lazy<ConnectionUseCase>,
-) : AgentListActions, ChatActions, TerminalActions, HistoryActions, ChangesActions {
+) : AgentListActions, ChatActions, TerminalActions, HistoryActions, ChangesActions, BridgeSettingsActions {
     private val _presentation = MutableStateFlow(ConnectionPresentation())
     override val presentation: StateFlow<ConnectionPresentation> = _presentation.asStateFlow()
     private val _agentListResult = MutableStateFlow(AgentListResult())
@@ -291,7 +291,7 @@ internal class ConnectionController @Inject constructor(
         worker.shutdownNow()
     }
 
-    fun disconnect() {
+    override fun disconnect() {
         wanted = false
         invalidate(forgetPane = true)
     }
@@ -301,9 +301,7 @@ internal class ConnectionController @Inject constructor(
         schedule()
     }
 
-    fun replace(host: String, port: Int) {
-        // Validate before disturbing the currently configured connection.
-        val endpoint = Endpoint.parse(host, port)
+    override fun replace(endpoint: Endpoint) {
         wanted = true
         invalidate(forgetPane = true)
         val token = epoch

@@ -6,14 +6,11 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.SoftwareKeyboardControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.createSavedStateHandle
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import androidx.navigation3.runtime.entryProvider
@@ -23,24 +20,28 @@ import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
 import androidx.navigation3.ui.NavDisplay
 import dagger.hilt.android.AndroidEntryPoint
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.AgentListViewModel
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.BridgeSettingsRoute
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.BridgeSettingsViewModel
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChangesViewModel
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChatViewModel
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ConnectionController
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ConnectionViewModel
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.HistoryViewModel
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.TerminalViewModel
-import dev.lhrb.app.glowkin.features.connection.domain.ConnectionState
-import dev.lhrb.app.glowkin.features.connection.domain.ConnectionStatus
-import dev.lhrb.app.glowkin.features.connection.domain.Endpoint
+import dev.lhrb.app.glowkin.features.openproject.adapters.inbound.android.ProjectPickerViewModel
 import dev.lhrb.app.glowkin.ui.theme.GlowkinTheme
 
 @AndroidEntryPoint
 class MainActivity : ComponentActivity() {
     private val viewModel: ConnectionViewModel by viewModels()
     private val connection: ConnectionController get() = viewModel.connection
+    private val bridgeSettingsViewModel: BridgeSettingsViewModel by viewModels {
+        viewModelFactory { initializer { BridgeSettingsViewModel(connection, createSavedStateHandle()) } }
+    }
     private val agentListViewModel: AgentListViewModel by viewModels {
         viewModelFactory { initializer { AgentListViewModel(connection) } }
     }
+    private val projectPickerViewModel: ProjectPickerViewModel by viewModels()
     private val chatViewModel: ChatViewModel by viewModels {
         viewModelFactory { initializer { ChatViewModel(connection) } }
     }
@@ -68,15 +69,10 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun AppNavigation() {
         val presentation by connection.presentation.collectAsStateWithLifecycle()
-        val state = presentation.state
+        val settings by bridgeSettingsViewModel.uiState.collectAsStateWithLifecycle()
         val backStack = rememberNavBackStack(Agents)
-        var reconnectEndpoint by rememberSaveable { mutableStateOf<String?>(null) }
         val active = backStack.last()
         val view = LocalView.current
-
-        fun Endpoint.navigationKey() = "$host:$port"
-        fun ConnectionState.canLeaveSettings(requested: String?) = status == ConnectionStatus.CONNECTED &&
-            (requested == null || endpoint?.navigationKey() == requested)
 
         val goBack: () -> Unit = {
             when (backStack.last()) {
@@ -85,10 +81,7 @@ class MainActivity : ComponentActivity() {
                     connection.clearPane()
                     backStack.removeLastOrNull()
                 }
-                BridgeSettings -> if (connection.presentation.value.state.canLeaveSettings(reconnectEndpoint)) {
-                    reconnectEndpoint = null
-                    backStack.removeLastOrNull()
-                }
+                BridgeSettings -> if (bridgeSettingsViewModel.leaveSettings()) backStack.removeLastOrNull()
             }
         }
         val openConnection: () -> Unit = {
@@ -101,16 +94,8 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        LaunchedEffect(state.status, state.endpoint, reconnectEndpoint) {
-            val requested = reconnectEndpoint
-            // Use the latest state: retry/replace can invalidate the last drawn Connected state.
-            if (requested != null && connection.presentation.value.state.canLeaveSettings(requested)) {
-                if (backStack.last() == BridgeSettings) goBack() else reconnectEndpoint = null
-            }
-        }
-
         // Recovery is a connection gate, not a second history. Keep Agents' entry state behind it.
-        val recoveryGate = presentation.recovering || reconnectEndpoint != null
+        val recoveryGate = settings.showRecoveryGate
         val entries = rememberDecoratedNavEntries(
             backStack = if (active == Agents && recoveryGate) backStack + BridgeSettings else backStack,
             entryDecorators = listOf(rememberSaveableStateHolderNavEntryDecorator()),
@@ -118,13 +103,13 @@ class MainActivity : ComponentActivity() {
                 entry<Agents> {
                     DestinationScaffold(topBar = { AgentListHeader(onConnection = openConnection) }) { modifier ->
                         WithProjectPicker(
+                            viewModel = projectPickerViewModel,
                             bridge = presentation.projectBridge.takeIf { backStack.last() == Agents && !recoveryGate },
                         ) { openProject ->
                             AgentListScreen(
                                 viewModel = agentListViewModel,
                                 isActive = {
-                                    backStack.last() == Agents && reconnectEndpoint == null &&
-                                        !connection.presentation.value.recovering
+                                    backStack.last() == Agents && !bridgeSettingsViewModel.isRecoveryGated()
                                 },
                                 onPaneOpened = { target -> backStack.add(PaneDetail(target.windowId, target.paneId)) },
                                 modifier = modifier,
@@ -134,42 +119,24 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 entry<BridgeSettings> {
-                    DestinationScaffold(
-                        topBar = {
-                            AppHeader(
-                                title = "PC bridge",
-                                onBack = goBack.takeIf {
-                                    backStack.last() == BridgeSettings && state.canLeaveSettings(reconnectEndpoint)
-                                },
-                            )
+                    BridgeSettingsRoute(
+                        viewModel = bridgeSettingsViewModel,
+                        onBack = goBack.takeIf { backStack.last() == BridgeSettings },
+                        onReconnect = {
+                            when (backStack.last()) {
+                                BridgeSettings -> if (bridgeSettingsViewModel.leaveSettings(requireConfirmation = true)) {
+                                    backStack.removeLastOrNull()
+                                }
+                                Agents -> bridgeSettingsViewModel.leaveSettings(requireConfirmation = true)
+                            }
                         },
-                    ) { modifier ->
-                        ConnectionScreen(
-                            state, presentation.error, presentation.busy,
-                            onReplace = { host, port ->
-                                val endpoint = Endpoint.parse(host, port)
-                                connection.replace(host, port)
-                                reconnectEndpoint = endpoint.navigationKey()
-                            },
-                            onRetry = {
-                                reconnectEndpoint = connection.presentation.value.state.endpoint?.navigationKey()
-                                connection.retry()
-                            },
-                            onDisconnect = {
-                                reconnectEndpoint = null
-                                connection.disconnect()
-                            },
-                            modifier = modifier,
-                        )
-                    }
+                    )
                 }
                 entry<PaneDetail> { destination ->
                     PaneDestination(
                         destination = destination,
-                        state = state,
-                        busy = presentation.busy,
+                        state = presentation.state,
                         preview = presentation.pane,
-                        connection = connection,
                         chatViewModel = chatViewModel,
                         historyViewModel = historyViewModel,
                         changesViewModel = changesViewModel,
@@ -181,7 +148,7 @@ class MainActivity : ComponentActivity() {
         )
         val connectionGate = when (active) {
             Agents -> recoveryGate
-            BridgeSettings -> !state.canLeaveSettings(reconnectEndpoint)
+            BridgeSettings -> !settings.canLeave
             else -> false
         }
         NavDisplay(

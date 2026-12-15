@@ -14,25 +14,24 @@ import androidx.core.view.SoftwareKeyboardControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChangesRoute
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChangesViewModel
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChatHeaderUi
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChatRoute
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChatStatus
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChatViewModel
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ConnectionController
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.HistoryRoute
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.HistoryViewModel
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PanePreview
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PaneSelection
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.TerminalRoute
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.TerminalViewModel
-import dev.lhrb.app.glowkin.features.connection.domain.*
+import dev.lhrb.app.glowkin.features.connection.domain.ClosePaneTarget
+import dev.lhrb.app.glowkin.features.connection.domain.ConnectionState
 
 @Composable
 internal fun PaneDestination(
     destination: PaneDetail,
     state: ConnectionState,
-    busy: Boolean,
     preview: PanePreview,
-    connection: ConnectionController,
     chatViewModel: ChatViewModel,
     historyViewModel: HistoryViewModel,
     changesViewModel: ChangesViewModel,
@@ -50,42 +49,35 @@ internal fun PaneDestination(
         return
     }
 
-    val workspace = state.snapshot?.workspace as? Workspace.Ready
-    val workspacePane = if (chosen != null && state.endpoint == chosen.endpoint && state.snapshot?.revision == chosen.revision) {
-        workspace?.findPane(chosen.target)
-    } else null
-    val title = workspacePane?.name ?: "Pi conversation"
-    val closeTarget = pane?.chatCloseTarget(state)
-    val closeBusy = busy || pane?.chatCloseBusy == true
+    val shown by chatViewModel.uiState.collectAsStateWithLifecycle()
+    val chat = shown.takeIf {
+        chosen != null && it.selectionKey === chosen.uiKey && it.instanceId == pane.chat?.instanceId
+    }
+    val header = chat?.header ?: ChatHeaderUi()
     var confirmation by remember(chosen) { mutableStateOf<ClosePaneConfirmation?>(null) }
-    confirmation?.let { shown ->
-        ClosePaneDialog(shown, closeBusy || closeTarget != shown.target,
+    confirmation?.let { request ->
+        ClosePaneDialog(request, !header.canConfirmClose(request.target),
             onDismiss = { confirmation = null },
             onConfirm = {
                 confirmation = null
-                if (chosen != null) connection.closePane(shown.target, chosen)
+                chat?.let { chatViewModel.close(it, request.target) }
             },
         )
     }
     val closeActions: @Composable RowScope.() -> Unit = {
-        if (closeTarget != null) {
-            PaneActions(closeTarget, closeBusy, isTerminal = false) {
-                confirmation = ClosePaneConfirmation(closeTarget, title)
+        header.closeTarget?.let { target ->
+            PaneActions(target, header.closeBusy, isTerminal = false) {
+                confirmation = ClosePaneConfirmation(target, header.title)
             }
         }
     }
-    val close = state.closePaneResult?.target
-    val instance = pane?.chat?.instanceId
-    val showCloseNotice = close != null && chosen != null && close.endpoint == chosen.endpoint &&
-        close.pane == chosen.target && close.bridgeRevision == chosen.revision &&
-        (instance == null || close.instanceId == instance)
-    DestinationScaffold(topBar = { AppHeader(title, onBack, actions = closeActions) }) { modifier ->
+    DestinationScaffold(topBar = { AppHeader(header.title, onBack, actions = closeActions) }) { modifier ->
         if (pane == null || chosen == null) {
             // A restored key cannot authorize attaching to whatever is now running in this pane.
             ChatStatus("Pi conversation unavailable", "Go back and select the agent again.", modifier)
         } else {
             Column(modifier.fillMaxSize()) {
-                if (showCloseNotice) ClosePaneNotice(state, Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
+                ClosePaneNotice(header.closeNotice, Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
                 PaneTabs(pane, chosen, state, chatViewModel, historyViewModel, changesViewModel, Modifier.weight(1f))
             }
         }

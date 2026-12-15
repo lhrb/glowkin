@@ -31,11 +31,14 @@ class ProjectPickerDemoTest {
         }
     }
 
-    @Test fun uncertainLaunchStaysInPickerAndDisablesOpen() {
-        ActivityScenario.launch(ProjectPickerDemoActivity::class.java).use {
+    @Test fun uncertainLaunchAndSelectedFolderSurviveActivityRecreation() {
+        ActivityScenario.launch(ProjectPickerDemoActivity::class.java).use { scenario ->
             compose.onNodeWithText("Open project").performClick()
             compose.onNodeWithText("uncertain-launch").performClick()
+            scenario.recreate()
+            compose.onNodeWithText("~/workspace/uncertain-launch").assertIsDisplayed()
             compose.onNodeWithText("Open").performClick()
+            scenario.recreate()
             compose.onNodeWithText("Couldn't confirm", substring = true).assertIsDisplayed()
             compose.onNodeWithText("Open").assertIsNotEnabled()
         }

@@ -18,7 +18,7 @@ class ProjectPickerTest {
 
     @Test fun `root must be loaded before it can be opened`() = runBlocking {
         assertFalse(state.canOpen)
-        assertFalse(state.canRetryLoad)
+        assertNull(state.failedListing)
         assertFalse(picker.open())
         assertTrue(bridge.launches.isEmpty())
 
@@ -70,8 +70,7 @@ class ProjectPickerTest {
         picker.enter(group)
         assertTrue(state.path.isEmpty())
         assertEquals(listOf(group), state.children)
-        assertNotNull(state.error)
-        assertTrue(state.canRetryLoad)
+        assertEquals(listOf(group), state.failedListing)
         assertFalse(state.loading)
 
         bridge.list = { listOf(project) }
@@ -79,9 +78,9 @@ class ProjectPickerTest {
         assertEquals(listOf(group), state.path)
         assertEquals(listOf(project), state.children)
         assertEquals(listOf("", group.id, group.id), bridge.reads)
-        assertNull(state.error)
         assertTrue(state.canOpen)
-        assertFalse(state.canRetryLoad)
+        assertNull(state.failedListing)
+        assertNull(state.launchOutcome)
     }
 
     @Test fun `rapid taps neither overlap nor queue reads or launches`() = runBlocking {
@@ -115,14 +114,13 @@ class ProjectPickerTest {
         picker.load()
         assertFalse(picker.open())
         assertFalse(state.canOpen)
-        assertFalse(state.canRetryLoad)
-        val warning = state.error
-        assertNotNull(warning)
+        assertNull(state.failedListing)
+        assertEquals(ProjectLaunch.UNCERTAIN, state.launchOutcome)
 
         picker.enter(group)
         picker.load()
         assertEquals(listOf(group), state.path)
-        assertEquals(warning, state.error)
+        assertEquals(ProjectLaunch.UNCERTAIN, state.launchOutcome)
         assertFalse(state.canOpen)
         assertFalse(picker.open())
         assertEquals(listOf(""), bridge.launches)
@@ -132,8 +130,8 @@ class ProjectPickerTest {
         bridge.start = { ProjectLaunch.REJECTED }
         picker.load()
         assertFalse(picker.open())
-        assertNotNull(state.error)
-        assertFalse(state.canRetryLoad)
+        assertEquals(ProjectLaunch.REJECTED, state.launchOutcome)
+        assertNull(state.failedListing)
         assertTrue(state.canOpen)
         assertEquals(listOf(""), bridge.launches)
     }
@@ -143,9 +141,9 @@ class ProjectPickerTest {
         bridge.list = { throw cancellation }
         assertSame(cancellation, runCatching { picker.load() }.exceptionOrNull())
         assertFalse(state.loading)
-        assertFalse(state.canRetryLoad)
+        assertNull(state.failedListing)
+        assertNull(state.launchOutcome)
         assertFalse(state.canOpen)
-        assertNull(state.error)
 
         bridge.list = { emptyList() }
         picker.load()

@@ -1,0 +1,68 @@
+name: Rust
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [server, pi-tmux-signals, tmux-herd-names]
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ matrix.crate }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust, Git, and tmux
+        id: setup
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+          sudo apt-get update
+          sudo apt-get install -y git bison libevent-dev libncurses-dev
+
+          # The bridge and Herd Names require tmux 3.8 or later.
+          build=$(mktemp -d)
+          trap 'rm -rf "$build"' EXIT
+          cd "$build"
+          curl --retry 3 -fsSLO https://github.com/tmux/tmux/releases/download/3.8/tmux-3.8.tar.gz
+          echo 'e79c699c7e949dccd0a4a125e17b8d1261e311b16979dbc8eb34542f3966d82e  tmux-3.8.tar.gz' | sha256sum -c -
+          tar -xzf tmux-3.8.tar.gz
+          cd tmux-3.8
+          ./configure --prefix="$RUNNER_TEMP/tmux"
+          make -j"$(nproc)" install
+          echo "$RUNNER_TEMP/tmux/bin" >> "$GITHUB_PATH"
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run Clippy
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: cargo clippy --all-targets --locked
+
+      - name: Run tests
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: |
+          tmp=$(mktemp -d)
+          CI_TMUX_BIN=$(command -v tmux)
+          tmp=$(mktemp -d)
+          export CI_TMUX_BIN CI_TMUX_SOCKET="$tmp/socket"
+          trap '"$CI_TMUX_BIN" -S "$CI_TMUX_SOCKET" kill-server >/dev/null 2>&1 || true; rm -rf "$tmp"' EXIT
+
+          # Route default-socket probes to a private socket. A later -S from
+          # an existing test fixture takes precedence over this fallback.
+          mkdir "$tmp/bin"
+          cat > "$tmp/bin/tmux" <<'EOF'
+          #!/bin/sh
+          exec "$CI_TMUX_BIN" -S "$CI_TMUX_SOCKET" "$@"
+          EOF
+          chmod +x "$tmp/bin/tmux"
+          PATH="$tmp/bin:$PATH" cargo test --locked

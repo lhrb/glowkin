@@ -24,60 +24,81 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.lhrb.app.glowkin.features.openproject.adapters.inbound.android.ProjectPickerUiState
+import dev.lhrb.app.glowkin.features.openproject.adapters.inbound.android.ProjectPickerViewModel
 import dev.lhrb.app.glowkin.features.openproject.domain.ProjectBridge
-import dev.lhrb.app.glowkin.features.openproject.domain.ProjectPicker
+import dev.lhrb.app.glowkin.features.openproject.domain.ProjectFolder
 import dev.lhrb.app.glowkin.ui.theme.PlexMono
-import kotlinx.coroutines.launch
 
 @Composable
 internal fun WithProjectPicker(
     bridge: ProjectBridge?,
+    viewModel: ProjectPickerViewModel,
     onProjectOpened: () -> Unit = {},
     content: @Composable (openProject: (() -> Unit)?) -> Unit,
 ) {
-    // Keep an open picker bound to the bridge it started on, including while it shows an uncertain result.
-    var openedBridge by remember { mutableStateOf<ProjectBridge?>(null) }
-    content(bridge?.let { { openedBridge = it } })
-    openedBridge?.let { opened ->
+    var visibleSession by rememberSaveable { mutableStateOf<String?>(null) }
+    val state by viewModel.uiState.collectAsStateWithLifecycle()
+    SideEffect { viewModel.setBridge(bridge) }
+    DisposableEffect(viewModel) {
+        onDispose { viewModel.setBridge(null) }
+    }
+
+    LaunchedEffect(visibleSession, state?.opened) {
+        val id = visibleSession ?: return@LaunchedEffect
+        if (viewModel.consumeOpened(id)) {
+            visibleSession = null
+            onProjectOpened()
+        } else if (viewModel.uiState.value?.sessionId != id) {
+            // Process recreation can restore visibility, but never a picker action.
+            visibleSession = null
+        }
+    }
+
+    content(bridge?.let { current ->
+        { viewModel.start(current)?.let { visibleSession = it } }
+    })
+    val shown = state?.takeIf { it.sessionId == visibleSession && !it.opened } ?: return
+    key(shown.sessionId) {
         ProjectPickerDialog(
-            picker = remember(opened) { ProjectPicker(opened) },
-            available = opened === bridge,
-            onClose = { openedBridge = null },
-            onOpened = {
-                openedBridge = null
-                onProjectOpened()
+            state = shown,
+            onBack = {
+                if (!shown.available || shown.path.isEmpty()) {
+                    if (viewModel.dismiss(shown)) visibleSession = null
+                } else viewModel.up(shown)
             },
+            onOpen = { viewModel.open(shown) },
+            onRetry = { viewModel.retry(shown) },
+            onEnter = { viewModel.enter(shown, it) },
         )
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ProjectPickerDialog(picker: ProjectPicker, available: Boolean, onClose: () -> Unit, onOpened: () -> Unit) {
-    val state by picker.state.collectAsState()
-    val scope = rememberCoroutineScope()
-    val goBack: () -> Unit = {
-        val current = picker.state.value
-        if (!current.launching) {
-            if (!available || current.path.isEmpty()) onClose() else scope.launch { picker.up() }
-        }
-    }
-    LaunchedEffect(picker) { picker.load() }
+private fun ProjectPickerDialog(
+    state: ProjectPickerUiState,
+    onBack: () -> Unit,
+    onOpen: () -> Unit,
+    onRetry: () -> Unit,
+    onEnter: (ProjectFolder) -> Unit,
+) {
     Dialog(
-        onDismissRequest = goBack,
+        onDismissRequest = onBack,
         properties = DialogProperties(dismissOnClickOutside = false, usePlatformDefaultWidth = false),
     ) {
         Scaffold(
@@ -86,8 +107,8 @@ private fun ProjectPickerDialog(picker: ProjectPicker, available: Boolean, onClo
                 TopAppBar(
                     title = { Text("Open project") },
                     navigationIcon = {
-                        IconButton(onClick = goBack, enabled = !state.launching) {
-                            val label = if (!available || state.path.isEmpty()) "Back to agents" else "Parent folder"
+                        IconButton(onClick = onBack, enabled = !state.launching) {
+                            val label = if (!state.available || state.path.isEmpty()) "Back to agents" else "Parent folder"
                             Icon(painterResource(R.drawable.ic_back), contentDescription = label)
                         }
                     },
@@ -96,8 +117,8 @@ private fun ProjectPickerDialog(picker: ProjectPicker, available: Boolean, onClo
             bottomBar = {
                 Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 16.dp, vertical = 8.dp)) {
                     Button(
-                        onClick = { scope.launch { if (picker.open()) onOpened() } },
-                        enabled = available && state.canOpen,
+                        onClick = onOpen,
+                        enabled = state.canOpen,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text(if (state.launching) "Opening…" else "Open")
@@ -117,9 +138,9 @@ private fun ProjectPickerDialog(picker: ProjectPicker, available: Boolean, onClo
                         Text("~/workspace$path", style = MaterialTheme.typography.bodyMedium, fontFamily = PlexMono)
                         if (state.loading || state.launching) LinearProgressIndicator(Modifier.fillMaxWidth())
                         state.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-                        if (!available) Text("Project browsing is unavailable.")
-                        if (available && state.canRetryLoad) TextButton(onClick = { scope.launch { picker.load() } }) { Text("Retry") }
-                        if (available && state.canOpen && state.children.isEmpty() && state.error == null) {
+                        if (!state.available) Text("Project browsing is unavailable.")
+                        if (state.canRetryLoad) TextButton(onClick = onRetry) { Text("Retry") }
+                        if (state.showEmpty) {
                             Text("No subfolders.", style = MaterialTheme.typography.bodyMedium)
                         }
                     }
@@ -127,9 +148,7 @@ private fun ProjectPickerDialog(picker: ProjectPicker, available: Boolean, onClo
                 items(state.children, key = { it.id }) { folder ->
                     ListItem(
                         headlineContent = { Text(folder.name) },
-                        modifier = Modifier.clickable(enabled = available && !state.loading && !state.launching) {
-                            scope.launch { picker.enter(folder) }
-                        },
+                        modifier = Modifier.clickable(enabled = state.canEnter) { onEnter(folder) },
                     )
                 }
             }
