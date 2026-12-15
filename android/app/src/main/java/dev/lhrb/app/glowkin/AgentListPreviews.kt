@@ -8,6 +8,8 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.tooling.preview.Preview
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.AgentListResult
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.toUiState
 import dev.lhrb.app.glowkin.features.connection.domain.ConnectionState
 import dev.lhrb.app.glowkin.features.connection.domain.ConnectionStatus
 import dev.lhrb.app.glowkin.features.connection.domain.Endpoint
@@ -90,9 +92,7 @@ private fun AgentListPreview(
     GlowkinTheme {
         Scaffold(topBar = { AgentListHeader(onConnection = {}) }) { padding ->
             AgentList(
-                state = state,
-                mutating = mutating,
-                actionError = null,
+                uiState = AgentListResult(state, mutating = mutating).toUiState(),
                 listState = rememberLazyListState(),
                 onRefresh = {},
                 onSelectPane = {},

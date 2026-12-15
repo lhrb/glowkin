@@ -16,6 +16,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.AgentListResult
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.toUiState
 import dev.lhrb.app.glowkin.features.connection.domain.ConnectionState
 import dev.lhrb.app.glowkin.features.connection.domain.ConnectionStatus
 import dev.lhrb.app.glowkin.features.connection.domain.PaneMode
@@ -42,9 +44,7 @@ class ProjectPickerDemoActivity : ComponentActivity() {
                 WithProjectPicker(bridge, onProjectOpened = { inventory = bridge.inventory() }) { openProject ->
                     Scaffold(topBar = { TopAppBar(title = { Text("Project picker demo") }) }) { padding ->
                         AgentList(
-                            state = inventory,
-                            mutating = false,
-                            actionError = null,
+                            uiState = AgentListResult(inventory).toUiState(),
                             listState = rememberLazyListState(),
                             onRefresh = { inventory = bridge.inventory() },
                             onSelectPane = {},

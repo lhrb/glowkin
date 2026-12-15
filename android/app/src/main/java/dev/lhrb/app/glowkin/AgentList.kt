@@ -68,7 +68,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
-import dev.lhrb.app.glowkin.features.connection.domain.ChangeOutcome
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.AgentListUiState
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.AgentListViewModel
 import dev.lhrb.app.glowkin.features.connection.domain.ClosePaneImpact
 import dev.lhrb.app.glowkin.features.connection.domain.ClosePaneTarget
 import dev.lhrb.app.glowkin.features.connection.domain.ConnectionState
@@ -123,12 +125,35 @@ internal fun AgentListHeader(onConnection: () -> Unit) {
 
 internal enum class AgentListTab(val label: String) { AGENTS("Agents"), TERMINALS("Terminals") }
 
+@Composable
+internal fun AgentListScreen(
+    viewModel: AgentListViewModel,
+    isActive: () -> Boolean,
+    onPaneOpened: (PaneTarget) -> Unit,
+    modifier: Modifier = Modifier,
+    onOpenProject: (() -> Unit)? = null,
+) {
+    val shown by viewModel.uiState.collectAsStateWithLifecycle()
+    // Capture the same value that renders this list for target validation.
+    val state = shown
+    AgentList(
+        uiState = state,
+        listState = rememberLazyListState(),
+        onRefresh = viewModel::retry,
+        onSelectPane = { target ->
+            if (isActive() && viewModel.selectPane(state, target)) onPaneOpened(target)
+        },
+        onStartAgent = { anchor -> if (isActive()) viewModel.startAgent(state, anchor) },
+        modifier = modifier,
+        onOpenProject = onOpenProject,
+        onClosePane = { target -> if (isActive()) viewModel.closePane(target) },
+    )
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun AgentList(
-    state: ConnectionState,
-    mutating: Boolean,
-    actionError: String?,
+    uiState: AgentListUiState,
     listState: LazyListState,
     onRefresh: () -> Unit,
     onSelectPane: (PaneTarget) -> Unit,
@@ -138,6 +163,8 @@ internal fun AgentList(
     onOpenProject: (() -> Unit)? = null,
     onClosePane: ((ClosePaneTarget) -> Unit)? = null,
 ) {
+    val state = uiState.connection
+    val mutating = uiState.mutating
     var tab by rememberSaveable { mutableStateOf(initialTab) }
     val terminalListState = rememberLazyListState()
     val workspace = state.snapshot?.workspace as? Workspace.Ready
@@ -193,7 +220,7 @@ internal fun AgentList(
             modifier = Modifier.weight(1f).fillMaxWidth(),
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 16.dp),
         ) {
-            item { AgentListNotice(state, mutating, actionError, tab, visibleSections.isEmpty(), onRefresh) }
+            item { AgentListNotice(uiState, tab, onRefresh) }
             for ((index, section) in visibleSections.withIndex()) {
                 val label = section.heading
                 if (section.terminal || label == null) {
@@ -225,15 +252,8 @@ internal fun AgentList(
 }
 
 @Composable
-private fun AgentListNotice(
-    state: ConnectionState,
-    mutating: Boolean,
-    actionError: String?,
-    tab: AgentListTab,
-    emptyTab: Boolean,
-    onRefresh: () -> Unit,
-) {
-    val workspace = state.snapshot?.workspace
+private fun AgentListNotice(uiState: AgentListUiState, tab: AgentListTab, onRefresh: () -> Unit) {
+    val state = uiState.connection
     Row(
         Modifier.fillMaxWidth().padding(bottom = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -245,39 +265,14 @@ private fun AgentListNotice(
                 style = MaterialTheme.typography.terminalMetadata,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            actionError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            uiState.actionError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             state.uncertainMessage?.let { Text(it) }
             ClosePaneNotice(state)
-            when (state.startAgentOutcome) {
-                ChangeOutcome.APPLIED -> Text("Agent launch requested.")
-                ChangeOutcome.TARGET_UNAVAILABLE -> Text("Could not start an agent. Check the project and Pi on the PC.")
-                ChangeOutcome.REJECTED -> Text("The PC bridge rejected the launch. Check the bridge’s launch settings on the PC.")
-                ChangeOutcome.UNCERTAIN -> Text(if (state.needsReconciliation) {
-                    "Launch not confirmed. Wait for a fresh agent list and check the PC before trying again."
-                } else {
-                    "Launch not confirmed. Check the agent list and the PC before trying again."
-                })
-                else -> Unit
-            }
-            val guidance = when (workspace) {
-                is Workspace.Ready -> when {
-                    workspace.panes.isEmpty() -> "No agents or terminals found. Check the tmux session on the PC."
-                    tab == AgentListTab.TERMINALS -> if (emptyTab) "No terminals found." else null
-                    emptyTab -> "No agents found."
-                    else -> "Choose an agent to check for Pi chat."
-                }
-                Workspace.NoSession -> "Start a tmux session on the PC and run Pi."
-                Workspace.MultipleSessions -> "Glowkin supports one tmux session at a time. Manage sessions on the PC."
-                Workspace.Unavailable -> "Cannot read tmux. Check that tmux and a session are running on the PC."
-                null -> if (state.snapshot == null) {
-                    "No agent list. Open Settings → Connection to reconnect."
-                } else {
-                    "This bridge does not report agents. Update the PC bridge to open Pi chat."
-                }
-            }
+            uiState.launchMessage?.let { Text(it) }
+            val guidance = if (tab == AgentListTab.TERMINALS) uiState.terminalsGuidance else uiState.agentsGuidance
             if (guidance != null) Text(guidance, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        if (workspace != null) TextButton(onClick = onRefresh, enabled = !mutating) { Text("Refresh") }
+        if (state.snapshot?.workspace != null) TextButton(onClick = onRefresh, enabled = uiState.canRefresh) { Text("Refresh") }
     }
 }
 

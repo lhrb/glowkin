@@ -7,7 +7,6 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -23,12 +22,15 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.view.SoftwareKeyboardControllerCompat
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
 import androidx.navigation3.runtime.entryProvider
 import androidx.navigation3.runtime.rememberDecoratedNavEntries
 import androidx.navigation3.runtime.rememberNavBackStack
 import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
 import androidx.navigation3.ui.NavDisplay
 import dagger.hilt.android.AndroidEntryPoint
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.AgentListViewModel
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ConnectionController
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ConnectionViewModel
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PanePreview
@@ -44,6 +46,9 @@ import dev.lhrb.app.glowkin.ui.theme.terminalMetadata
 class MainActivity : ComponentActivity() {
     private val viewModel: ConnectionViewModel by viewModels()
     private val connection: ConnectionController get() = viewModel.connection
+    private val agentListViewModel: AgentListViewModel by viewModels {
+        viewModelFactory { initializer { AgentListViewModel(connection) } }
+    }
     private var state by mutableStateOf(ConnectionState())
     private var storageError by mutableStateOf<String?>(null)
     private var mutating by mutableStateOf(false)
@@ -105,26 +110,15 @@ class MainActivity : ComponentActivity() {
             entryProvider = entryProvider {
                 entry<Agents> {
                     DestinationScaffold(topBar = { AgentListHeader(onConnection = openConnection) }) { modifier ->
-                        val shown = state
                         WithProjectPicker(
                             bridge = projectBridge.takeIf { backStack.last() == Agents && !recovering },
                         ) { openProject ->
-                            AgentList(
-                                shown, mutating, storageError, rememberLazyListState(),
-                                onRefresh = connection::retry,
-                                onStartAgent = { anchor ->
-                                    if (backStack.last() == Agents && !recovering) connection.startAgent(shown, anchor)
-                                },
-                                onSelectPane = { target ->
-                                    if (backStack.last() == Agents && !recovering && connection.selectPane(shown, target)) {
-                                        backStack.add(PaneDetail(target.windowId, target.paneId))
-                                    }
-                                },
+                            AgentListScreen(
+                                viewModel = agentListViewModel,
+                                isActive = { backStack.last() == Agents && !recovering },
+                                onPaneOpened = { target -> backStack.add(PaneDetail(target.windowId, target.paneId)) },
                                 modifier = modifier,
                                 onOpenProject = openProject,
-                                onClosePane = { target ->
-                                    if (backStack.last() == Agents && !recovering) connection.closePane(target)
-                                },
                             )
                         }
                     }

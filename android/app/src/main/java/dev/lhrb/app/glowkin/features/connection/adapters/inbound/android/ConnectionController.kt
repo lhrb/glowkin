@@ -12,6 +12,8 @@ import dev.lhrb.app.glowkin.features.connection.domain.*
 import dev.lhrb.app.glowkin.features.openproject.domain.ProjectBridge
 import dev.lhrb.app.glowkin.features.openproject.domain.ProjectFolder
 import dev.lhrb.app.glowkin.features.openproject.domain.ProjectLaunch
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.util.UUID
 import java.util.concurrent.Executors
@@ -201,7 +203,9 @@ private class PendingSend(val attempt: PiSendAttempt, val handoffDeadline: Long?
 internal class ConnectionController @Inject constructor(
     private val transport: HttpSnapshotTransport,
     useCaseProvider: Lazy<ConnectionUseCase>,
-) {
+) : AgentListActions {
+    private val _agentListResult = MutableStateFlow(AgentListResult())
+    override val agentListResult = _agentListResult.asStateFlow()
     private var listener: ((ConnectionState, String?, Boolean, PanePreview) -> Unit)? = null
     private val worker = Executors.newSingleThreadScheduledExecutor()
     private val main = Handler(Looper.getMainLooper())
@@ -279,7 +283,7 @@ internal class ConnectionController @Inject constructor(
         invalidate(forgetPane = true)
     }
 
-    fun retry() {
+    override fun retry() {
         wanted = true
         schedule()
     }
@@ -302,7 +306,7 @@ internal class ConnectionController @Inject constructor(
         }
     }
 
-    fun startAgent(shown: ConnectionState, anchor: WorkspacePane) {
+    override fun startAgent(shown: ConnectionState, anchor: WorkspacePane) {
         val connection = useCase ?: return
         if (!foreground || !wanted || mutating || shown.startAgentTarget(anchor) == null) return
         val token = epoch
@@ -327,7 +331,9 @@ internal class ConnectionController @Inject constructor(
         }
     }
 
-    fun closePane(target: ClosePaneTarget, chosen: PaneSelection? = null) {
+    override fun closePane(target: ClosePaneTarget) = closePane(target, chosen = null)
+
+    fun closePane(target: ClosePaneTarget, chosen: PaneSelection?) {
         val connection = useCase ?: return
         if (!foreground || !wanted || inputBusy || target.impact == ClosePaneImpact.FINAL_PANE) return
         if (chosen != null && (selection !== chosen || chosen.sync.view.pending != null ||
@@ -428,7 +434,7 @@ internal class ConnectionController @Inject constructor(
         }
     }
 
-    fun selectPane(shown: ConnectionState, target: PaneTarget): Boolean {
+    override fun selectPane(shown: ConnectionState, target: PaneTarget): Boolean {
         if (newSessionRequest != null) return false
         val current = useCase?.state ?: return false
         val chosen = PaneSelection.forOpen(shown, current, target) ?: return false
@@ -1359,7 +1365,9 @@ internal class ConnectionController @Inject constructor(
         }
         gitChanges = changes
         val stop = pane.selection?.let { stopRequests.view(it, state, pane.chat, closingPane || sessionActionsLocked(it)) }
-        listener?.invoke(state, error, busy || inputBusy, pane.copy(commands = commands, sending = pane.selection != null && pane.selection === sendingPane,
+        val pending = busy || inputBusy
+        _agentListResult.value = AgentListResult(state, error, pending)
+        listener?.invoke(state, error, pending, pane.copy(commands = commands, sending = pane.selection != null && pane.selection === sendingPane,
             sendNotice = sendNotice, requestingSession = change != null && change === newSessionRequest,
             chatReopen = change?.reopenStatus, newSessionOutcome = change?.outcome, stop = stop ?: PiStopView(), changes = changes, history = history,
             modelPicker = modelPicker?.takeIf { it.selection === pane.selection }?.view,
