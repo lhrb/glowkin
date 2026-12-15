@@ -24,12 +24,12 @@ use tower::{Service, ServiceBuilder};
 use super::{Capabilities, domain::Snapshot};
 use crate::features::workspace::{
     CHAT_REQUEST_LIMIT, ChatSnapshot, CloseError, CloseMode, DraftText, GitCommit, GitError,
-    GitTarget, InputError, LiteralText, OpenError, PaneActivity, PaneInput, PaneInputCommand,
-    PaneKey, PaneMode, PaneTarget, PiChatError, PiCommandInvocation, PiHistoryNavigation,
-    PiInstanceId, PiModelChange, PiModelUpdate, ProjectFolderId, ProjectFolders, ReadError,
-    StopRevision, Target, Tmux, UnreadToken, Workspace,
-    commit_git_changes as commit_workspace_git_changes, edit_pi_draft, list_pi_commands,
-    list_pi_history, navigate_pi_history, new_pi_session, pi_model_settings, read_pi_chat,
+    InputError, LiteralText, OpenError, PaneActivity, PaneInput, PaneInputCommand, PaneKey,
+    PaneMode, PaneTarget, PiChatError, PiCommandInvocation, PiHistoryNavigation, PiInstanceId,
+    PiModelChange, PiModelUpdate, ProjectFolderId, ProjectFolders, ReadError, StopRevision, Target,
+    Tmux, UnreadToken, Workspace, commit_git_changes as commit_workspace_git_changes,
+    edit_pi_draft, list_pi_commands, list_pi_history, navigate_pi_history, new_pi_session,
+    pi_model_settings, read_git_changes as read_workspace_git_changes, read_pi_chat,
     run_pi_command, send_pi_draft, stop_pi_run, stream_pi_draft,
 };
 
@@ -1266,18 +1266,9 @@ async fn read_git_changes(State(state): State<Arc<BridgeState>>, request: Reques
     let result = async {
         let identity = PiTargetRequest::read(request).await?;
         let (pane, instance) = identity.resolve(&state.snapshot.revision)?;
-        let _permit = slot
-            .try_acquire()
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        GitTarget {
-            tmux: &state.tmux,
-            pane,
-            instance,
-            bridge_revision: &state.snapshot.revision,
-        }
-        .read()
-        .await
-        .map_err(git_error_status)
+        read_workspace_git_changes(&state.tmux, slot, pane, instance, &state.snapshot.revision)
+            .await
+            .map_err(git_error_status)
     }
     .await;
     match result {
@@ -1795,7 +1786,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn git_commit_keeps_the_shared_permit_after_request_is_dropped() {
+    async fn git_routes_share_a_permit_and_only_commit_keeps_it_after_disconnect() {
         use std::{fs, path::PathBuf, process::Command};
 
         struct TestTmux(PathBuf);
@@ -1898,8 +1889,15 @@ mod tests {
         };
         let response = app.call(review()).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        assert_eq!(
+            response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+            "nosniff"
+        );
         let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
         let reviewed: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(reviewed["files"][0]["path"], "file");
+        assert!(reviewed["files"][0]["diffLines"].is_array());
         let mut commit_body = review_body.clone();
         commit_body["revision"] = reviewed["revision"].clone();
         commit_body["paths"] = json!(["file"]);
@@ -1911,6 +1909,20 @@ mod tests {
                 "application/json",
             )
         };
+
+        // Start a review without polling it to completion, then probe both routes.
+        let mut pending = Box::pin(app.call(review()));
+        tokio::select! {
+            biased;
+            response = &mut pending => panic!("review ended early: {}", response.unwrap().status()),
+            () = std::future::ready(()) => (),
+        }
+        for request in [review(), commit()] {
+            let response = app.call(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+        drop(pending);
+        assert_eq!(app.call(review()).await.unwrap().status(), StatusCode::OK);
 
         // Hold the ref lock to keep the real commit in progress until both probes finish.
         let ref_lock = repo.join(".git/refs/heads/main.lock");

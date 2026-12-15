@@ -60,11 +60,29 @@ pub(crate) async fn commit_git_changes(
     .map_err(|_| GitError::Uncertain)?
 }
 
-pub(crate) struct GitTarget<'a> {
-    pub tmux: &'a Tmux,
-    pub pane: PaneTarget,
-    pub instance: PiInstanceId<'a>,
-    pub bridge_revision: &'a str,
+pub(crate) async fn read_git_changes(
+    tmux: &Tmux,
+    slot: &Semaphore,
+    pane: PaneTarget,
+    instance: PiInstanceId<'_>,
+    bridge_revision: &str,
+) -> Result<GitReview, GitError> {
+    let _permit = slot.try_acquire().map_err(|_| GitError::Uncertain)?;
+    GitTarget {
+        tmux,
+        pane,
+        instance,
+        bridge_revision,
+    }
+    .read()
+    .await
+}
+
+struct GitTarget<'a> {
+    tmux: &'a Tmux,
+    pane: PaneTarget,
+    instance: PiInstanceId<'a>,
+    bridge_revision: &'a str,
 }
 
 impl GitTarget<'_> {
@@ -93,7 +111,7 @@ impl GitTarget<'_> {
         )
     }
 
-    pub(crate) async fn read(&self) -> Result<GitReview, GitError> {
+    async fn read(&self) -> Result<GitReview, GitError> {
         let path = self.path().await?;
         let review = git::read(&path, &self.scope()).await?;
         if self.path().await? != path {
