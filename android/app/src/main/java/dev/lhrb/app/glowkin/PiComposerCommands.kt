@@ -11,9 +11,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -21,6 +18,21 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import dev.lhrb.app.glowkin.features.connection.domain.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+internal data class PiCommandCallbacks(
+    val edit: (String, String, Boolean) -> Boolean,
+    val browse: () -> Unit,
+    val refresh: () -> Unit,
+    val closePicker: () -> Unit,
+    val select: (PiCommand) -> Boolean,
+    val removeCommand: () -> Unit,
+    val send: () -> Boolean,
+    val reviewedChat: () -> Unit,
+    val blocksChatSendNow: () -> Boolean,
+)
 
 // Compose observes a snapshot; the phone-only input and delivery policy stay JVM-testable.
 internal class PiComposerCommands(
@@ -30,8 +42,9 @@ internal class PiComposerCommands(
     private val canInteract: (PiComposerCommands) -> Boolean = { true },
 ) {
     private val composer = PiCommandComposer()
-    var view by mutableStateOf(composer.view)
-        private set
+    private val mutableState = MutableStateFlow(composer.view)
+    val state: StateFlow<PiCommandComposer.View> = mutableState.asStateFlow()
+    val view: PiCommandComposer.View get() = state.value
 
     fun edit(before: String, text: String, wasLocal: Boolean = view.blocksChatSend): Boolean {
         if (!canInteract(this)) return true // Do not fall through to a shared draft edit.
@@ -66,7 +79,8 @@ internal class PiComposerCommands(
     }
     fun invalidateRoute() = update { invalidateRoute() }
 
-    private inline fun <T> update(action: PiCommandComposer.() -> T): T = composer.action().also { view = composer.view }
+    private inline fun <T> update(action: PiCommandComposer.() -> T): T =
+        composer.action().also { mutableState.value = composer.view }
 }
 
 internal val PiCommandFailure.message: String get() = when (this) {
@@ -80,8 +94,7 @@ internal val PiCommandFailure.message: String get() = when (this) {
 }
 
 @Composable
-internal fun PiCommandFeedback(commands: PiComposerCommands) {
-    val state = commands.view
+internal fun PiCommandFeedback(state: PiCommandComposer.View, onReviewed: () -> Unit) {
     val message = when {
         state.running -> "Sending command…"
         else -> when (val outcome = state.outcome) {
@@ -95,7 +108,7 @@ internal fun PiCommandFeedback(commands: PiComposerCommands) {
     if (message != null) Text(message, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
         style = MaterialTheme.typography.bodyMedium)
     if (state.outcome == PiCommandRun.Uncertain) {
-        TextButton(onClick = commands::reviewedChat) { Text("I checked the chat") }
+        TextButton(onClick = onReviewed) { Text("I checked the chat") }
     }
 }
 

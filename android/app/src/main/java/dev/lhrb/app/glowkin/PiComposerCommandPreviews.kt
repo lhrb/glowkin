@@ -4,6 +4,7 @@ import android.content.res.Configuration
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -55,6 +56,20 @@ private fun PiCommandsPreview(start: PiComposerCommands.() -> Unit = {}) {
             },
         ).apply(start)
     }
+    val commandState by commands.state.collectAsState()
+    val commandActions = remember(commands) {
+        PiCommandCallbacks(
+            edit = commands::edit,
+            browse = commands::browse,
+            refresh = commands::refresh,
+            closePicker = commands::closePicker,
+            select = commands::select,
+            removeCommand = commands::removeCommand,
+            send = commands::send,
+            reviewedChat = commands::reviewedChat,
+            blocksChatSendNow = { commands.view.blocksChatSend },
+        )
+    }
     GlowkinTheme(dynamicColor = false) {
         Surface(Modifier.fillMaxSize()) {
             Box(Modifier.imePadding().padding(16.dp), contentAlignment = Alignment.BottomCenter) {
@@ -65,7 +80,8 @@ private fun PiCommandsPreview(start: PiComposerCommands.() -> Unit = {}) {
                     onDraftChange = { _, text -> draft = text },
                     showSend = draft.isNotBlank(),
                     onSend = { draft = "" },
-                    commands = commands,
+                    commandState = commandState,
+                    commandActions = commandActions,
                 )
             }
         }

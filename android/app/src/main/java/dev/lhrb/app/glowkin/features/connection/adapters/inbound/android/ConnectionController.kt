@@ -13,6 +13,7 @@ import dev.lhrb.app.glowkin.features.openproject.domain.ProjectBridge
 import dev.lhrb.app.glowkin.features.openproject.domain.ProjectFolder
 import dev.lhrb.app.glowkin.features.openproject.domain.ProjectLaunch
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.util.UUID
@@ -36,6 +37,7 @@ internal class PaneSelection(
     val reopenRead: Boolean = false,
     val terminal: Boolean = false,
 ) {
+    val uiKey = Any()
     var terminalRead: TerminalRead? = null // Worker only. Pi detection stays sticky across foreground epochs.
     var readStarted = false // Worker only; a poll already in progress may read first.
     @Volatile var route = route // Written by the network lease holder.
@@ -174,6 +176,15 @@ internal data class PanePreview(
         if (stop.pending || changes?.request == GitChangesRequest.COMMIT) null else newSessionDraft(state, busy)
 }
 
+internal data class ConnectionPresentation(
+    val state: ConnectionState = ConnectionState(),
+    val error: String? = null,
+    val busy: Boolean = false,
+    val pane: PanePreview = PanePreview(),
+    val recovering: Boolean = true,
+    val projectBridge: ProjectBridge? = null,
+)
+
 internal data class PiModelPickerView(
     val read: PiModelSettingsResult? = null,
     val changeFailure: PiModelSettingsFailure? = null,
@@ -203,10 +214,11 @@ private class PendingSend(val attempt: PiSendAttempt, val handoffDeadline: Long?
 internal class ConnectionController @Inject constructor(
     private val transport: HttpSnapshotTransport,
     useCaseProvider: Lazy<ConnectionUseCase>,
-) : AgentListActions {
+) : AgentListActions, ChatActions {
+    private val _presentation = MutableStateFlow(ConnectionPresentation())
+    override val presentation: StateFlow<ConnectionPresentation> = _presentation.asStateFlow()
     private val _agentListResult = MutableStateFlow(AgentListResult())
     override val agentListResult = _agentListResult.asStateFlow()
-    private var listener: ((ConnectionState, String?, Boolean, PanePreview) -> Unit)? = null
     private val worker = Executors.newSingleThreadScheduledExecutor()
     private val main = Handler(Looper.getMainLooper())
     @Volatile private var useCase: ConnectionUseCase? = null
@@ -258,8 +270,7 @@ internal class ConnectionController @Inject constructor(
         wanted = true
     }
 
-    fun start(render: (ConnectionState, String?, Boolean, PanePreview) -> Unit) {
-        listener = render
+    fun start() {
         foreground = true
         schedule()
     }
@@ -267,7 +278,6 @@ internal class ConnectionController @Inject constructor(
     fun stop() {
         foreground = false
         invalidate()
-        listener = null
     }
 
     fun close() {
@@ -377,7 +387,7 @@ internal class ConnectionController @Inject constructor(
         }
     }
 
-    fun projectPickerBridge(shown: ConnectionState): ProjectBridge? {
+    private fun projectPickerBridge(shown: ConnectionState): ProjectBridge? {
         val target = ProjectTarget.from(shown)
         val bridge = target?.let {
             pickerBridge?.takeIf { it.target == target && it.token == epoch } ?: PickerBridge(target, epoch)
@@ -460,7 +470,7 @@ internal class ConnectionController @Inject constructor(
         selection = chosen
         preview = if (chosen.terminal) PanePreview(selection = chosen, terminal = TerminalPane())
         else PanePreview(chosen, chosen.route)
-        render(shown, null, mutating, preview)
+        updatePresentation(shown)
         worker.execute {
             readWhenIdle {
                 val state = useCase!!.state
@@ -479,6 +489,12 @@ internal class ConnectionController @Inject constructor(
     }
 
     fun clearPane() {
+        resetPane()
+        val current = _presentation.value
+        updatePresentation(current.state, current.error)
+    }
+
+    private fun resetPane() {
         preview.commands?.invalidateRoute()
         stopDraftFeed()
         gitChanges = null
@@ -541,7 +557,7 @@ internal class ConnectionController @Inject constructor(
         display(useCase!!.state)
     }
 
-    fun editPiDraft(chosen: PaneSelection, before: String, text: String) {
+    override fun editPiDraft(chosen: PaneSelection, before: String, text: String) {
         val state = useCase?.state ?: return
         if (!foreground || !wanted || inputBusy || selection !== chosen || sessionActionsLocked(chosen)) return
         if (!chosen.matches(state)) display(state)
@@ -551,7 +567,7 @@ internal class ConnectionController @Inject constructor(
         dispatchDraft(chosen)
     }
 
-    fun discardDraftRecovery(chosen: PaneSelection) {
+    override fun discardDraftRecovery(chosen: PaneSelection) {
         if (selection !== chosen || sessionActionsLocked(chosen)) return
         chosen.sync.discardRecovery()
         display(useCase!!.state)
@@ -588,7 +604,7 @@ internal class ConnectionController @Inject constructor(
     }
 
     /** Returns whether the request started, not whether Pi received the draft. */
-    fun sendPiDraft(chosen: PaneSelection, shown: PiSendDraft, reviewed: PiSendAttempt? = null): Boolean {
+    override fun sendPiDraft(chosen: PaneSelection, shown: PiSendDraft, reviewed: PiSendAttempt?): Boolean {
         val state = useCase?.state ?: return false
         val endpoint = state.endpoint ?: return false
         val conversation = PiConversation(endpoint, chosen.target, shown.basis.instanceId)
@@ -740,7 +756,7 @@ internal class ConnectionController @Inject constructor(
         }
     }
 
-    fun openPiModelPicker(chosen: PaneSelection) {
+    override fun openPiModelPicker(chosen: PaneSelection) {
         val state = useCase?.state ?: return
         if (!foreground || !wanted || selection !== chosen || sessionActionsLocked(chosen) || modelPicker != null) return
         val target = preview.modelSettingsTarget(state) ?: return
@@ -751,13 +767,13 @@ internal class ConnectionController @Inject constructor(
         worker.execute { readWhenIdle { readModelPicker(token, picker) } }
     }
 
-    fun closePiModelPicker(chosen: PaneSelection) {
+    override fun closePiModelPicker(chosen: PaneSelection) {
         if (modelPicker?.selection !== chosen) return
         modelPicker = null
         if (foreground) display(useCase!!.state)
     }
 
-    fun choosePiModelSetting(chosen: PaneSelection, revision: String, choice: PiModelChoice) {
+    override fun choosePiModelSetting(chosen: PaneSelection, revision: String, choice: PiModelChoice) {
         val state = useCase?.state ?: return
         val picker = modelPicker?.takeIf { it.selection === chosen } ?: return
         val view = picker.view
@@ -951,7 +967,7 @@ internal class ConnectionController @Inject constructor(
         }, delay, TimeUnit.MILLISECONDS)
     }
 
-    fun stopPiRun(chosen: PaneSelection, shown: PiStopRun) {
+    override fun stopPiRun(chosen: PaneSelection, shown: PiStopRun) {
         val connection = useCase ?: return
         if (!foreground || !wanted || closingPane || selection !== chosen || sessionActionsLocked(chosen) ||
             preview.chat?.stoppableRun != shown) return
@@ -975,7 +991,7 @@ internal class ConnectionController @Inject constructor(
         newSessionRequest === chosen.sessionChange || chosen.sessionChange.outcome?.requiresReopen == true
 
     /** Returns whether the request started, not whether Pi switched sessions. */
-    fun newPiSession(chosen: PaneSelection, shown: PiDraftBasis): Boolean {
+    override fun newPiSession(chosen: PaneSelection, shown: PiDraftBasis): Boolean {
         val state = useCase?.state ?: return false
         val feed = draftFeed ?: return false
         val conversation = PiConversation(chosen.endpoint, chosen.target, shown.instanceId)
@@ -1013,7 +1029,7 @@ internal class ConnectionController @Inject constructor(
         return true
     }
 
-    fun reopenPiChat(chosen: PaneSelection): Boolean {
+    override fun reopenPiChat(chosen: PaneSelection): Boolean {
         val state = useCase?.state ?: return false
         if (!foreground || !wanted || selection !== chosen || mutating ||
             chosen.sessionChange.reopenStatus == PiChatReopen.READING) return false
@@ -1095,7 +1111,7 @@ internal class ConnectionController @Inject constructor(
         return true
     }
 
-    fun stopTrackingSend(chosen: PaneSelection, attempt: PiSendAttempt) {
+    override fun stopTrackingSend(chosen: PaneSelection, attempt: PiSendAttempt) {
         val state = useCase?.state ?: return
         val endpoint = state.endpoint ?: return
         if (!foreground || selection !== chosen || mutating || preview.chat?.instanceId != attempt.draft.basis.instanceId) return
@@ -1112,7 +1128,7 @@ internal class ConnectionController @Inject constructor(
         modelPicker = null
         polling?.cancel(false)
         polling = null
-        if (forgetPane) clearPane() else {
+        if (forgetPane) resetPane() else {
             stopDraftFeed()
             selection = selection?.let {
                 if (it.terminal) return@let it
@@ -1129,10 +1145,9 @@ internal class ConnectionController @Inject constructor(
             preview = if (terminal != null) preview.copy(terminal = terminal.afterRead(TerminalRead.Unavailable))
             else PanePreview(selection, selection?.route, selection?.sync?.view, commands = preview.commands)
         }
-        useCase?.let {
-            it.disconnect() // No I/O; invalidates even a currently blocked HTTP response.
-            render(it.state, null, mutating, preview)
-        }
+        val connection = useCase
+        connection?.disconnect() // No I/O; invalidates even a currently blocked HTTP response.
+        updatePresentation(connection?.state ?: _presentation.value.state)
     }
 
     private fun schedule() {
@@ -1347,7 +1362,8 @@ internal class ConnectionController @Inject constructor(
         }
     }
 
-    private fun render(state: ConnectionState, error: String?, busy: Boolean, pane: PanePreview) {
+    private fun updatePresentation(state: ConnectionState, error: String? = null) {
+        val pane = preview
         val conversation = pane.chat?.instanceId?.let { instance ->
             pane.selection?.let { chosen -> PiConversation(chosen.endpoint, chosen.target, instance) }
         }
@@ -1365,13 +1381,33 @@ internal class ConnectionController @Inject constructor(
         }
         gitChanges = changes
         val stop = pane.selection?.let { stopRequests.view(it, state, pane.chat, closingPane || sessionActionsLocked(it)) }
-        val pending = busy || inputBusy
-        _agentListResult.value = AgentListResult(state, error, pending)
-        listener?.invoke(state, error, pending, pane.copy(commands = commands, sending = pane.selection != null && pane.selection === sendingPane,
-            sendNotice = sendNotice, requestingSession = change != null && change === newSessionRequest,
-            chatReopen = change?.reopenStatus, newSessionOutcome = change?.outcome, stop = stop ?: PiStopView(), changes = changes, history = history,
-            modelPicker = modelPicker?.takeIf { it.selection === pane.selection }?.view,
-            settingModel = modelMutation?.selection?.sync?.let { it === pane.selection?.sync } == true))
+        val next = ConnectionPresentation(
+            state = state,
+            error = error,
+            busy = inputBusy,
+            pane = pane.copy(
+                commands = commands,
+                sending = pane.selection != null && pane.selection === sendingPane,
+                sendNotice = sendNotice,
+                requestingSession = change != null && change === newSessionRequest,
+                chatReopen = change?.reopenStatus,
+                newSessionOutcome = change?.outcome,
+                stop = stop ?: PiStopView(),
+                changes = changes,
+                history = history,
+                modelPicker = modelPicker?.takeIf { it.selection === pane.selection }?.view,
+                settingModel = modelMutation?.selection?.sync?.let { it === pane.selection?.sync } == true,
+            ),
+            recovering = when {
+                !wanted -> true
+                state.status == ConnectionStatus.CONNECTED -> false
+                state.error != null && pane.selection == null -> true
+                else -> _presentation.value.recovering
+            },
+            projectBridge = if (wanted) projectPickerBridge(state) else null,
+        )
+        _agentListResult.value = AgentListResult(next.state, next.error, next.busy)
+        _presentation.value = next
     }
 
     private fun display(state: ConnectionState, error: String? = null) {
@@ -1394,6 +1430,6 @@ internal class ConnectionController @Inject constructor(
                 draft = chosen.sync.view,
             )
         }
-        render(state, error, mutating, preview)
+        updatePresentation(state, error)
     }
 }

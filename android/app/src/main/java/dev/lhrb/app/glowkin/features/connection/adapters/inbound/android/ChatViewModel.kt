@@ -1,0 +1,287 @@
+package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import dev.lhrb.app.glowkin.PiChatMessage
+import dev.lhrb.app.glowkin.PiChatRole
+import dev.lhrb.app.glowkin.PiCommandCallbacks
+import dev.lhrb.app.glowkin.features.connection.domain.*
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+
+// The retained adapter executes existing use cases and owns delivery and foreground I/O.
+internal interface ChatActions {
+    val presentation: StateFlow<ConnectionPresentation>
+    fun discardDraftRecovery(chosen: PaneSelection)
+    fun stopTrackingSend(chosen: PaneSelection, attempt: PiSendAttempt)
+    fun stopPiRun(chosen: PaneSelection, shown: PiStopRun)
+    fun sendPiDraft(chosen: PaneSelection, shown: PiSendDraft, reviewed: PiSendAttempt? = null): Boolean
+    fun editPiDraft(chosen: PaneSelection, before: String, text: String)
+    fun newPiSession(chosen: PaneSelection, shown: PiDraftBasis): Boolean
+    fun reopenPiChat(chosen: PaneSelection): Boolean
+    fun openPiModelPicker(chosen: PaneSelection)
+    fun closePiModelPicker(chosen: PaneSelection)
+    fun choosePiModelSetting(chosen: PaneSelection, revision: String, choice: PiModelChoice)
+}
+
+internal data class ChatUiState(
+    val selectionKey: Any?,
+    val instanceId: String?,
+    val status: ChatStatusUi?,
+    val transcript: ChatTranscriptUi?,
+    val draftRecovery: String?,
+    val sending: Boolean,
+    val sendNotice: PiSendNotice?,
+    val canStopTracking: Boolean,
+    val stop: PiStopView,
+    val commands: PiCommandComposer.View?,
+    val requestingSession: Boolean,
+    val sessionOutcome: PiNewSessionOutcome?,
+    val reopenStatus: PiChatReopen?,
+    val canReopen: Boolean,
+    val sessionActionsLocked: Boolean,
+)
+
+internal data class ChatStatusUi(val title: String, val detail: String)
+
+internal data class ChatTranscriptUi(
+    val messages: List<PiChatMessage>,
+    val subagents: List<String>?,
+    val draft: String?,
+    val canEdit: Boolean,
+    val notice: String?,
+    val pendingDraft: Boolean,
+    val settingModel: Boolean,
+    val queued: Boolean,
+    val activity: PiActivity?,
+    val work: PiChatWork?,
+    val model: String?,
+    val toolRuns: List<PiToolRun>,
+    val offersSend: Boolean,
+    val sendText: String?,
+    val sendFeedback: String?,
+    val sendable: PiSendDraft?,
+    val modelPicker: PiModelPickerView?,
+    val modelPickerLive: Boolean,
+    val canChooseModel: Boolean,
+    val commandSendReady: Boolean,
+    val showNewSession: Boolean,
+    val newSessionDraft: PiDraftBasis?,
+)
+
+@OptIn(ExperimentalCoroutinesApi::class)
+internal class ChatViewModel(private val actions: ChatActions) : ViewModel() {
+    private var sourceMessages = emptyList<ChatMessage>()
+    private var chatMessages = emptyList<PiChatMessage>()
+
+    val uiState: StateFlow<ChatUiState> = actions.presentation.flatMapLatest { result ->
+        val commands = result.pane.commands
+        if (commands == null) flowOf(toUiState(result, null)) else commands.state.map { toUiState(result, it) }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, actions.presentation.value.let { toUiState(it, it.pane.commands?.view) })
+
+    private fun toUiState(result: ConnectionPresentation, commands: PiCommandComposer.View?): ChatUiState {
+        val messages = result.pane.chat?.snapshot?.messages.orEmpty()
+        // Draft and command edits usually leave the transcript unchanged.
+        if (messages != sourceMessages) {
+            sourceMessages = messages
+            chatMessages = messages.map { message ->
+                val role = when (message.role) {
+                    ChatRole.USER -> PiChatRole.USER
+                    ChatRole.ASSISTANT -> PiChatRole.ASSISTANT
+                    ChatRole.TOOL -> PiChatRole.TOOL
+                }
+                PiChatMessage(message.id, role, message.text, message.tool, message.toolState, message.outcome)
+            }
+        }
+        return result.toChatUiState(commands, chatMessages)
+    }
+
+    private fun current(shown: ChatUiState): ConnectionPresentation? = actions.presentation.value.takeIf {
+        val chosen = it.pane.selection
+        chosen != null && !chosen.terminal && chosen.uiKey === shown.selectionKey && it.pane.chat?.instanceId == shown.instanceId
+    }
+
+    private inline fun withSelection(shown: ChatUiState, action: (PaneSelection) -> Unit) {
+        current(shown)?.pane?.selection?.let(action)
+    }
+
+    fun editDraft(shown: ChatUiState, before: String, text: String) = withSelection(shown) { actions.editPiDraft(it, before, text) }
+    fun discardRecovery(shown: ChatUiState) = withSelection(shown, actions::discardDraftRecovery)
+    fun openModelPicker(shown: ChatUiState) = withSelection(shown, actions::openPiModelPicker)
+
+    // Disposal closes the picker for this selection even if its instance has just exited.
+    fun closeModelPicker(shown: ChatUiState) {
+        actions.presentation.value.pane.selection?.takeIf { it.uiKey === shown.selectionKey }?.let(actions::closePiModelPicker)
+    }
+
+    fun chooseModel(shown: ChatUiState, revision: String, choice: PiModelChoice) =
+        withSelection(shown) { actions.choosePiModelSetting(it, revision, choice) }
+
+    fun stop(shown: ChatUiState) = withSelection(shown) { chosen ->
+        shown.stop.run?.takeIf { shown.stop.enabled }?.let { actions.stopPiRun(chosen, it) }
+    }
+
+    fun stopTracking(shown: ChatUiState) = withSelection(shown) { chosen ->
+        shown.reviewedSend?.takeIf { shown.canStopTracking }?.let { actions.stopTrackingSend(chosen, it) }
+    }
+
+    fun send(shown: ChatUiState): Boolean {
+        val chosen = current(shown)?.pane?.selection ?: return false
+        val draft = shown.transcript?.sendable ?: return false
+        return actions.sendPiDraft(chosen, draft, shown.reviewedSend)
+    }
+
+    fun newSession(shown: ChatUiState): Boolean {
+        val chosen = current(shown)?.pane?.selection ?: return false
+        val draft = shown.transcript?.newSessionDraft ?: return false
+        return actions.newPiSession(chosen, draft)
+    }
+
+    fun reopen(shown: ChatUiState) = withSelection(shown) { if (shown.canReopen) actions.reopenPiChat(it) }
+
+    // A native edit can publish a pending draft before the next Compose frame.
+    fun waitForDraftOnSend(shown: ChatUiState): Boolean = current(shown)?.let { it.pane.waitingToSendDraft(it.state, it.busy) } == true
+
+    fun commandCallbacks(shown: ChatUiState): PiCommandCallbacks {
+        fun commands() = current(shown)?.pane?.commands
+        return PiCommandCallbacks(
+            edit = { before, text, wasLocal -> commands()?.edit(before, text, wasLocal) ?: true },
+            browse = { commands()?.browse() },
+            refresh = { commands()?.refresh() },
+            closePicker = { commands()?.closePicker() },
+            select = { commands()?.select(it) == true },
+            removeCommand = { commands()?.removeCommand() },
+            send = { commands()?.send() == true },
+            reviewedChat = { commands()?.reviewedChat() },
+            blocksChatSendNow = { commands()?.view?.blocksChatSend ?: true },
+        )
+    }
+}
+
+private val ChatUiState.reviewedSend get() = (sendNotice as? PiSendNotice.Unconfirmed)?.attempt
+
+private fun ConnectionPresentation.toChatUiState(
+    commands: PiCommandComposer.View?,
+    messages: List<PiChatMessage>,
+): ChatUiState {
+    val chosen = pane.selection
+    val chat = pane.chat
+    val snapshot = chat?.snapshot
+    val live = snapshot?.takeIf { chat?.pause == null }
+    val reviewed = (pane.sendNotice as? PiSendNotice.Unconfirmed)?.attempt
+    val modelSettingsTarget = pane.modelSettingsTarget(state)
+    val offersSend = pane.offersComposerSend
+    val transcript = if (chat != null && snapshot != null) {
+        ChatTranscriptUi(
+            messages = messages,
+            subagents = live?.subagents,
+            draft = if (pane.draft?.link == DraftLink.LIVE) pane.draft.text else snapshot.draft,
+            canEdit = pane.draft?.editable == true && !busy,
+            notice = when (pane.draft?.link) {
+                DraftLink.UNSUPPORTED -> chat.notice ?: "Live draft unavailable. Update the PC bridge and Pi extension."
+                DraftLink.DISCONNECTED -> chat.notice ?: "Draft sync disconnected. Checking the same Pi draft…"
+                DraftLink.CONNECTING -> when (snapshot.activity) {
+                    PiActivity.RESPOND_ON_PC, PiActivity.COMPACTING -> chat.notice
+                    else -> "Connecting draft sync…"
+                }
+                DraftLink.LIVE, null -> chat.notice
+            },
+            pendingDraft = pane.syncingDraft,
+            settingModel = pane.settingModel,
+            queued = snapshot.queued,
+            activity = live?.activity,
+            work = live?.work,
+            model = live?.model,
+            toolRuns = live?.toolRuns.orEmpty(),
+            offersSend = offersSend,
+            sendText = pane.draft?.frame?.text?.takeIf { pane.draft.link == DraftLink.LIVE && chat.pause == null },
+            sendFeedback = pane.sendFeedback ?: "Send available when Pi is idle."
+                .takeIf { offersSend && (snapshot.activity == PiActivity.WORKING || snapshot.queued) },
+            sendable = pane.sendablePiDraft(state)?.takeIf { draft ->
+                chosen != null && !busy && pane.sendNotice != PiSendNotice.HandedToPi &&
+                    (reviewed == null || draft.basis.text == reviewed.text)
+            },
+            modelPicker = pane.modelPicker,
+            modelPickerLive = modelSettingsTarget != null,
+            canChooseModel = !busy && snapshot.canChangeModelSettings && !pane.syncingDraft &&
+                !pane.stop.pending && pane.sendNotice != PiSendNotice.HandedToPi,
+            commandSendReady = chosen?.matches(state) == true && !state.needsReconciliation &&
+                !busy && !pane.syncingDraft && live?.inputEnabled == true && live.activity == PiActivity.IDLE && !live.queued,
+            showNewSession = live != null,
+            newSessionDraft = pane.newSessionDraft(state, busy),
+        )
+    } else null
+    return ChatUiState(
+        selectionKey = chosen?.uiKey,
+        instanceId = chat?.instanceId,
+        status = if (transcript == null && !pane.sessionActionsLocked) chatStatus(pane.route, state.error) else null,
+        transcript = transcript,
+        draftRecovery = pane.draft?.recovery,
+        sending = pane.sending,
+        sendNotice = pane.sendNotice,
+        canStopTracking = chosen != null && reviewed != null && !busy,
+        stop = pane.stop,
+        commands = commands,
+        requestingSession = pane.requestingSession,
+        sessionOutcome = pane.newSessionOutcome,
+        reopenStatus = pane.chatReopen,
+        canReopen = !busy && chosen?.reopenRevision(state) != null,
+        sessionActionsLocked = pane.sessionActionsLocked,
+    )
+}
+
+private fun chatStatus(route: PiPaneRoute?, error: ConnectionError?): ChatStatusUi = when (route) {
+    PiPaneRoute.NoStructuredChat -> ChatStatusUi("No structured chat",
+        "Start Pi with the pi-chat extension on the PC. If it is already loaded, update the PC bridge. Go back and select the agent again.")
+    PiPaneRoute.Exited -> ChatStatusUi("Pi exited", "This conversation has ended. Go back to choose an agent.")
+    else -> when ((route as? PiPaneRoute.Chat)?.pause) {
+        PiChatPause.UNCERTAIN -> ChatStatusUi("Draft update uncertain", "Check the draft on the PC. Waiting for a fresh Pi read.")
+        PiChatPause.UNAVAILABLE -> ChatStatusUi("Pi conversation unavailable", when (error) {
+            ConnectionError.UNREACHABLE -> "Cannot reach the PC bridge. Check Connection or go back to choose an agent."
+            ConnectionError.PROTOCOL -> "Check or update the PC bridge in Connection, or go back to choose an agent."
+            null -> "Check Pi and the bridge on the PC, or go back to choose an agent."
+        })
+        else -> ChatStatusUi("Checking for Pi…", "Looking for the agent’s conversation.")
+    }
+}
+
+private val PanePreview.syncingDraft: Boolean
+    get() = draft?.pending != null || chat?.pause == PiChatPause.SYNCING
+
+// Keep the affordance during sync without offering a real send or resend.
+private val PanePreview.offersComposerSend: Boolean
+    get() = offersSend || (chat?.pause == PiChatPause.SYNCING && supportsLiveSend)
+
+private fun PanePreview.waitingToSendDraft(state: ConnectionState, mutating: Boolean): Boolean {
+    if (!syncingDraft || !offersComposerSend || mutating || state.needsReconciliation ||
+        selection?.matches(state) != true || sendNotice is PiSendNotice.Unconfirmed || sendNotice == PiSendNotice.HandedToPi) return false
+    val draft = draft ?: return false
+    if (!draft.editable || draft.text?.isNotBlank() != true) return false
+    val frame = draft.frame ?: return false
+    val chat = chat ?: return false
+    val snapshot = chat.snapshot ?: return false
+    if (chat.notice != null) return false
+    // The first characters have no sendable PC baseline yet, even if Pi is idle.
+    return frame.sendable || (frame.text?.isBlank() == true && snapshot.activity == PiActivity.IDLE && !snapshot.queued)
+}
+
+private val PiPaneRoute.Chat.notice: String?
+    get() = when (pause) {
+        PiChatPause.UNAVAILABLE -> "Pi conversation unavailable"
+        PiChatPause.CONFLICT -> "Pi changed on the PC. Waiting for the current draft."
+        PiChatPause.UNCERTAIN -> "Draft update uncertain. Waiting for a fresh Pi read."
+        PiChatPause.INPUT_DISABLED -> "Draft editing was rejected. Checking the current draft."
+        PiChatPause.SYNCING, null -> when {
+            snapshot == null -> "Checking for Pi…"
+            snapshot.activity == PiActivity.RESPOND_ON_PC -> snapshot.work?.promptTitle
+                ?.takeIf { pause == null && it.isNotBlank() }?.let { "Respond on PC: $it" } ?: "Respond on PC"
+            snapshot.activity == PiActivity.COMPACTING -> "Pi is compacting. Draft editing paused."
+            !snapshot.inputEnabled -> "Read-only bridge. Edit the draft on the PC."
+            else -> null
+        }
+    }

@@ -1,27 +1,19 @@
 package dev.lhrb.app.glowkin
 
 import android.os.Bundle
-import androidx.activity.compose.BackHandler
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
-import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.saveable.rememberSaveableStateHolder
-import androidx.compose.ui.Modifier
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
 import androidx.core.view.SoftwareKeyboardControllerCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import androidx.navigation3.runtime.entryProvider
@@ -31,16 +23,13 @@ import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
 import androidx.navigation3.ui.NavDisplay
 import dagger.hilt.android.AndroidEntryPoint
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.AgentListViewModel
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChatViewModel
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ConnectionController
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ConnectionViewModel
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PanePreview
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PiChatReopen
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PiSendNotice
-import dev.lhrb.app.glowkin.features.connection.domain.*
-import dev.lhrb.app.glowkin.features.openproject.domain.ProjectBridge
+import dev.lhrb.app.glowkin.features.connection.domain.ConnectionState
+import dev.lhrb.app.glowkin.features.connection.domain.ConnectionStatus
+import dev.lhrb.app.glowkin.features.connection.domain.Endpoint
 import dev.lhrb.app.glowkin.ui.theme.GlowkinTheme
-import dev.lhrb.app.glowkin.ui.theme.PlexMono
-import dev.lhrb.app.glowkin.ui.theme.terminalMetadata
 
 @AndroidEntryPoint
 class MainActivity : ComponentActivity() {
@@ -49,12 +38,9 @@ class MainActivity : ComponentActivity() {
     private val agentListViewModel: AgentListViewModel by viewModels {
         viewModelFactory { initializer { AgentListViewModel(connection) } }
     }
-    private var state by mutableStateOf(ConnectionState())
-    private var storageError by mutableStateOf<String?>(null)
-    private var mutating by mutableStateOf(false)
-    private var preview by mutableStateOf(PanePreview())
-    private var recovering by mutableStateOf(true)
-    private var projectBridge by mutableStateOf<ProjectBridge?>(null)
+    private val chatViewModel: ChatViewModel by viewModels {
+        viewModelFactory { initializer { ChatViewModel(connection) } }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -69,19 +55,26 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun AppNavigation() {
+        val presentation by connection.presentation.collectAsStateWithLifecycle()
+        val state = presentation.state
         val backStack = rememberNavBackStack(Agents)
-        var reconnectRequested by remember { mutableStateOf(false) }
+        var reconnectEndpoint by rememberSaveable { mutableStateOf<String?>(null) }
         val active = backStack.last()
         val view = LocalView.current
+
+        fun Endpoint.navigationKey() = "$host:$port"
+        fun ConnectionState.canLeaveSettings(requested: String?) = status == ConnectionStatus.CONNECTED &&
+            (requested == null || endpoint?.navigationKey() == requested)
+
         val goBack: () -> Unit = {
             when (backStack.last()) {
                 is PaneDetail -> {
                     SoftwareKeyboardControllerCompat(view).hide()
-                    leaveDetail()
+                    connection.clearPane()
                     backStack.removeLastOrNull()
                 }
-                BridgeSettings -> if (state.status == ConnectionStatus.CONNECTED) {
-                    reconnectRequested = false
+                BridgeSettings -> if (connection.presentation.value.state.canLeaveSettings(reconnectEndpoint)) {
+                    reconnectEndpoint = null
                     backStack.removeLastOrNull()
                 }
             }
@@ -89,33 +82,38 @@ class MainActivity : ComponentActivity() {
         val openConnection: () -> Unit = {
             when (backStack.last()) {
                 is PaneDetail -> {
-                    leaveDetail()
+                    connection.clearPane()
                     backStack[backStack.lastIndex] = BridgeSettings
                 }
                 Agents -> backStack.add(BridgeSettings)
             }
         }
 
-        LaunchedEffect(state.status, reconnectRequested) {
-            if (reconnectRequested && state.status == ConnectionStatus.CONNECTED) {
-                reconnectRequested = false
-                if (backStack.last() == BridgeSettings) goBack()
+        LaunchedEffect(state.status, state.endpoint, reconnectEndpoint) {
+            val requested = reconnectEndpoint
+            // Use the latest state: retry/replace can invalidate the last drawn Connected state.
+            if (requested != null && connection.presentation.value.state.canLeaveSettings(requested)) {
+                if (backStack.last() == BridgeSettings) goBack() else reconnectEndpoint = null
             }
         }
 
         // Recovery is a connection gate, not a second history. Keep Agents' entry state behind it.
+        val recoveryGate = presentation.recovering || reconnectEndpoint != null
         val entries = rememberDecoratedNavEntries(
-            backStack = if (active == Agents && recovering) backStack + BridgeSettings else backStack,
+            backStack = if (active == Agents && recoveryGate) backStack + BridgeSettings else backStack,
             entryDecorators = listOf(rememberSaveableStateHolderNavEntryDecorator()),
             entryProvider = entryProvider {
                 entry<Agents> {
                     DestinationScaffold(topBar = { AgentListHeader(onConnection = openConnection) }) { modifier ->
                         WithProjectPicker(
-                            bridge = projectBridge.takeIf { backStack.last() == Agents && !recovering },
+                            bridge = presentation.projectBridge.takeIf { backStack.last() == Agents && !recoveryGate },
                         ) { openProject ->
                             AgentListScreen(
                                 viewModel = agentListViewModel,
-                                isActive = { backStack.last() == Agents && !recovering },
+                                isActive = {
+                                    backStack.last() == Agents && reconnectEndpoint == null &&
+                                        !connection.presentation.value.recovering
+                                },
                                 onPaneOpened = { target -> backStack.add(PaneDetail(target.windowId, target.paneId)) },
                                 modifier = modifier,
                                 onOpenProject = openProject,
@@ -129,24 +127,24 @@ class MainActivity : ComponentActivity() {
                             AppHeader(
                                 title = "PC bridge",
                                 onBack = goBack.takeIf {
-                                    backStack.last() == BridgeSettings && state.status == ConnectionStatus.CONNECTED
+                                    backStack.last() == BridgeSettings && state.canLeaveSettings(reconnectEndpoint)
                                 },
                             )
                         },
                     ) { modifier ->
                         ConnectionScreen(
-                            state, storageError, mutating,
+                            state, presentation.error, presentation.busy,
                             onReplace = { host, port ->
+                                val endpoint = Endpoint.parse(host, port)
                                 connection.replace(host, port)
-                                reconnectRequested = true
+                                reconnectEndpoint = endpoint.navigationKey()
                             },
                             onRetry = {
+                                reconnectEndpoint = connection.presentation.value.state.endpoint?.navigationKey()
                                 connection.retry()
-                                reconnectRequested = true
                             },
                             onDisconnect = {
-                                reconnectRequested = false
-                                recovering = true
+                                reconnectEndpoint = null
                                 connection.disconnect()
                             },
                             modifier = modifier,
@@ -154,13 +152,21 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 entry<PaneDetail> { destination ->
-                    PaneDestination(destination, onBack = goBack)
+                    PaneDestination(
+                        destination = destination,
+                        state = state,
+                        busy = presentation.busy,
+                        preview = presentation.pane,
+                        connection = connection,
+                        chatViewModel = chatViewModel,
+                        onBack = goBack,
+                    )
                 }
             },
         )
         val connectionGate = when (active) {
-            Agents -> recovering
-            BridgeSettings -> state.status != ConnectionStatus.CONNECTED
+            Agents -> recoveryGate
+            BridgeSettings -> !state.canLeaveSettings(reconnectEndpoint)
             else -> false
         }
         NavDisplay(
@@ -170,509 +176,13 @@ class MainActivity : ComponentActivity() {
         )
     }
 
-    @Composable
-    private fun PaneDestination(
-        destination: PaneDetail,
-        onBack: () -> Unit,
-    ) {
-        val pane = preview.takeIf {
-            val target = it.selection?.target
-            target?.windowId == destination.windowId && target.paneId == destination.paneId
-        }
-        val chosen = pane?.selection
-        val workspace = state.snapshot?.workspace as? Workspace.Ready
-        val workspacePane = if (chosen != null && state.endpoint == chosen.endpoint && state.snapshot?.revision == chosen.revision) {
-            workspace?.findPane(chosen.target)
-        } else null
-        val terminal = pane?.terminal
-        val title = if (terminal != null) workspacePane?.workingDirectory ?: "Terminal" else workspacePane?.name ?: "Pi conversation"
-        val closeTarget = if (terminal != null) pane.terminalCloseTarget(state) else pane?.chatCloseTarget(state)
-        val closeBusy = mutating || (terminal == null && pane?.chatCloseBusy == true)
-        var confirmation by remember(chosen) { mutableStateOf<ClosePaneConfirmation?>(null) }
-        confirmation?.let { shown ->
-            ClosePaneDialog(shown, closeBusy || closeTarget != shown.target,
-                onDismiss = { confirmation = null },
-                onConfirm = {
-                    confirmation = null
-                    if (chosen != null) connection.closePane(shown.target, chosen)
-                },
-            )
-        }
-        val closeActions: @Composable RowScope.() -> Unit = {
-            if (closeTarget != null) {
-                PaneActions(closeTarget, closeBusy, isTerminal = terminal != null) {
-                    confirmation = ClosePaneConfirmation(closeTarget, title)
-                }
-            }
-        }
-        val close = state.closePaneResult?.target
-        val instance = pane?.chat?.instanceId
-        val showCloseNotice = close != null && chosen != null && close.endpoint == chosen.endpoint &&
-            close.pane == chosen.target && close.bridgeRevision == chosen.revision &&
-            if (terminal != null) close.instanceId == null else instance == null || close.instanceId == instance
-        if (chosen != null && terminal != null) {
-            TerminalScreen(
-                workingDirectory = workspacePane?.workingDirectory,
-                pane = terminal,
-                showInput = state.endpoint == chosen.endpoint && state.snapshot?.revision == chosen.revision &&
-                    state.snapshot?.terminalInputEnabled == true,
-                canInput = !mutating && chosen.allowsTerminalInput(state),
-                onEdit = { connection.editTerminalDraft(chosen, it) },
-                onSubmit = { connection.submitTerminal(chosen) },
-                onKey = { connection.sendTerminalKey(chosen, it) },
-                onBack = onBack,
-                actions = closeActions,
-                notice = {
-                    if (showCloseNotice) ClosePaneNotice(state, Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
-                },
-            )
-            return
-        }
-        DestinationScaffold(topBar = { AppHeader(title, onBack, actions = closeActions) }) { modifier ->
-            if (pane == null) {
-                // A restored key cannot authorize attaching to whatever is now running in this pane.
-                AgentEntryStatus(null, state.error, modifier, selectionLost = true) {}
-            } else {
-                Column(modifier.fillMaxSize()) {
-                    if (showCloseNotice) ClosePaneNotice(state, Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
-                    PaneTabs(pane, Modifier.weight(1f))
-                }
-            }
-        }
+    override fun onStart() {
+        super.onStart()
+        connection.start()
     }
 
-    @Composable
-    private fun PaneTabs(pane: PanePreview, modifier: Modifier) {
-        val target = pane.liveWorkspaceTarget(state)
-        val changes = pane.changes
-        val history = pane.history
-        val view = LocalView.current
-        val chosen = pane.selection
-        // Keep History selected through a disconnect or exit; the controller still invalidates its reads.
-        key(chosen?.endpoint, chosen?.target, chosen?.revision) {
-            var tab by remember { mutableStateOf(PiPaneTab.CHAT) }
-            var selectedPath by remember(changes?.snapshot, target) { mutableStateOf<String?>(null) }
-            val chatState = key(chosen, pane.chat?.instanceId) { rememberSaveableStateHolder() }
-            val needsRead = changes == null || (changes.committed && changes.snapshot == null &&
-                changes.request == null && changes.readFailure == null)
-            LaunchedEffect(tab, target, needsRead) {
-                if (tab == PiPaneTab.CHANGES && target != null && needsRead) connection.refreshGitChanges(target)
-            }
-            LaunchedEffect(tab, target, chosen) {
-                if (tab == PiPaneTab.HISTORY && chosen != null && target != null) connection.refreshPiHistory(chosen, target)
-            }
-            fun selectTab(next: PiPaneTab) {
-                if (tab != next) SoftwareKeyboardControllerCompat(view).hide()
-                selectedPath = null
-                tab = next
-            }
-            LaunchedEffect(history?.notice) {
-                if (history?.notice == PiHistoryNotice.SUCCEEDED && tab == PiPaneTab.HISTORY) selectTab(PiPaneTab.CHAT)
-            }
-            BackHandler(enabled = tab != PiPaneTab.CHAT) {
-                if (tab == PiPaneTab.CHANGES && selectedPath != null) selectedPath = null else selectTab(PiPaneTab.CHAT)
-            }
-            Column(modifier.fillMaxSize()) {
-                if (target != null || tab != PiPaneTab.CHAT) {
-                    PiPaneTabs(tab, changes?.snapshot?.files?.size?.takeIf { target != null },
-                        canOpenChanges = target != null || tab == PiPaneTab.CHANGES,
-                        canOpenHistory = target != null || tab == PiPaneTab.HISTORY,
-                        onSelect = ::selectTab)
-                }
-                when (tab) {
-                    PiPaneTab.CHAT -> chatState.SaveableStateProvider("chat") { PaneContent(pane, Modifier.weight(1f)) }
-                    PiPaneTab.HISTORY -> LivePiHistory(
-                        history = history,
-                        live = target != null,
-                        exited = pane.route == PiPaneRoute.Exited,
-                        inputEnabled = pane.chat?.snapshot?.inputEnabled == true,
-                        canContinue = pane.historyDraft(state, mutating) != null,
-                        onRefresh = {
-                            if (chosen != null && target != null) connection.refreshPiHistory(chosen, target, checkAgain = true)
-                        },
-                        onContinue = { snapshot, id, summarize ->
-                            if (chosen != null && target != null) connection.navigatePiHistory(chosen, target, snapshot, id, summarize)
-                        },
-                        modifier = Modifier.weight(1f),
-                    )
-                    PiPaneTab.CHANGES -> {
-                        val snapshot = changes?.snapshot
-                        LivePiChanges(
-                            changes = changes,
-                            live = target != null,
-                            selectedPath = selectedPath,
-                            onSelectFile = { selectedPath = it },
-                            onSelectPaths = { paths ->
-                                if (target != null && snapshot != null) connection.selectGitPaths(target, snapshot, paths)
-                            },
-                            onMessage = { if (target != null) connection.editGitMessage(target, it) },
-                            onRefresh = { if (target != null) connection.refreshGitChanges(target) },
-                            onCommit = {
-                                if (target != null && snapshot != null) {
-                                    SoftwareKeyboardControllerCompat(view).hide()
-                                    connection.commitGitChanges(target, snapshot)
-                                }
-                            },
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                }
-            }
-        }
-    }
-
-    @Composable
-    private fun PaneContent(pane: PanePreview, modifier: Modifier) {
-        val chat = pane.chat
-        val snapshot = chat?.snapshot
-        val chosen = pane.selection
-        val newSessionDraft = pane.newSessionDraft(state, mutating)
-        val sessionFeedback: @Composable () -> Unit = {
-            PiNewSessionFeedback(
-                pane.requestingSession, pane.newSessionOutcome,
-                reopening = pane.chatReopen == PiChatReopen.READING,
-                reopenFailed = pane.chatReopen == PiChatReopen.FAILED,
-                canReopen = !mutating && chosen?.reopenRevision(state) != null,
-                onReopen = { if (chosen != null) connection.reopenPiChat(chosen) },
-            )
-        }
-        val recovery = pane.draft?.recovery
-        val discardRecovery = { if (chosen != null) connection.discardDraftRecovery(chosen) }
-        val reviewed = (pane.sendNotice as? PiSendNotice.Unconfirmed)?.attempt
-        val stopTracking: (() -> Unit)? = if (chosen != null && reviewed != null && !mutating) {
-            { connection.stopTrackingSend(chosen, reviewed) }
-        } else null
-        val onStop: (() -> Unit)? = pane.stop.run?.let { run ->
-            if (chosen != null && pane.stop.enabled) ({ connection.stopPiRun(chosen, run) }) else null
-        }
-        if (chat != null && snapshot != null) {
-            val view = LocalView.current
-            val settingsTarget = pane.modelSettingsTarget(state)
-            val sendable = pane.sendablePiDraft(state)
-            val onSend: (() -> Boolean)? = if (chosen != null && sendable != null && !mutating &&
-                pane.sendNotice != PiSendNotice.HandedToPi && (reviewed == null || sendable.basis.text == reviewed.text)) {
-                { connection.sendPiDraft(chosen, sendable, reviewed) }
-            } else null
-            val offersSend = pane.offersComposerSend
-            // An unavailable read can retain the transcript, but not live indicators.
-            val liveSnapshot = snapshot.takeIf { chat.pause == null }
-            val messages = remember(snapshot.messages) {
-                snapshot.messages.map {
-                    val role = when (it.role) {
-                        ChatRole.USER -> PiChatRole.USER
-                        ChatRole.ASSISTANT -> PiChatRole.ASSISTANT
-                        ChatRole.TOOL -> PiChatRole.TOOL
-                    }
-                    PiChatMessage(it.id, role, it.text, it.tool, it.toolState, it.outcome)
-                }
-            }
-            key(chosen) {
-                PiChatDetail(
-                    messages = messages,
-                    subagents = liveSnapshot?.subagents,
-                    draft = if (pane.draft?.link == DraftLink.LIVE) pane.draft.text else snapshot.draft,
-                    canEdit = pane.draft?.editable == true && !mutating,
-                    notice = when (pane.draft?.link) {
-                        DraftLink.UNSUPPORTED -> chat.notice ?: "Live draft unavailable. Update the PC bridge and Pi extension."
-                        DraftLink.DISCONNECTED -> chat.notice ?: "Draft sync disconnected. Checking the same Pi draft…"
-                        DraftLink.CONNECTING -> when (snapshot.activity) {
-                            PiActivity.RESPOND_ON_PC, PiActivity.COMPACTING -> chat.notice
-                            else -> "Connecting draft sync…"
-                        }
-                        DraftLink.LIVE -> chat.notice
-                        null -> chat.notice
-                    },
-                    pendingDraft = pane.syncingDraft,
-                    syncingDraft = pane.settingModel,
-                    // A native edit can publish a pending draft before the next Compose frame.
-                    waitForDraftOnSend = { preview.selection === chosen && preview.waitingToSendDraft(state, mutating) },
-                    draftRecovery = recovery,
-                    onDiscardDraftRecovery = discardRecovery,
-                    queued = snapshot.queued,
-                    activity = liveSnapshot?.activity,
-                    work = liveSnapshot?.work,
-                    onStop = onStop,
-                    stop = pane.stop,
-                    model = liveSnapshot?.model,
-                    modelPicker = if (chosen != null && (settingsTarget != null || pane.modelPicker != null)) {
-                        {
-                            DisposableEffect(chosen) {
-                                onDispose { connection.closePiModelPicker(chosen) }
-                            }
-                            PiModelPicker(
-                                picker = pane.modelPicker,
-                                modelLabel = liveSnapshot?.model,
-                                live = settingsTarget != null,
-                                canChoose = !mutating && snapshot.canChangeModelSettings && !pane.syncingDraft &&
-                                    !pane.stop.pending && pane.sendNotice != PiSendNotice.HandedToPi,
-                                onOpen = {
-                                    SoftwareKeyboardControllerCompat(view).hide()
-                                    connection.openPiModelPicker(chosen)
-                                },
-                                onChoose = { revision, choice -> connection.choosePiModelSetting(chosen, revision, choice) },
-                                onClose = { connection.closePiModelPicker(chosen) },
-                            )
-                        }
-                    } else null,
-                    toolRuns = liveSnapshot?.toolRuns.orEmpty(),
-                    onDraftChange = { before, text ->
-                        if (chosen != null) connection.editPiDraft(chosen, before, text)
-                    },
-                    modifier = modifier,
-                    offersSend = offersSend,
-                    sendDraft = pane.draft?.frame?.text?.takeIf { pane.draft.link == DraftLink.LIVE && chat.pause == null },
-                    sending = pane.sending,
-                    sendNotice = pane.sendNotice,
-                    sendFeedback = pane.sendFeedback ?: if (offersSend &&
-                        (snapshot.activity == PiActivity.WORKING || snapshot.queued)) "Send available when Pi is idle." else null,
-                    onSend = onSend,
-                    onStopTrackingSend = stopTracking,
-                    commands = pane.commands,
-                    commandSendReady = chosen?.matches(state) == true && !state.needsReconciliation &&
-                        !mutating && !pane.syncingDraft && liveSnapshot?.inputEnabled == true &&
-                        liveSnapshot.activity == PiActivity.IDLE && !liveSnapshot.queued,
-                    showNewSession = liveSnapshot != null,
-                    onNewSession = if (chosen != null && newSessionDraft != null) {
-                        { connection.newPiSession(chosen, newSessionDraft) }
-                    } else null,
-                    sessionActionsLocked = pane.sessionActionsLocked,
-                    sessionFeedback = sessionFeedback,
-                )
-            }
-        } else if (pane.sessionActionsLocked) {
-            Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                sessionFeedback()
-            }
-        } else AgentEntryStatus(pane.route, state.error, modifier) {
-            sessionFeedback()
-            PiStopFeedback(pane.stop)
-            if (recovery != null) PiDraftRecovery(recovery, discardRecovery)
-            pane.commands?.let { commands ->
-                PiCommandFeedback(commands)
-                commands.view.text?.takeIf { it.isNotEmpty() }?.let {
-                    Text("Phone-only command input", style = MaterialTheme.typography.bodySmall)
-                    SelectionContainer(Modifier.heightIn(max = 96.dp).verticalScroll(rememberScrollState())) { Text(it) }
-                }
-            }
-            PiSendControls(
-                sending = pane.sending,
-                notice = pane.sendNotice,
-                feedback = null,
-                draft = null,
-                onSend = null,
-                onStopTracking = stopTracking,
-            )
-        }
-    }
-
-    private fun renderConnection(current: ConnectionState, error: String?, busy: Boolean, pane: PanePreview) {
-        state = current
-        projectBridge = connection.projectPickerBridge(current)
-        storageError = error
-        mutating = busy
-        preview = pane
-        when {
-            current.status == ConnectionStatus.CONNECTED -> recovering = false
-            current.error != null && pane.selection == null -> recovering = true
-        }
-    }
-
-    private fun leaveDetail() {
-        connection.clearPane()
-        preview = PanePreview()
-    }
-
-    override fun onStart() { super.onStart(); connection.start(::renderConnection) }
     override fun onStop() {
         connection.stop()
         super.onStop()
     }
 }
-
-@Composable
-private fun DestinationScaffold(topBar: @Composable () -> Unit, content: @Composable (Modifier) -> Unit) {
-    Scaffold(modifier = Modifier.fillMaxSize().imePadding(), topBar = topBar) { padding ->
-        content(Modifier.padding(padding).consumeWindowInsets(padding))
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun AppHeader(title: String, onBack: (() -> Unit)?, actions: @Composable RowScope.() -> Unit = {}) {
-    TopAppBar(
-        title = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-        navigationIcon = {
-            if (onBack != null) {
-                IconButton(onClick = onBack) {
-                    Icon(painterResource(R.drawable.ic_back), contentDescription = "Back to agents")
-                }
-            }
-        },
-        actions = actions,
-    )
-}
-
-@Composable
-private fun PaneActions(
-    closeTarget: ClosePaneTarget,
-    busy: Boolean,
-    isTerminal: Boolean,
-    onClosePane: () -> Unit,
-) {
-    var expanded by remember(closeTarget) { mutableStateOf(false) }
-    Box {
-        IconButton(onClick = { expanded = true }) {
-            Icon(painterResource(R.drawable.ic_more_vert), contentDescription = if (isTerminal) "Terminal actions" else "Conversation actions")
-        }
-        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-            ClosePaneMenuItem(if (isTerminal) "Close" else "Close agent", closeTarget, busy) {
-                expanded = false
-                onClosePane()
-            }
-        }
-    }
-}
-
-@Composable
-private fun ConnectionScreen(
-    state: ConnectionState,
-    storageError: String?,
-    mutating: Boolean,
-    onReplace: (String, Int) -> Unit,
-    onRetry: () -> Unit,
-    onDisconnect: () -> Unit,
-    modifier: Modifier,
-) {
-    var host by rememberSaveable { mutableStateOf("") }
-    var port by rememberSaveable { mutableStateOf("8787") }
-    var inputError by rememberSaveable { mutableStateOf<String?>(null) }
-    LaunchedEffect(state.endpoint) {
-        state.endpoint?.let { host = it.host; port = it.port.toString() }
-    }
-    Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text(when (state.status) {
-            ConnectionStatus.CONNECTING -> "Connecting…"
-            ConnectionStatus.CONNECTED -> "Connected"
-            ConnectionStatus.DISCONNECTED -> "Disconnected"
-        }, style = MaterialTheme.typography.titleMedium, fontFamily = PlexMono)
-        state.endpoint?.let {
-            Text("Saved endpoint: ${it.host} · port ${it.port}", style = MaterialTheme.typography.terminalMetadata)
-        }
-        val error = inputError ?: storageError ?: when (state.error) {
-            ConnectionError.UNREACHABLE -> "Cannot reach the bridge. Check its address and port, PC server, firewall, and WLAN or Tailscale connection; then retry."
-            ConnectionError.PROTOCOL -> "This endpoint is not a compatible v1 bridge. Check the port and update or restart the PC bridge; then retry."
-            null -> null
-        }
-        error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-        state.uncertainMessage?.let { Text(it) }
-        val addressStyle = MaterialTheme.typography.bodyLarge.copy(fontFamily = PlexMono)
-        OutlinedTextField(
-            host, { host = it; inputError = null },
-            label = { Text("Hostname or IP address") },
-            textStyle = addressStyle,
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-        )
-        OutlinedTextField(
-            port, { port = it; inputError = null },
-            label = { Text("Port") },
-            textStyle = addressStyle,
-            singleLine = true,
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-            modifier = Modifier.fillMaxWidth(),
-        )
-        Button(onClick = {
-            try {
-                onReplace(host, port.toIntOrNull() ?: throw InvalidEndpoint())
-                inputError = null
-            } catch (failure: InvalidEndpoint) { inputError = failure.message }
-        }) { Text(if (state.endpoint == null) "Save and connect" else "Replace and connect") }
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = onRetry, enabled = state.endpoint != null && !mutating) { Text("Retry") }
-            OutlinedButton(onClick = onDisconnect, enabled = state.endpoint != null) { Text("Disconnect") }
-        }
-        state.snapshot?.let {
-            Text(if (state.stale) "Stale snapshot — not current PC state" else "Current bridge snapshot",
-                style = MaterialTheme.typography.terminalMetadata)
-            Text("Bridge revision: ${it.revision}", style = MaterialTheme.typography.terminalMetadata)
-        }
-        Text("Disconnection does not stop PC work or confirm whether a send succeeded.")
-        Text("Use trusted networks only. The unauthenticated bridge lets any reachable peer read chat, drafts, and terminal output. Enabling input also allows PC control. Restrict access with firewall or Tailscale policy; never expose publicly.")
-    }
-}
-
-internal val ConnectionState.uncertainMessage: String?
-    get() = "The Pi draft may have changed. Check it on the PC.".takeIf { changeOutcome == ChangeOutcome.UNCERTAIN }
-
-@Composable
-private fun AgentEntryStatus(
-    route: PiPaneRoute?,
-    error: ConnectionError?,
-    modifier: Modifier,
-    selectionLost: Boolean = false,
-    recovery: @Composable () -> Unit,
-) {
-    val (title, detail) = if (selectionLost) {
-        "Pi conversation unavailable" to "Go back and select the agent again."
-    } else when (route) {
-        PiPaneRoute.NoStructuredChat -> "No structured chat" to
-            "Start Pi with the pi-chat extension on the PC. If it is already loaded, update the PC bridge. Go back and select the agent again."
-        PiPaneRoute.Exited -> "Pi exited" to
-            "This conversation has ended. Go back to choose an agent."
-        is PiPaneRoute.Chat -> when (route.pause) {
-            PiChatPause.UNCERTAIN -> "Draft update uncertain" to "Check the draft on the PC. Waiting for a fresh Pi read."
-            PiChatPause.UNAVAILABLE -> "Pi conversation unavailable" to when (error) {
-                ConnectionError.UNREACHABLE -> "Cannot reach the PC bridge. Check Connection or go back to choose an agent."
-                ConnectionError.PROTOCOL -> "Check or update the PC bridge in Connection, or go back to choose an agent."
-                null -> "Check Pi and the bridge on the PC, or go back to choose an agent."
-            }
-            else -> "Checking for Pi…" to "Looking for the agent’s conversation."
-        }
-        null -> "Checking for Pi…" to "Looking for the agent’s conversation."
-    }
-    Column(
-        modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Text(title, style = MaterialTheme.typography.titleMedium)
-        Text(detail, style = MaterialTheme.typography.bodyMedium)
-        recovery()
-    }
-}
-
-private val PanePreview.syncingDraft: Boolean
-    get() = draft?.pending != null || chat?.pause == PiChatPause.SYNCING
-
-// Keep the affordance during sync without offering a real send or resend.
-private val PanePreview.offersComposerSend: Boolean
-    get() = offersSend || (chat?.pause == PiChatPause.SYNCING && supportsLiveSend)
-
-private fun PanePreview.waitingToSendDraft(state: ConnectionState, mutating: Boolean): Boolean {
-    if (!syncingDraft || !offersComposerSend || mutating || state.needsReconciliation ||
-        selection?.matches(state) != true || sendNotice is PiSendNotice.Unconfirmed || sendNotice == PiSendNotice.HandedToPi) return false
-    val draft = draft ?: return false
-    if (!draft.editable || draft.text?.isNotBlank() != true) return false
-    val frame = draft.frame ?: return false
-    val chat = chat ?: return false
-    val snapshot = chat.snapshot ?: return false
-    if (chat.notice != null) return false
-    // The first characters have no sendable PC baseline yet, even if Pi is idle.
-    return frame.sendable || (frame.text?.isBlank() == true && snapshot.activity == PiActivity.IDLE && !snapshot.queued)
-}
-
-private val PiPaneRoute.Chat.notice: String?
-    get() = when (pause) {
-        PiChatPause.UNAVAILABLE -> "Pi conversation unavailable"
-        PiChatPause.CONFLICT -> "Pi changed on the PC. Waiting for the current draft."
-        PiChatPause.UNCERTAIN -> "Draft update uncertain. Waiting for a fresh Pi read."
-        PiChatPause.INPUT_DISABLED -> "Draft editing was rejected. Checking the current draft."
-        PiChatPause.SYNCING, null -> when {
-            snapshot == null -> "Checking for Pi…"
-            snapshot.activity == PiActivity.RESPOND_ON_PC -> snapshot.work?.promptTitle
-                ?.takeIf { pause == null && it.isNotBlank() }?.let { "Respond on PC: $it" } ?: "Respond on PC"
-            snapshot.activity == PiActivity.COMPACTING -> "Pi is compacting. Draft editing paused."
-            !snapshot.inputEnabled -> "Read-only bridge. Edit the draft on the PC."
-            else -> null
-        }
-    }

@@ -48,7 +48,7 @@ Open only the matching reference. Preserve the behavior, not the layout.
 
 - [Connection state][state]: snapshot states, recovery, and row eligibility.
 - [Pi chat][chat]: conversation, shared draft, and deliberate Send recovery without automatic replay.
-- [Connection screen][activity]: label host and port and distinguish saving or replacing an endpoint from retrying the saved one.
+- [Connection screen][settings]: label host and port and distinguish saving or replacing an endpoint from retrying the saved one.
 
 ## Rendered acceptance and handoff
 
@@ -64,5 +64,5 @@ Report what was checked and name any unrun checks. Screenshots are optional hand
 [Material 3 components](https://developer.android.com/develop/ui/compose/components) · [Android content structure](https://developer.android.com/design/ui/mobile/guides/layout-and-content/content-structure) · [Compose accessibility defaults](https://developer.android.com/develop/ui/compose/accessibility/api-defaults)
 
 [state]: app/src/main/java/dev/lhrb/app/glowkin/features/connection/domain/ConnectionUseCase.kt
-[activity]: app/src/main/java/dev/lhrb/app/glowkin/MainActivity.kt
+[settings]: app/src/main/java/dev/lhrb/app/glowkin/ConnectionScreen.kt
 [chat]: app/src/main/java/dev/lhrb/app/glowkin/PiChatDetail.kt
