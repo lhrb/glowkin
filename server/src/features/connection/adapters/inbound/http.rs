@@ -23,13 +23,14 @@ use tower::{Service, ServiceBuilder};
 
 use super::{Capabilities, domain::Snapshot};
 use crate::features::workspace::{
-    CHAT_REQUEST_LIMIT, ChatSnapshot, CloseError, CloseMode, DraftText, GitError, GitTarget,
-    InputError, LiteralText, OpenError, PaneActivity, PaneInput, PaneInputCommand, PaneKey,
-    PaneMode, PaneTarget, PiChatError, PiCommandInvocation, PiHistoryNavigation, PiInstanceId,
-    PiModelChange, PiModelUpdate, ProjectFolderId, ProjectFolders, ReadError, StopRevision, Target,
-    Tmux, UnreadToken, Workspace, edit_pi_draft, list_pi_commands, list_pi_history,
-    navigate_pi_history, new_pi_session, pi_model_settings, read_pi_chat, run_pi_command,
-    send_pi_draft, stop_pi_run, stream_pi_draft,
+    CHAT_REQUEST_LIMIT, ChatSnapshot, CloseError, CloseMode, DraftText, GitCommit, GitError,
+    GitTarget, InputError, LiteralText, OpenError, PaneActivity, PaneInput, PaneInputCommand,
+    PaneKey, PaneMode, PaneTarget, PiChatError, PiCommandInvocation, PiHistoryNavigation,
+    PiInstanceId, PiModelChange, PiModelUpdate, ProjectFolderId, ProjectFolders, ReadError,
+    StopRevision, Target, Tmux, UnreadToken, Workspace,
+    commit_git_changes as commit_workspace_git_changes, edit_pi_draft, list_pi_commands,
+    list_pi_history, navigate_pi_history, new_pi_session, pi_model_settings, read_pi_chat,
+    run_pi_command, send_pi_draft, stop_pi_run, stream_pi_draft,
 };
 
 const SNAPSHOT_PATH: &str = "/v1/connection/snapshot";
@@ -71,7 +72,7 @@ const STOP_BODY_LIMIT: usize = 512;
 
 pub(super) struct BridgeState {
     snapshot: Snapshot,
-    tmux: Tmux,
+    tmux: Arc<Tmux>,
     capabilities: Capabilities,
     draft_slots: Arc<Semaphore>,
     projects: ProjectFolders,
@@ -85,7 +86,7 @@ impl BridgeState {
             .then(|| Arc::new(Semaphore::new(1)));
         Self {
             snapshot,
-            tmux,
+            tmux: Arc::new(tmux),
             capabilities,
             draft_slots: Arc::new(Semaphore::new(8)),
             projects: ProjectFolders::new(),
@@ -1327,26 +1328,20 @@ async fn commit_git_changes(State(state): State<Arc<BridgeState>>, request: Requ
         let _ = DraftText::new(&request.message)
             .filter(|text| !text.is_blank())
             .ok_or(StatusCode::BAD_REQUEST)?;
-        let permit = slot
-            .try_acquire_owned()
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        // Finish the index/ref operation even if the HTTP connection goes away.
-        tokio::spawn(async move {
-            let _permit = permit;
-            let instance =
-                PiInstanceId::new(&identity.instance_id).ok_or(StatusCode::BAD_REQUEST)?;
-            GitTarget {
-                tmux: &state.tmux,
+        commit_workspace_git_changes(
+            Arc::clone(&state.tmux),
+            slot,
+            GitCommit {
                 pane,
-                instance,
-                bridge_revision: &state.snapshot.revision,
-            }
-            .commit(&request.revision, &request.paths, &request.message)
-            .await
-            .map_err(git_error_status)
-        })
+                instance_id: identity.instance_id,
+                bridge_revision: identity.bridge_revision,
+                revision: request.revision,
+                paths: request.paths,
+                message: request.message,
+            },
+        )
         .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .map_err(git_error_status)
     }
     .await;
     result.map_or_else(|status| status, |()| StatusCode::NO_CONTENT)
@@ -1549,7 +1544,7 @@ mod tests {
                 snapshot: Snapshot {
                     revision: INSTANCE.into(),
                 },
-                tmux: Tmux::new(None),
+                tmux: Arc::new(Tmux::new(None)),
                 capabilities: Capabilities {
                     pane_input: enable_pane_input,
                     pi_commands: enable_pi_commands,
@@ -1797,6 +1792,148 @@ mod tests {
                 StatusCode::FORBIDDEN
             );
         }
+    }
+
+    #[tokio::test]
+    async fn git_commit_keeps_the_shared_permit_after_request_is_dropped() {
+        use std::{fs, path::PathBuf, process::Command};
+
+        struct TestTmux(PathBuf);
+        impl TestTmux {
+            fn command(&self) -> Command {
+                let mut command = Command::new("tmux");
+                command.arg("-S").arg(&self.0).args(["-f", "/dev/null"]);
+                command.env_remove("TMUX").env_remove("TMUX_PANE");
+                command
+            }
+        }
+        impl Drop for TestTmux {
+            fn drop(&mut self) {
+                let _ = self.command().arg("kill-server").output();
+            }
+        }
+
+        fn run(command: &mut Command) -> String {
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{command:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        }
+
+        async fn until(mut ready: impl FnMut() -> bool) {
+            timeout(Duration::from_secs(5), async {
+                while !ready() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("Git commit did not reach the expected state");
+        }
+
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            run(Command::new("git")
+                .current_dir(&repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args))
+        };
+        git(&["init", "-qb", "main"]);
+        for (key, value) in [
+            ("user.name", "Glowkin Test"),
+            ("user.email", "test@example.invalid"),
+            ("commit.gpgSign", "false"),
+            ("core.hooksPath", "/dev/null"),
+            ("core.filesRefLockTimeout", "5000"),
+        ] {
+            git(&["config", key, value]);
+        }
+        fs::write(repo.join("file"), "initial\n").unwrap();
+        git(&["add", "file"]);
+        git(&["commit", "-qm", "Initial"]);
+        fs::write(repo.join("file"), "reviewed\n").unwrap();
+
+        let tmux = TestTmux(tmp.path().join("socket"));
+        let format = "#{session_id} #{pid}-#{start_time} #{window_id} #{pane_id}";
+        let ids = run(tmux.command().current_dir(&repo).args([
+            "new-session",
+            "-dP",
+            "-F",
+            format,
+            "/bin/sleep 30",
+        ]));
+        let ids: Vec<_> = ids.split_whitespace().collect();
+        run(tmux.command().args([
+            "set-option",
+            "-pt",
+            ids[3],
+            "@glowkin-chat",
+            &format!("active:{INSTANCE}"),
+        ]));
+        let mut app = router(BridgeState::new(
+            Snapshot {
+                revision: INSTANCE.into(),
+            },
+            Tmux::new(Some(tmux.0.clone())),
+            Capabilities {
+                git_changes: true,
+                ..Capabilities::default()
+            },
+        ));
+        let review_body = json!({
+            "sessionId": ids[0], "generation": ids[1], "windowId": ids[2], "paneId": ids[3],
+            "instanceId": INSTANCE, "bridgeRevision": INSTANCE,
+        });
+        let review = || {
+            command_post(
+                READ_GIT_CHANGES_PATH,
+                &review_body.to_string(),
+                "application/json",
+            )
+        };
+        let response = app.call(review()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        let reviewed: Value = serde_json::from_slice(&bytes).unwrap();
+        let mut commit_body = review_body.clone();
+        commit_body["revision"] = reviewed["revision"].clone();
+        commit_body["paths"] = json!(["file"]);
+        commit_body["message"] = json!("Reviewed");
+        let commit = || {
+            command_post(
+                COMMIT_GIT_CHANGES_PATH,
+                &commit_body.to_string(),
+                "application/json",
+            )
+        };
+
+        // Hold the ref lock to keep the real commit in progress until both probes finish.
+        let ref_lock = repo.join(".git/refs/heads/main.lock");
+        fs::write(&ref_lock, "").unwrap();
+        let index_lock = repo.join(".git/index.lock");
+        let mut pending = Box::pin(app.call(commit()));
+        tokio::select! {
+            response = &mut pending => panic!("commit ended early: {}", response.unwrap().status()),
+            () = until(|| index_lock.exists()) => (),
+        }
+        drop(pending); // Disconnect: the response future is no longer polled.
+        for request in [review(), commit()] {
+            let response = timeout(Duration::from_secs(1), app.call(request))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+
+        fs::remove_file(ref_lock).unwrap();
+        until(|| !index_lock.exists()).await;
+        assert_eq!(git(&["show", "HEAD:file"]), "reviewed\n");
+        assert_eq!(app.call(review()).await.unwrap().status(), StatusCode::OK);
     }
 
     #[tokio::test]

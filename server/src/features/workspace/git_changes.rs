@@ -1,6 +1,7 @@
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 use serde::Serialize;
+use tokio::sync::Semaphore;
 
 use super::{PaneTarget, PiChatError, PiInstanceId, Tmux, git};
 
@@ -25,6 +26,38 @@ pub(crate) struct GitReview {
 pub(crate) struct GitFile {
     pub path: String,
     pub diff_lines: Vec<String>,
+}
+
+pub(crate) struct GitCommit {
+    pub pane: PaneTarget,
+    pub instance_id: String,
+    pub bridge_revision: String,
+    pub revision: String,
+    pub paths: Vec<String>,
+    pub message: String,
+}
+
+pub(crate) async fn commit_git_changes(
+    tmux: Arc<Tmux>,
+    slot: Arc<Semaphore>,
+    command: GitCommit,
+) -> Result<(), GitError> {
+    let permit = slot.try_acquire_owned().map_err(|_| GitError::Uncertain)?;
+    // Finish the index/ref operation even if the caller drops the response future.
+    tokio::spawn(async move {
+        let _permit = permit;
+        let instance = PiInstanceId::new(&command.instance_id).ok_or(GitError::Unusable)?;
+        GitTarget {
+            tmux: &tmux,
+            pane: command.pane,
+            instance,
+            bridge_revision: &command.bridge_revision,
+        }
+        .commit(&command.revision, &command.paths, &command.message)
+        .await
+    })
+    .await
+    .map_err(|_| GitError::Uncertain)?
 }
 
 pub(crate) struct GitTarget<'a> {
@@ -69,7 +102,7 @@ impl GitTarget<'_> {
         Ok(review)
     }
 
-    pub(crate) async fn commit(
+    async fn commit(
         &self,
         revision: &str,
         paths: &[String],

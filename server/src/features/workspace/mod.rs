@@ -2,7 +2,7 @@
 mod git;
 mod git_changes;
 
-pub(crate) use git_changes::{GitError, GitTarget};
+pub(crate) use git_changes::{GitCommit, GitError, GitTarget, commit_git_changes};
 mod pi_chat;
 #[path = "adapters/outbound/pi_chat_socket.rs"]
 mod pi_chat_socket;
