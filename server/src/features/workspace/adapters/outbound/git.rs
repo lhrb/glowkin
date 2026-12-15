@@ -782,6 +782,11 @@ impl Git {
         {
             command.env_remove(key);
         }
+        // Match the test fixtures: host config (e.g. Git LFS) must not affect them.
+        #[cfg(test)]
+        command
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null");
         if !read_hooks_path {
             command.args(["-c", "core.hooksPath=/dev/null"]);
         }
@@ -973,6 +978,14 @@ mod tests {
             "unrelated\n"
         );
         assert_eq!(fs::read_to_string(root.join("modify")).unwrap(), "later\n");
+    }
+
+    #[tokio::test]
+    async fn rejects_a_repository_with_a_configured_filter() {
+        let dir = repository();
+        let root = dir.path();
+        git(root, &["config", "filter.test.clean", "false"]);
+        assert!(matches!(read(root, "pane").await, Err(Unusable)));
     }
 
     #[tokio::test]
