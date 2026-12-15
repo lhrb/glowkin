@@ -117,6 +117,7 @@ internal data class PanePreview(
     val stop: PiStopView = PiStopView(),
     val changes: PiGitChanges? = null,
     val history: PiHistory? = null,
+    val historyContinuation: PiWorkspaceTarget? = null,
     val modelPicker: PiModelPickerView? = null,
     val settingModel: Boolean = false,
     val terminal: TerminalPane? = null,
@@ -214,7 +215,7 @@ private class PendingSend(val attempt: PiSendAttempt, val handoffDeadline: Long?
 internal class ConnectionController @Inject constructor(
     private val transport: HttpSnapshotTransport,
     useCaseProvider: Lazy<ConnectionUseCase>,
-) : AgentListActions, ChatActions, TerminalActions {
+) : AgentListActions, ChatActions, TerminalActions, HistoryActions {
     private val _presentation = MutableStateFlow(ConnectionPresentation())
     override val presentation: StateFlow<ConnectionPresentation> = _presentation.asStateFlow()
     private val _agentListResult = MutableStateFlow(AgentListResult())
@@ -236,6 +237,8 @@ internal class ConnectionController @Inject constructor(
     @Volatile private var preview = PanePreview() // Worker only reads the immutable draft view for New session.
     private var gitChanges: PiGitChanges? = null
     private var history: PiHistory? = null
+    // Confirmed by a refreshed Chat. Keep it across foreground epochs until the UI handles it.
+    private var historyContinuation: PiWorkspaceTarget? = null
     @Volatile private var modelPicker: PiModelPickerSession? = null
     private var modelMutation: PiModelPickerSession? = null
     // Remember unresolved delivery, not labels, if the user leaves this exact route.
@@ -466,6 +469,7 @@ internal class ConnectionController @Inject constructor(
         }
         gitChanges = null
         history = null
+        historyContinuation = null
         modelPicker = null
         selection = chosen
         preview = if (chosen.terminal) PanePreview(selection = chosen, terminal = TerminalPane())
@@ -499,6 +503,7 @@ internal class ConnectionController @Inject constructor(
         stopDraftFeed()
         gitChanges = null
         history = null
+        historyContinuation = null
         modelPicker = null
         selection = null
         preview = PanePreview()
@@ -845,7 +850,7 @@ internal class ConnectionController @Inject constructor(
         }
     }
 
-    fun refreshPiHistory(chosen: PaneSelection, target: PiWorkspaceTarget, checkAgain: Boolean = false) {
+    override fun refreshPiHistory(chosen: PaneSelection, target: PiWorkspaceTarget, checkAgain: Boolean) {
         val state = useCase?.state ?: return
         if (!isLiveHistoryRoute(chosen, target, state)) return
         if (history?.reading == true) return
@@ -864,7 +869,7 @@ internal class ConnectionController @Inject constructor(
         checkPiHistory(epoch, chosen, target, pending, reviewed = checkAgain)
     }
 
-    fun navigatePiHistory(
+    override fun navigatePiHistory(
         chosen: PaneSelection,
         target: PiWorkspaceTarget,
         shown: PiHistorySnapshot,
@@ -916,6 +921,12 @@ internal class ConnectionController @Inject constructor(
         }
     }
 
+    override fun acknowledgeHistoryContinuation(chosen: PaneSelection, target: PiWorkspaceTarget) {
+        if (selection !== chosen || historyContinuation != target || preview.chat?.instanceId != target.instanceId) return
+        historyContinuation = null
+        updatePresentation(presentation.value.state, presentation.value.error)
+    }
+
     private fun isLiveHistoryRoute(chosen: PaneSelection, target: PiWorkspaceTarget, state: ConnectionState): Boolean =
         foreground && wanted && selection === chosen && !sessionActionsLocked(chosen) && preview.liveWorkspaceTarget(state) == target
 
@@ -960,6 +971,7 @@ internal class ConnectionController @Inject constructor(
                     else -> result
                 }
                 history = next
+                if (next.notice == PiHistoryNotice.SUCCEEDED) historyContinuation = target
                 if (next.operationId == null) historyOperations.remove(target)
                 display(state)
                 if (next.reading && nextPoll != null) checkPiHistory(token, chosen, target, next, polling = nextPoll, delay = 1_500)
@@ -1395,6 +1407,7 @@ internal class ConnectionController @Inject constructor(
                 stop = stop ?: PiStopView(),
                 changes = changes,
                 history = history,
+                historyContinuation = historyContinuation,
                 modelPicker = modelPicker?.takeIf { it.selection === pane.selection }?.view,
                 settingModel = modelMutation?.selection?.sync?.let { it === pane.selection?.sync } == true,
             ),

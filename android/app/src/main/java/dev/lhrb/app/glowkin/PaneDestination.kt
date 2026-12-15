@@ -4,6 +4,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalView
@@ -14,6 +15,8 @@ import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChatRou
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChatStatus
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChatViewModel
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ConnectionController
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.HistoryRoute
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.HistoryViewModel
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PanePreview
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PaneSelection
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.TerminalRoute
@@ -28,6 +31,7 @@ internal fun PaneDestination(
     preview: PanePreview,
     connection: ConnectionController,
     chatViewModel: ChatViewModel,
+    historyViewModel: HistoryViewModel,
     terminalViewModel: TerminalViewModel,
     onBack: () -> Unit,
 ) {
@@ -78,7 +82,7 @@ internal fun PaneDestination(
         } else {
             Column(modifier.fillMaxSize()) {
                 if (showCloseNotice) ClosePaneNotice(state, Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
-                PaneTabs(pane, chosen, state, busy, connection, chatViewModel, Modifier.weight(1f))
+                PaneTabs(pane, chosen, state, connection, chatViewModel, historyViewModel, Modifier.weight(1f))
             }
         }
     }
@@ -89,18 +93,17 @@ private fun PaneTabs(
     pane: PanePreview,
     chosen: PaneSelection,
     state: ConnectionState,
-    busy: Boolean,
     connection: ConnectionController,
     chatViewModel: ChatViewModel,
+    historyViewModel: HistoryViewModel,
     modifier: Modifier,
 ) {
     val target = pane.liveWorkspaceTarget(state)
     val changes = pane.changes
-    val history = pane.history
     val view = LocalView.current
     // Keep History selected through a disconnect or exit; the controller still invalidates its reads.
     key(chosen.endpoint, chosen.target, chosen.revision) {
-        var tab by remember { mutableStateOf(PiPaneTab.CHAT) }
+        var tab by rememberSaveable { mutableStateOf(PiPaneTab.CHAT) }
         var selectedPath by remember(changes?.snapshot, target) { mutableStateOf<String?>(null) }
         val chatState = key(chosen.uiKey, pane.chat?.instanceId) { rememberSaveableStateHolder() }
         val needsRead = changes == null || (changes.committed && changes.snapshot == null &&
@@ -108,16 +111,10 @@ private fun PaneTabs(
         LaunchedEffect(tab, target, needsRead) {
             if (tab == PiPaneTab.CHANGES && target != null && needsRead) connection.refreshGitChanges(target)
         }
-        LaunchedEffect(tab, target, chosen) {
-            if (tab == PiPaneTab.HISTORY && target != null) connection.refreshPiHistory(chosen, target)
-        }
         fun selectTab(next: PiPaneTab) {
             if (tab != next) SoftwareKeyboardControllerCompat(view).hide()
             selectedPath = null
             tab = next
-        }
-        LaunchedEffect(history?.notice) {
-            if (history?.notice == PiHistoryNotice.SUCCEEDED && tab == PiPaneTab.HISTORY) selectTab(PiPaneTab.CHAT)
         }
         BackHandler(enabled = tab != PiPaneTab.CHAT) {
             if (tab == PiPaneTab.CHANGES && selectedPath != null) selectedPath = null else selectTab(PiPaneTab.CHAT)
@@ -129,24 +126,19 @@ private fun PaneTabs(
                     canOpenHistory = target != null || tab == PiPaneTab.HISTORY,
                     onSelect = ::selectTab)
             }
+            HistoryRoute(
+                viewModel = historyViewModel,
+                selectionKey = chosen.uiKey,
+                instanceId = pane.chat?.instanceId,
+                visible = tab == PiPaneTab.HISTORY,
+                onContinued = { selectTab(PiPaneTab.CHAT) },
+                modifier = Modifier.weight(1f),
+            )
             when (tab) {
                 PiPaneTab.CHAT -> chatState.SaveableStateProvider("chat") {
                     ChatRoute(chatViewModel, chosen.uiKey, pane.chat?.instanceId, Modifier.weight(1f))
                 }
-                PiPaneTab.HISTORY -> LivePiHistory(
-                    history = history,
-                    live = target != null,
-                    exited = pane.route == PiPaneRoute.Exited,
-                    inputEnabled = pane.chat?.snapshot?.inputEnabled == true,
-                    canContinue = pane.historyDraft(state, busy) != null,
-                    onRefresh = {
-                        if (target != null) connection.refreshPiHistory(chosen, target, checkAgain = true)
-                    },
-                    onContinue = { snapshot, id, summarize ->
-                        if (target != null) connection.navigatePiHistory(chosen, target, snapshot, id, summarize)
-                    },
-                    modifier = Modifier.weight(1f),
-                )
+                PiPaneTab.HISTORY -> Unit
                 PiPaneTab.CHANGES -> {
                     val snapshot = changes?.snapshot
                     LivePiChanges(

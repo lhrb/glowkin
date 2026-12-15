@@ -26,6 +26,7 @@ import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.AgentLi
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChatViewModel
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ConnectionController
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ConnectionViewModel
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.HistoryViewModel
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.TerminalViewModel
 import dev.lhrb.app.glowkin.features.connection.domain.ConnectionState
 import dev.lhrb.app.glowkin.features.connection.domain.ConnectionStatus
@@ -41,6 +42,9 @@ class MainActivity : ComponentActivity() {
     }
     private val chatViewModel: ChatViewModel by viewModels {
         viewModelFactory { initializer { ChatViewModel(connection) } }
+    }
+    private val historyViewModel: HistoryViewModel by viewModels {
+        viewModelFactory { initializer { HistoryViewModel(connection) } }
     }
     private val terminalViewModel: TerminalViewModel by viewModels {
         viewModelFactory { initializer { TerminalViewModel(connection) } }
@@ -163,6 +167,7 @@ class MainActivity : ComponentActivity() {
                         preview = presentation.pane,
                         connection = connection,
                         chatViewModel = chatViewModel,
+                        historyViewModel = historyViewModel,
                         terminalViewModel = terminalViewModel,
                         onBack = goBack,
                     )
