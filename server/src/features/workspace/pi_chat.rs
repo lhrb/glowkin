@@ -1,8 +1,8 @@
+use std::sync::Arc;
+
 use super::{
     PaneTarget, Tmux,
-    pi_chat_socket::{
-        self, ChatSnapshot, CommandList, DraftStream, HistorySnapshot, ModelSettings,
-    },
+    pi_chat_socket::{self, ChatSnapshot, CommandList, DraftStream, ModelSettings},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -281,14 +281,49 @@ pub(crate) async fn run_pi_command(
     pi_chat_socket::run_command(&target, instance, invocation).await
 }
 
-pub(crate) async fn list_pi_history(
-    tmux: &Tmux,
-    target: PaneTarget,
-    expected: PiInstanceId<'_>,
-) -> Result<HistorySnapshot, PiChatError> {
-    let marker = tmux.pi_chat_marker(&target).await?;
-    let instance = active_instance(marker.as_deref(), Some(expected))?;
-    pi_chat_socket::list_history(&target, instance).await
+pub(crate) struct PiHistoryReader {
+    tmux: Arc<Tmux>,
+}
+
+impl PiHistoryReader {
+    pub(crate) fn new(tmux: Arc<Tmux>) -> Self {
+        Self { tmux }
+    }
+
+    pub(crate) async fn list(
+        &self,
+        target: PaneTarget,
+        expected: PiInstanceId<'_>,
+    ) -> Result<PiHistory, PiChatError> {
+        let marker = self.tmux.pi_chat_marker(&target).await?;
+        let instance = active_instance(marker.as_deref(), Some(expected))?;
+        pi_chat_socket::list_history(&target, instance).await
+    }
+}
+
+pub(crate) struct PiHistory {
+    pub(crate) revision: String,
+    pub(crate) current_id: Option<String>,
+    pub(crate) nodes: Vec<PiHistoryNode>,
+    pub(crate) navigation: Option<PiHistoryProgress>,
+}
+
+pub(crate) struct PiHistoryNode {
+    pub(crate) id: String,
+    pub(crate) parent_id: Option<String>,
+    pub(crate) label: String,
+}
+
+pub(crate) struct PiHistoryProgress {
+    pub(crate) id: String,
+    pub(crate) state: PiHistoryState,
+}
+
+pub(crate) enum PiHistoryState {
+    Pending,
+    Succeeded,
+    Cancelled,
+    Uncertain,
 }
 
 pub(crate) async fn navigate_pi_history(

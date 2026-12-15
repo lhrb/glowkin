@@ -18,9 +18,9 @@ use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 use super::{
     PaneTarget,
     pi_chat::{
-        DraftText, PiChatError, PiCommandInvocation, PiHistoryNavigation, PiInstanceId,
-        PiModelChange, PiModelUpdate, StopRevision, is_hex_token, valid_command_name,
-        valid_history_id, valid_model_identifier,
+        DraftText, PiChatError, PiCommandInvocation, PiHistory, PiHistoryNavigation, PiHistoryNode,
+        PiHistoryProgress, PiHistoryState, PiInstanceId, PiModelChange, PiModelUpdate,
+        StopRevision, is_hex_token, valid_command_name, valid_history_id, valid_model_identifier,
     },
 };
 
@@ -616,22 +616,18 @@ enum HistoryReply {
     Unavailable {},
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct HistorySnapshot {
+struct HistorySnapshot {
     revision: String,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     current_id: Option<String>,
     nodes: Vec<HistoryNode>,
-    #[serde(
-        default,
-        deserialize_with = "omittable",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, deserialize_with = "omittable")]
     navigation: Option<HistoryNavigation>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct HistoryNode {
     id: String,
@@ -640,14 +636,14 @@ struct HistoryNode {
     label: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HistoryNavigation {
     id: String,
     state: NavigationState,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum NavigationState {
     Pending,
@@ -657,6 +653,31 @@ enum NavigationState {
 }
 
 impl HistorySnapshot {
+    fn into_history(self) -> PiHistory {
+        PiHistory {
+            revision: self.revision,
+            current_id: self.current_id,
+            nodes: self
+                .nodes
+                .into_iter()
+                .map(|node| PiHistoryNode {
+                    id: node.id,
+                    parent_id: node.parent_id,
+                    label: node.label,
+                })
+                .collect(),
+            navigation: self.navigation.map(|navigation| PiHistoryProgress {
+                id: navigation.id,
+                state: match navigation.state {
+                    NavigationState::Pending => PiHistoryState::Pending,
+                    NavigationState::Succeeded => PiHistoryState::Succeeded,
+                    NavigationState::Cancelled => PiHistoryState::Cancelled,
+                    NavigationState::Uncertain => PiHistoryState::Uncertain,
+                },
+            }),
+        }
+    }
+
     fn is_valid(&self) -> bool {
         if !is_hex_token(&self.revision)
             || self.nodes.len() > 512
@@ -925,9 +946,9 @@ pub(super) async fn run_command(
 pub(super) async fn list_history(
     target: &PaneTarget,
     instance: PiInstanceId<'_>,
-) -> Result<HistorySnapshot, PiChatError> {
+) -> Result<PiHistory, PiChatError> {
     match exchange(target, instance, Operation::ListHistory).await? {
-        HistoryReply::Ok(snapshot) if snapshot.is_valid() => Ok(snapshot),
+        HistoryReply::Ok(snapshot) if snapshot.is_valid() => Ok(snapshot.into_history()),
         HistoryReply::Ok(_) => Err(PiChatError::Uncertain),
         HistoryReply::Conflict {} | HistoryReply::Blocked {} => Err(PiChatError::Conflict),
         HistoryReply::Unavailable {} => Err(PiChatError::Unsupported),

@@ -25,12 +25,13 @@ use super::{Capabilities, domain::Snapshot};
 use crate::features::workspace::{
     CHAT_REQUEST_LIMIT, ChatSnapshot, CloseError, CloseMode, DraftText, GitCommit, GitError,
     InputError, LiteralText, OpenError, PaneActivity, PaneInput, PaneInputCommand, PaneKey,
-    PaneMode, PaneTarget, PiChatError, PiCommandInvocation, PiHistoryNavigation, PiInstanceId,
-    PiModelChange, PiModelUpdate, ProjectFolderId, ProjectFolders, ReadError, StopRevision, Target,
-    Tmux, UnreadToken, Workspace, commit_git_changes as commit_workspace_git_changes,
-    edit_pi_draft, list_pi_commands, list_pi_history, navigate_pi_history, new_pi_session,
-    pi_model_settings, read_git_changes as read_workspace_git_changes, read_pi_chat,
-    run_pi_command, send_pi_draft, stop_pi_run, stream_pi_draft,
+    PaneMode, PaneTarget, PiChatError, PiCommandInvocation, PiHistory, PiHistoryNavigation,
+    PiHistoryReader, PiHistoryState, PiInstanceId, PiModelChange, PiModelUpdate, ProjectFolderId,
+    ProjectFolders, ReadError, StopRevision, Target, Tmux, UnreadToken, Workspace,
+    commit_git_changes as commit_workspace_git_changes, edit_pi_draft, list_pi_commands,
+    navigate_pi_history, new_pi_session, pi_model_settings,
+    read_git_changes as read_workspace_git_changes, read_pi_chat, run_pi_command, send_pi_draft,
+    stop_pi_run, stream_pi_draft,
 };
 
 const SNAPSHOT_PATH: &str = "/v1/connection/snapshot";
@@ -73,6 +74,7 @@ const STOP_BODY_LIMIT: usize = 512;
 pub(super) struct BridgeState {
     snapshot: Snapshot,
     tmux: Arc<Tmux>,
+    pi_history: PiHistoryReader,
     capabilities: Capabilities,
     draft_slots: Arc<Semaphore>,
     projects: ProjectFolders,
@@ -84,9 +86,11 @@ impl BridgeState {
         let git_slot = capabilities
             .git_changes
             .then(|| Arc::new(Semaphore::new(1)));
+        let tmux = Arc::new(tmux);
         Self {
             snapshot,
-            tmux: Arc::new(tmux),
+            pi_history: PiHistoryReader::new(Arc::clone(&tmux)),
+            tmux,
             capabilities,
             draft_slots: Arc::new(Semaphore::new(8)),
             projects: ProjectFolders::new(),
@@ -1105,6 +1109,29 @@ struct NavigateHistoryRequest {
     operation_id: String,
 }
 
+fn pi_history_json(history: PiHistory) -> Value {
+    let nodes: Vec<_> = history
+        .nodes
+        .into_iter()
+        .map(|node| json!({"id": node.id, "parentId": node.parent_id, "label": node.label}))
+        .collect();
+    let mut body = json!({
+        "revision": history.revision,
+        "currentId": history.current_id,
+        "nodes": nodes,
+    });
+    if let Some(navigation) = history.navigation {
+        let state = match navigation.state {
+            PiHistoryState::Pending => "pending",
+            PiHistoryState::Succeeded => "succeeded",
+            PiHistoryState::Cancelled => "cancelled",
+            PiHistoryState::Uncertain => "uncertain",
+        };
+        body["navigation"] = json!({"id": navigation.id, "state": state});
+    }
+    body
+}
+
 async fn list_history(State(state): State<Arc<BridgeState>>, request: Request) -> Response {
     if !state.capabilities.pi_history {
         return StatusCode::FORBIDDEN.into_response();
@@ -1112,15 +1139,19 @@ async fn list_history(State(state): State<Arc<BridgeState>>, request: Request) -
     let result = async {
         let request = PiTargetRequest::read(request).await?;
         let (target, instance) = request.resolve(&state.snapshot.revision)?;
-        list_pi_history(&state.tmux, target, instance)
+        state
+            .pi_history
+            .list(target, instance)
             .await
             .map_err(chat_error_status)
     }
     .await;
     match result {
-        Ok(history) => {
-            ([(header::X_CONTENT_TYPE_OPTIONS, "nosniff")], Json(history)).into_response()
-        }
+        Ok(history) => (
+            [(header::X_CONTENT_TYPE_OPTIONS, "nosniff")],
+            Json(pi_history_json(history)),
+        )
+            .into_response(),
         Err(status) => status.into_response(),
     }
 }
@@ -1531,21 +1562,18 @@ mod tests {
     ) -> impl Service<Request, Response = Response, Error = Infallible> {
         ServiceBuilder::new()
             .layer(middleware::from_fn(wire_contract))
-            .service(router(BridgeState {
-                snapshot: Snapshot {
+            .service(router(BridgeState::new(
+                Snapshot {
                     revision: INSTANCE.into(),
                 },
-                tmux: Arc::new(Tmux::new(None)),
-                capabilities: Capabilities {
+                Tmux::new(None),
+                Capabilities {
                     pane_input: enable_pane_input,
                     pi_commands: enable_pi_commands,
                     pi_new_session: enable_pi_new_session,
                     ..Capabilities::default()
                 },
-                draft_slots: Arc::new(Semaphore::new(8)),
-                projects: ProjectFolders::new(),
-                git_slot: None,
-            }))
+            )))
     }
 
     fn command_post(path: &str, body: &str, content_type: &str) -> Request {
