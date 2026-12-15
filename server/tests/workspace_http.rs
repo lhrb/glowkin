@@ -2293,6 +2293,11 @@ fn optional_snapshot_metadata_leaves_exact_pane_ids_at_the_response_limit() {
     let bridge = Bridge::start_with_input(&tmux);
     let (_, body) = bridge.request("GET", SNAPSHOT, "", "");
     let mut minimal: Value = serde_json::from_str(&body).unwrap();
+    // The bridge adds this flag after budgeting pane metadata.
+    minimal
+        .as_object_mut()
+        .unwrap()
+        .remove("openProjectEnabled");
     for pane in minimal["workspace"]["session"]["panes"]
         .as_array_mut()
         .unwrap()
