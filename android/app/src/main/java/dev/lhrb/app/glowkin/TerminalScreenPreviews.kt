@@ -3,8 +3,6 @@ package dev.lhrb.app.glowkin
 import android.content.res.Configuration
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.tooling.preview.Preview
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.TerminalPane
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.TerminalStatus
 import dev.lhrb.app.glowkin.ui.theme.GlowkinTheme
 
 @Preview(name = "Terminal · light", widthDp = 390, heightDp = 740, uiMode = Configuration.UI_MODE_NIGHT_NO)
@@ -36,9 +34,13 @@ private fun TerminalPreview(output: String, draft: String = "", workingDirectory
     GlowkinTheme {
         TerminalScreen(
             workingDirectory = workingDirectory,
-            pane = TerminalPane(output, TerminalStatus.LIVE, draft),
+            output = output,
+            draft = draft,
+            statusMessage = null,
+            sendFeedback = null,
+            commandError = null,
             showInput = true,
-            canInput = true,
+            inputEnabled = true,
             onEdit = {},
             onSubmit = {},
             onKey = {},

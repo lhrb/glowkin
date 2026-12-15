@@ -214,7 +214,7 @@ private class PendingSend(val attempt: PiSendAttempt, val handoffDeadline: Long?
 internal class ConnectionController @Inject constructor(
     private val transport: HttpSnapshotTransport,
     useCaseProvider: Lazy<ConnectionUseCase>,
-) : AgentListActions, ChatActions {
+) : AgentListActions, ChatActions, TerminalActions {
     private val _presentation = MutableStateFlow(ConnectionPresentation())
     override val presentation: StateFlow<ConnectionPresentation> = _presentation.asStateFlow()
     private val _agentListResult = MutableStateFlow(AgentListResult())
@@ -343,7 +343,7 @@ internal class ConnectionController @Inject constructor(
 
     override fun closePane(target: ClosePaneTarget) = closePane(target, chosen = null)
 
-    fun closePane(target: ClosePaneTarget, chosen: PaneSelection?) {
+    override fun closePane(target: ClosePaneTarget, chosen: PaneSelection?) {
         val connection = useCase ?: return
         if (!foreground || !wanted || inputBusy || target.impact == ClosePaneImpact.FINAL_PANE) return
         if (chosen != null && (selection !== chosen || chosen.sync.view.pending != null ||
@@ -1209,19 +1209,19 @@ internal class ConnectionController @Inject constructor(
         }
     }
 
-    fun editTerminalDraft(chosen: PaneSelection, text: String) {
+    override fun editTerminalDraft(chosen: PaneSelection, text: String) {
         val state = useCase?.state ?: return
         val terminal = liveTerminal(chosen, state) ?: return
         preview = preview.copy(terminal = terminal.copy(draft = text))
         display(state)
     }
 
-    fun submitTerminal(chosen: PaneSelection) {
-        val text = preview.terminal?.draft?.takeIf { it.isNotEmpty() && terminalCommandError(it) == null } ?: return
+    override fun submitTerminal(chosen: PaneSelection) {
+        val text = preview.terminal?.draft?.takeIf { it.isNotEmpty() && validateTerminalCommand(it) == null } ?: return
         sendTerminal(chosen, command = true) { transport.sendTerminalCommand(chosen.endpoint, chosen.target, text) }
     }
 
-    fun sendTerminalKey(chosen: PaneSelection, key: TerminalInputKey) {
+    override fun sendTerminalKey(chosen: PaneSelection, key: TerminalInputKey) {
         if (key == TerminalInputKey.ENTER && preview.terminal?.draft?.isNotEmpty() == true) return
         sendTerminal(chosen, command = false) { transport.sendTerminalKey(chosen.endpoint, chosen.target, key) }
     }

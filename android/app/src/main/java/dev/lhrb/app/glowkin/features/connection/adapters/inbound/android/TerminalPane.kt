@@ -26,10 +26,3 @@ internal data class TerminalPane(
         sendOutcome = outcome,
     )
 }
-
-internal fun terminalCommandError(text: String): String? = when {
-    text.any { it.isISOControl() || it == '\u2028' || it == '\u2029' } -> "Use one line without control characters."
-    !Charsets.UTF_8.newEncoder().canEncode(text) -> "The command contains invalid characters."
-    text.toByteArray(Charsets.UTF_8).size > 256 -> "Commands are limited to 256 UTF-8 bytes."
-    else -> null
-}

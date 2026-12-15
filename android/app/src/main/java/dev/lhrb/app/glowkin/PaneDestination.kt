@@ -16,6 +16,8 @@ import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChatVie
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ConnectionController
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PanePreview
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PaneSelection
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.TerminalRoute
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.TerminalViewModel
 import dev.lhrb.app.glowkin.features.connection.domain.*
 
 @Composable
@@ -26,6 +28,7 @@ internal fun PaneDestination(
     preview: PanePreview,
     connection: ConnectionController,
     chatViewModel: ChatViewModel,
+    terminalViewModel: TerminalViewModel,
     onBack: () -> Unit,
 ) {
     val pane = preview.takeIf {
@@ -33,14 +36,19 @@ internal fun PaneDestination(
         target?.windowId == destination.windowId && target.paneId == destination.paneId
     }
     val chosen = pane?.selection
+    // The controller replaces the selection only after fresh inventory verifies Pi on the same target.
+    if (chosen != null && pane.terminal != null) {
+        TerminalRoute(terminalViewModel, chosen.uiKey, onBack)
+        return
+    }
+
     val workspace = state.snapshot?.workspace as? Workspace.Ready
     val workspacePane = if (chosen != null && state.endpoint == chosen.endpoint && state.snapshot?.revision == chosen.revision) {
         workspace?.findPane(chosen.target)
     } else null
-    val terminal = pane?.terminal
-    val title = if (terminal != null) workspacePane?.workingDirectory ?: "Terminal" else workspacePane?.name ?: "Pi conversation"
-    val closeTarget = if (terminal != null) pane.terminalCloseTarget(state) else pane?.chatCloseTarget(state)
-    val closeBusy = busy || (terminal == null && pane?.chatCloseBusy == true)
+    val title = workspacePane?.name ?: "Pi conversation"
+    val closeTarget = pane?.chatCloseTarget(state)
+    val closeBusy = busy || pane?.chatCloseBusy == true
     var confirmation by remember(chosen) { mutableStateOf<ClosePaneConfirmation?>(null) }
     confirmation?.let { shown ->
         ClosePaneDialog(shown, closeBusy || closeTarget != shown.target,
@@ -53,7 +61,7 @@ internal fun PaneDestination(
     }
     val closeActions: @Composable RowScope.() -> Unit = {
         if (closeTarget != null) {
-            PaneActions(closeTarget, closeBusy, isTerminal = terminal != null) {
+            PaneActions(closeTarget, closeBusy, isTerminal = false) {
                 confirmation = ClosePaneConfirmation(closeTarget, title)
             }
         }
@@ -62,25 +70,7 @@ internal fun PaneDestination(
     val instance = pane?.chat?.instanceId
     val showCloseNotice = close != null && chosen != null && close.endpoint == chosen.endpoint &&
         close.pane == chosen.target && close.bridgeRevision == chosen.revision &&
-        if (terminal != null) close.instanceId == null else instance == null || close.instanceId == instance
-    if (chosen != null && terminal != null) {
-        TerminalScreen(
-            workingDirectory = workspacePane?.workingDirectory,
-            pane = terminal,
-            showInput = state.endpoint == chosen.endpoint && state.snapshot?.revision == chosen.revision &&
-                state.snapshot?.terminalInputEnabled == true,
-            canInput = !busy && chosen.allowsTerminalInput(state),
-            onEdit = { connection.editTerminalDraft(chosen, it) },
-            onSubmit = { connection.submitTerminal(chosen) },
-            onKey = { connection.sendTerminalKey(chosen, it) },
-            onBack = onBack,
-            actions = closeActions,
-            notice = {
-                if (showCloseNotice) ClosePaneNotice(state, Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
-            },
-        )
-        return
-    }
+        (instance == null || close.instanceId == instance)
     DestinationScaffold(topBar = { AppHeader(title, onBack, actions = closeActions) }) { modifier ->
         if (pane == null || chosen == null) {
             // A restored key cannot authorize attaching to whatever is now running in this pane.
@@ -184,7 +174,7 @@ private fun PaneTabs(
 }
 
 @Composable
-private fun PaneActions(
+internal fun PaneActions(
     closeTarget: ClosePaneTarget,
     busy: Boolean,
     isTerminal: Boolean,

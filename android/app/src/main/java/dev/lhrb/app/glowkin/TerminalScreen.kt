@@ -43,10 +43,6 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.unit.dp
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.TerminalPane
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.TerminalStatus
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.terminalCommandError
-import dev.lhrb.app.glowkin.features.connection.domain.ChangeOutcome
 import dev.lhrb.app.glowkin.features.connection.domain.TerminalInputKey
 import dev.lhrb.app.glowkin.ui.theme.PlexMono
 
@@ -54,9 +50,13 @@ import dev.lhrb.app.glowkin.ui.theme.PlexMono
 @Composable
 internal fun TerminalScreen(
     workingDirectory: String?,
-    pane: TerminalPane,
+    output: String?,
+    draft: String,
+    statusMessage: String?,
+    sendFeedback: String?,
+    commandError: String?,
     showInput: Boolean,
-    canInput: Boolean,
+    inputEnabled: Boolean,
     onEdit: (String) -> Unit,
     onSubmit: () -> Unit,
     onKey: (TerminalInputKey) -> Unit,
@@ -66,7 +66,6 @@ internal fun TerminalScreen(
 ) {
     val colors = MaterialTheme.colorScheme
     val terminalText = MaterialTheme.typography.bodyMedium.copy(fontFamily = PlexMono)
-    val inputEnabled = canInput && pane.status == TerminalStatus.LIVE
     val scroll = rememberScrollState()
     LaunchedEffect(scroll) {
         var previousMax = 0
@@ -108,25 +107,8 @@ internal fun TerminalScreen(
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
             notice()
-            val status = when (pane.status) {
-                TerminalStatus.LOADING -> "Reading terminal…"
-                TerminalStatus.LIVE -> if (showInput) null else "Read-only terminal."
-                TerminalStatus.REFRESHING -> "Refreshing terminal…"
-                TerminalStatus.UNAVAILABLE -> "Terminal temporarily unavailable."
-                TerminalStatus.TARGET_UNAVAILABLE -> "This terminal is no longer available."
-                TerminalStatus.WAITING_FOR_PI ->
-                    "Pi detected, but the bridge hasn’t verified structured chat. If Pi exited, go back and reopen the terminal."
-            }
-            status?.let {
+            statusMessage?.let {
                 Text(it, Modifier.padding(horizontal = 16.dp, vertical = 4.dp), color = colors.onSurfaceVariant)
-            }
-            val sendFeedback = when (pane.sendOutcome) {
-                ChangeOutcome.UNCERTAIN -> "Delivery uncertain. Check the terminal before sending again."
-                ChangeOutcome.REJECTED, ChangeOutcome.LAST_PANE -> "Input rejected by the bridge."
-                ChangeOutcome.TARGET_UNAVAILABLE -> "Input not sent. This terminal is unavailable or no longer accepts input."
-                ChangeOutcome.NOT_CONNECTED -> "Input not sent. Bridge disconnected."
-                ChangeOutcome.RECONCILIATION_REQUIRED -> "Input not sent. The bridge is busy."
-                ChangeOutcome.APPLIED, null -> null
             }
             sendFeedback?.let {
                 Text(it, Modifier.padding(horizontal = 16.dp, vertical = 4.dp), color = colors.error)
@@ -136,7 +118,7 @@ internal fun TerminalScreen(
                     .verticalScroll(scroll)
                     .padding(horizontal = 16.dp, vertical = 8.dp),
             ) {
-                pane.output?.let { output ->
+                output?.let {
                     val visibleOutput = remember(output) {
                         // tmux pads the capture to the pane height. Follow text, not empty rows.
                         val lastContent = output.indexOfLast { !it.isWhitespace() }
@@ -149,15 +131,14 @@ internal fun TerminalScreen(
                 }
             }
             if (showInput) {
-                val error = remember(pane.draft) { terminalCommandError(pane.draft) }
-                val canRun = inputEnabled && pane.draft.isNotEmpty() && error == null
+                val canRun = inputEnabled && draft.isNotEmpty() && commandError == null
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.Top,
                 ) {
                     OutlinedTextField(
-                        value = pane.draft,
+                        value = draft,
                         onValueChange = onEdit,
                         modifier = Modifier.weight(1f),
                         enabled = inputEnabled,
@@ -170,8 +151,8 @@ internal fun TerminalScreen(
                             imeAction = ImeAction.Send,
                         ),
                         keyboardActions = KeyboardActions(onSend = { if (canRun) onSubmit() }),
-                        isError = error != null,
-                        supportingText = { Text(error ?: "Draft until you tap Run or Send.") },
+                        isError = commandError != null,
+                        supportingText = { Text(commandError ?: "Draft until you tap Run or Send.") },
                     )
                     Button(
                         onClick = onSubmit,
@@ -179,7 +160,7 @@ internal fun TerminalScreen(
                         modifier = Modifier.padding(top = 8.dp),
                     ) { Text("Run") }
                 }
-                TerminalKeys(inputEnabled, pane.draft.isEmpty(), onKey)
+                TerminalKeys(inputEnabled, draft.isEmpty(), onKey)
             }
         }
     }

@@ -114,10 +114,10 @@ class TerminalPaneTest {
     }
 
     @Test fun commandValidationCountsUtf8BytesAndRejectsMultilinePaste() {
-        assertNull(terminalCommandError("π".repeat(128)))
-        assertNotNull(terminalCommandError("π".repeat(129)))
-        assertNull(terminalCommandError("  echo \"\$HOME\"  "))
-        assertNotNull(terminalCommandError("one\ntwo"))
-        assertNotNull(terminalCommandError("bad\u001bkey"))
+        assertNull(validateTerminalCommand("π".repeat(128)))
+        assertEquals(TerminalCommandError.TOO_LONG, validateTerminalCommand("π".repeat(129)))
+        assertNull(validateTerminalCommand("  echo \"\$HOME\"  "))
+        assertEquals(TerminalCommandError.NOT_SINGLE_LINE, validateTerminalCommand("one\ntwo"))
+        assertEquals(TerminalCommandError.NOT_SINGLE_LINE, validateTerminalCommand("bad\u001bkey"))
     }
 }

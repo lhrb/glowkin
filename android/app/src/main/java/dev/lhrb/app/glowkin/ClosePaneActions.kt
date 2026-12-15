@@ -64,10 +64,15 @@ internal fun ClosePaneDialog(
 
 @Composable
 internal fun ClosePaneNotice(state: ConnectionState, modifier: Modifier = Modifier) {
-    state.closePaneMessage?.let { Text(it, modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
+    ClosePaneNotice(state.closePaneMessage, modifier)
 }
 
-private val ConnectionState.closePaneMessage: String?
+@Composable
+internal fun ClosePaneNotice(message: String?, modifier: Modifier) {
+    message?.let { Text(it, modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
+}
+
+internal val ConnectionState.closePaneMessage: String?
     get() = when (closePaneResult?.outcome) {
         ChangeOutcome.APPLIED -> "Pane closed."
         ChangeOutcome.TARGET_UNAVAILABLE -> "Pane not closed. The target may have changed, or the bridge could not close it safely. Check the refreshed list and the PC."
