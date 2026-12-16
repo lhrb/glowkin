@@ -69,6 +69,7 @@ import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PiStopV
 import dev.lhrb.app.glowkin.features.connection.domain.PiActivity
 import dev.lhrb.app.glowkin.features.connection.domain.PiAssistantOutcome
 import dev.lhrb.app.glowkin.features.connection.domain.PiChatWork
+import dev.lhrb.app.glowkin.features.connection.domain.PiDraftBasis
 import dev.lhrb.app.glowkin.features.connection.domain.PiCommandComposer
 import dev.lhrb.app.glowkin.features.connection.domain.PiCurrentTool
 import dev.lhrb.app.glowkin.features.connection.domain.PiNewSessionOutcome
@@ -136,6 +137,10 @@ internal fun PiChatDetail(
     sessionFeedback: @Composable () -> Unit = {},
     stop: PiStopView = PiStopView(),
     onStop: (() -> Unit)? = null,
+    draftOffline: Boolean = false,
+    recoveryBasis: PiDraftBasis? = null,
+    onApplyRecovery: (PiDraftBasis, String) -> Unit = { _, _ -> },
+    currentDraftText: (() -> String?)? = null,
 ) {
     val quietSync = pendingDraft && notice == null && draftRecovery == null
     var showSyncHint by remember(quietSync) { mutableStateOf(false) }
@@ -270,11 +275,14 @@ internal fun PiChatDetail(
                 Text("Work queued on PC", style = MaterialTheme.typography.terminalMetadata)
             }
             sessionFeedback()
-            if (!sessionActionsLocked && draftRecovery != null) PiDraftRecovery(draftRecovery, onDiscardDraftRecovery)
+            if (!sessionActionsLocked && draftRecovery != null) {
+                PiDraftReview(draftRecovery, recoveryBasis, onDiscardDraftRecovery, onApplyRecovery)
+            }
             if (!sessionActionsLocked) PiSendControls(sending, sendNotice, sendFeedback, sendDraft, sendAndFollow, onStopTrackingSend)
             if (!sessionActionsLocked && draft == null) Text("Draft unavailable. Send on PC.", style = MaterialTheme.typography.bodyMedium)
             if (!sessionActionsLocked && (draft != null || commandState != null)) {
-                if (!offersSend && sendFeedback == null && sendNotice == null) {
+                val phoneOnly = draftOffline || draftRecovery != null
+                if (!phoneOnly && !offersSend && sendFeedback == null && sendNotice == null) {
                     Text(if (canEdit) "Send on PC" else "Read-only draft. Send on PC.", style = MaterialTheme.typography.bodySmall)
                 }
                 PiComposer(
@@ -282,9 +290,11 @@ internal fun PiChatDetail(
                     canEdit = canEdit && draft != null,
                     syncing = syncingDraft || sending,
                     onDraftChange = onDraftChange,
-                    showSend = (!draft.isNullOrBlank() || onSend != null) && offersSend &&
-                        (sendDraft != null || waitingToSend) && (sending || sendNotice !is PiSendNotice.Unconfirmed),
-                    onSend = composerSend,
+                    showSend = if (phoneOnly) !draft.isNullOrBlank() else
+                        (!draft.isNullOrBlank() || onSend != null) && offersSend &&
+                            (sendDraft != null || waitingToSend) && (sending || sendNotice !is PiSendNotice.Unconfirmed),
+                    onSend = composerSend.takeUnless { phoneOnly },
+                    currentDraftText = currentDraftText,
                     modelLabel = model,
                     modelPicker = modelPicker,
                     commandState = commandState,
@@ -323,6 +333,7 @@ internal fun PiComposer(
     onCommandStarted: () -> Unit = {},
     showNewSession: Boolean = false,
     onNewSession: (() -> Unit)? = null,
+    currentDraftText: (() -> String?)? = null,
 ) {
     var focused by remember { mutableStateOf(initiallyFocused) }
     var menuOpen by remember { mutableStateOf(false) }
@@ -478,6 +489,7 @@ internal fun PiComposer(
                             focusRequest = focusRequest,
                             argumentInput = prompt != null || commandState?.detachedArguments == true,
                             commandSearch = commandState?.pickerOpen == true && prompt == null && commandState.detachedArguments.not(),
+                            currentDraftText = if (localInput) null else currentDraftText,
                         )
                     }
                     if (modelPicker == null) actions(Modifier.align(Alignment.BottomCenter))
@@ -523,6 +535,45 @@ internal fun PiNewSessionFeedback(
         if (status != null) Text(status, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
             style = MaterialTheme.typography.bodySmall)
         TextButton(onClick = onReopen, enabled = canReopen && !reopening) { Text("Reopen chat") }
+    }
+}
+
+@Composable
+private fun PiDraftReview(
+    phoneText: String,
+    basis: PiDraftBasis?,
+    onDiscard: () -> Unit,
+    onApply: (PiDraftBasis, String) -> Unit,
+) {
+    var reviewing by remember(basis, phoneText) { mutableStateOf(false) }
+    if (basis == null) {
+        Text("Draft kept on this phone. Send is paused until you can review the PC draft.",
+            style = MaterialTheme.typography.bodySmall)
+    } else {
+        TextButton(onClick = { reviewing = true }) { Text("Review PC draft") }
+        if (reviewing) {
+            AlertDialog(
+                onDismissRequest = { reviewing = false },
+                title = { Text("Current PC draft") },
+                text = {
+                    SelectionContainer(Modifier.heightIn(max = 160.dp).verticalScroll(rememberScrollState())) {
+                        Text(basis.text.ifEmpty { "(Empty draft)" })
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        reviewing = false
+                        onApply(basis, phoneText)
+                    }) { Text("Use phone draft") }
+                },
+                dismissButton = {
+                    TextButton(onClick = {
+                        reviewing = false
+                        onDiscard()
+                    }) { Text("Keep PC draft") }
+                },
+            )
+        }
     }
 }
 

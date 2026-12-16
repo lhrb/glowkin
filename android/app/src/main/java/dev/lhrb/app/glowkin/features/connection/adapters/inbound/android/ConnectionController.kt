@@ -576,6 +576,15 @@ internal class ConnectionController @Inject constructor(
         display(useCase!!.state)
     }
 
+    override fun applyDraftRecovery(chosen: PaneSelection, basis: PiDraftBasis, phoneText: String) {
+        val state = useCase?.state ?: return
+        if (!foreground || !wanted || inputBusy || selection !== chosen || sessionActionsLocked(chosen) ||
+            !chosen.confirmsCommandRoute(state, basis.instanceId) || draftFeed == null) return
+        if (!chosen.sync.applyRecovery(basis, phoneText)) return
+        display(state)
+        dispatchDraft(chosen)
+    }
+
     private fun dispatchDraft(chosen: PaneSelection) {
         val feed = draftFeed ?: return
         if (selection !== chosen || inputBusy || sessionActionsLocked(chosen) || !chosen.matches(useCase!!.state)) return
@@ -1321,8 +1330,9 @@ internal class ConnectionController @Inject constructor(
                 }
             }
             // Keep the last displayed conversation solely for continuity, never as a draft basis.
-            val shown = if (chat?.snapshot == null && chat != null && chosen.sync.view.link == DraftLink.LIVE) {
-                chat.copy(snapshot = preview.chat?.snapshot)
+            val draft = chosen.sync.view
+            val shown = if (chat != null && chat.snapshot == null && (draft.link == DraftLink.LIVE || draft.canType)) {
+                chat.copy(snapshot = preview.chat?.snapshot?.takeIf { it.instanceId == chat.instanceId })
             } else next
             preview = preview.copy(route = shown)
             display(state)
@@ -1436,9 +1446,12 @@ internal class ConnectionController @Inject constructor(
             } else {
                 startDraftFeed(chosen, chat.instanceId)
             }
+            val draft = chosen.sync.view
             preview = preview.copy(
-                route = if (unavailable && foreground && chat != null) chat.unavailable() else preview.route,
-                draft = chosen.sync.view,
+                route = if (unavailable && foreground && chat != null) {
+                    chat.unavailable().copy(snapshot = chat.snapshot?.takeIf { draft.canType })
+                } else preview.route,
+                draft = draft,
             )
         }
         updatePresentation(state, error)

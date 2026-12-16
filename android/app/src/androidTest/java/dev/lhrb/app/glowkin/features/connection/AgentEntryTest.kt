@@ -443,13 +443,16 @@ class AgentEntryTest {
         compose.waitUntil(5_000) { server.activeFeeds.get() == 0 }
         activity.moveToState(Lifecycle.State.RESUMED)
         assertChatTarget(checkNotNull(server.feeds.poll(5, TimeUnit.SECONDS)), "%1", "pi")
-        awaitText("Phone draft not confirmed. Review the PC draft before applying it again.")
-        awaitText("Start ab")
-        awaitDraft(activity, "Fresh PC")
+        awaitText("Review PC draft")
+        awaitDraft(activity, "Start ab")
         assertEquals(2, server.piEditCount)
         assertEquals(0, server.piSendCount)
-        click("Dismiss phone draft")
-        compose.onNodeWithText("Phone draft not confirmed.", substring = true).assertDoesNotExist()
+        click("Review PC draft")
+        awaitText("Fresh PC")
+        click("Keep PC draft")
+        awaitDraft(activity, "Fresh PC")
+        compose.onNodeWithText("Review PC draft").assertDoesNotExist()
+        assertEquals(2, server.piEditCount)
     }
 
     @Test fun oldBridgeReadsChatButNeverFallsBackToPhoneWrites() = withApp { server, activity ->

@@ -37,15 +37,15 @@ internal fun PiDraftComposer(
     focusRequest: Int = 0,
     argumentInput: Boolean = false,
     commandSearch: Boolean = false,
+    currentDraftText: (() -> String?)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val typography = MaterialTheme.typography
     val verticalPadding = with(LocalDensity.current) { 6.dp.roundToPx() }
     val localEdits = remember { mutableIntStateOf(0) }
-    // Reconcile rejected edits too, but read this counter in composition so the native view
-    // cannot render an old draft before Compose publishes the result of an accepted edit.
-    val renderDraft = remember(draft, canEdit, syncing, localEdits.intValue) {
-        { editor: DraftEditor -> editor.render(draft, canEdit, syncing) }
+    // Reconcile rejected edits even when the displayed draft has not changed.
+    val renderDraft = remember(draft, canEdit, syncing, localEdits.intValue, currentDraftText) {
+        { editor: DraftEditor -> editor.render(currentDraftText?.invoke() ?: draft, canEdit, syncing) }
     }
 
     AndroidView(

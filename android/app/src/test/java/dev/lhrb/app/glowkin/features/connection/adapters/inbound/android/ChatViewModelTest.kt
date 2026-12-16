@@ -98,6 +98,26 @@ class ChatViewModelTest {
         assertNull(model.uiState.value.transcript)
     }
 
+    @Test fun editorReadsRecentEditsBeforeUiStateCatchesUpAndKeepsTypingOffline() = runTest {
+        val live = livePane()
+        publish(live)
+        val model = createViewModel()
+        val shown = model.uiState.value
+        val latest = "Review this change, please."
+        publish(live.copy(draft = checkNotNull(live.draft).copy(pending = latest)))
+        assertEquals(draft.basis.text, shown.transcript?.draft)
+        assertEquals(latest, model.currentDraftText(shown))
+
+        publish(live.copy(draft = PiDraftView(DraftLink.DISCONNECTED, null, null, latest)))
+        runCurrent()
+        val offline = checkNotNull(model.uiState.value.transcript)
+        assertEquals(latest, offline.draft)
+        assertTrue(offline.canEdit)
+        assertTrue(offline.draftOffline)
+        assertNull(offline.sendable)
+        assertNull(offline.recoveryBasis)
+    }
+
     @Test fun recreatingTheViewModelKeepsAnUnconfirmedSendWithoutReplayingIt() = runTest {
         val live = livePane()
         publish(live)
@@ -336,6 +356,8 @@ class ChatViewModelTest {
         }
 
         override fun discardDraftRecovery(chosen: PaneSelection) = error("Unexpected draft discard")
+        override fun applyDraftRecovery(chosen: PaneSelection, basis: PiDraftBasis, phoneText: String) =
+            error("Unexpected draft recovery")
         override fun stopTrackingSend(chosen: PaneSelection, attempt: PiSendAttempt) = error("Unexpected tracking stop")
         override fun stopPiRun(chosen: PaneSelection, shown: PiStopRun) = error("Unexpected run stop")
         override fun editPiDraft(chosen: PaneSelection, before: String, text: String) = error("Unexpected draft edit")

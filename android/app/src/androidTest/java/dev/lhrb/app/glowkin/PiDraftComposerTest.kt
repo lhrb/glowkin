@@ -7,6 +7,7 @@ import android.util.SparseArray
 import android.view.View
 import android.view.ViewGroup
 import android.view.autofill.AutofillValue
+import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import androidx.activity.ComponentActivity
@@ -25,6 +26,7 @@ class PiDraftComposerTest {
     private val draft = mutableStateOf("PC draft")
     private val canEdit = mutableStateOf(true)
     private val syncing = mutableStateOf(false)
+    private val offline = mutableStateOf(false)
     private val messages = mutableStateOf(emptyList<PiChatMessage>())
     private val changes = mutableListOf<String>()
 
@@ -134,13 +136,46 @@ class PiDraftComposerTest {
         }
     }
 
-    private fun showComposer(acceptEdits: Boolean = true) = compose.setContent {
+    @Test fun staleUiFrameAndDisconnectPreserveNativeComposition() {
+        var latestDraft = draft.value
+        showComposer(currentDraftText = { latestDraft }, onEdit = { latestDraft = it })
+        focusComposer()
+        compose.runOnIdle {
+            val field = editor()!!
+            val input = field.onCreateInputConnection(EditorInfo())!!
+            input.setSelection(2, 2)
+            input.setComposingText(",", 1)
+            offline.value = true
+        }
+        compose.runOnIdle {
+            val field = editor()!!
+            assertTrue(field.hasFocus())
+            assertEquals("PC, draft", field.text.toString())
+            assertEquals(2, BaseInputConnection.getComposingSpanStart(field.text))
+            assertEquals(3, field.selectionStart)
+            field.onCreateInputConnection(EditorInfo())!!.commitText(".", 1)
+            draft.value = latestDraft
+            offline.value = false
+        }
+        compose.runOnIdle {
+            assertEquals("PC. draft", editor()!!.text.toString())
+            assertEquals(3, editor()!!.selectionStart)
+            assertTrue(editor()!!.hasFocus())
+        }
+    }
+
+    private fun showComposer(
+        acceptEdits: Boolean = true,
+        currentDraftText: (() -> String?)? = null,
+        onEdit: ((String) -> Unit)? = null,
+    ) = compose.setContent {
         GlowkinTheme {
             Surface {
                 PiChatDetail(messages.value, null, draft.value, canEdit.value, null, false, { _, text ->
                     changes += text
-                    if (acceptEdits) draft.value = text
-                }, Modifier, syncingDraft = syncing.value)
+                    if (onEdit != null) onEdit(text) else if (acceptEdits) draft.value = text
+                }, Modifier, syncingDraft = syncing.value, draftOffline = offline.value,
+                    currentDraftText = currentDraftText)
             }
         }
     }

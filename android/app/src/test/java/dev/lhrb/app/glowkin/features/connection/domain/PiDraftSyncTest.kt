@@ -96,6 +96,36 @@ class PiDraftSyncTest {
         assertNull(sync.begin(time))
     }
 
+    @Test fun typingDuringDisconnectKeepsTheBufferAndRequiresExplicitReviewAgainstTheLatestPcDraft() {
+        receive("1", "Hey there")
+        sync.disconnect()
+        assertTrue(sync.view.canType)
+        assertEquals("Hey there", sync.view.editorText)
+        sync.edit("Hey there", "Hey, there")
+        sync.edit("Hey, there", "Hey, there.")
+        assertEquals("Hey, there.", sync.view.editorText)
+        assertNull(sync.view.sendable)
+        assertNull(sync.begin(time))
+
+        val resumed = checkNotNull(sync.open("pi"))
+        sync.receive(resumed, frame("2", "PC changed"))
+        val reviewed = checkNotNull(sync.view.recoveryBasis)
+        assertEquals("Hey, there.", sync.view.editorText)
+        assertTrue(sync.view.canType)
+        assertNull(sync.begin(time))
+        assertNull(sync.view.sendable)
+
+        sync.receive(resumed, frame("3", "PC changed again"))
+        assertFalse(sync.applyRecovery(reviewed, "Hey, there."))
+        val latest = checkNotNull(sync.view.recoveryBasis)
+        assertFalse(sync.applyRecovery(latest, "Hey, there"))
+        assertTrue(sync.applyRecovery(latest, "Hey, there."))
+        val write = checkNotNull(sync.begin(time))
+        assertEquals(latest, write.basis)
+        assertEquals("Hey, there.", write.text)
+        assertNull(sync.view.sendable)
+    }
+
     @Test fun lostEchoExpiresWithoutReplayAndEmptyDeletionRemainsRecoverable() {
         receive("1", "pc")
         sync.edit("pc", "")

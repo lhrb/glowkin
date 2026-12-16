@@ -20,6 +20,7 @@ internal interface ChatActions {
     val presentation: StateFlow<ConnectionPresentation>
     fun closePane(target: ClosePaneTarget, chosen: PaneSelection?)
     fun discardDraftRecovery(chosen: PaneSelection)
+    fun applyDraftRecovery(chosen: PaneSelection, basis: PiDraftBasis, phoneText: String)
     fun stopTrackingSend(chosen: PaneSelection, attempt: PiSendAttempt)
     fun stopPiRun(chosen: PaneSelection, shown: PiStopRun)
     fun sendPiDraft(chosen: PaneSelection, shown: PiSendDraft, reviewed: PiSendAttempt? = null): Boolean
@@ -69,6 +70,8 @@ internal data class ChatTranscriptUi(
     val subagents: List<String>?,
     val draft: String?,
     val canEdit: Boolean,
+    val draftOffline: Boolean,
+    val recoveryBasis: PiDraftBasis?,
     val notice: String?,
     val pendingDraft: Boolean,
     val settingModel: Boolean,
@@ -135,7 +138,17 @@ internal class ChatViewModel(private val actions: ChatActions) : ViewModel() {
     }
 
     fun editDraft(shown: ChatUiState, before: String, text: String) = withSelection(shown) { actions.editPiDraft(it, before, text) }
+
+    // The IME can edit before the collected UI state renders. Reconcile from the retained
+    // state, not an older Compose frame, so an accepted edit doesn't reset composition.
+    fun currentDraftText(shown: ChatUiState): String? = current(shown)?.pane?.let { pane ->
+        if (pane.commands?.view?.blocksChatSend == true) null else pane.editorDraftText
+    }
+
     fun discardRecovery(shown: ChatUiState) = withSelection(shown, actions::discardDraftRecovery)
+    fun applyRecovery(shown: ChatUiState, basis: PiDraftBasis, phoneText: String) = withSelection(shown) {
+        actions.applyDraftRecovery(it, basis, phoneText)
+    }
     fun openModelPicker(shown: ChatUiState) = withSelection(shown, actions::openPiModelPicker)
 
     // Disposal closes the picker for this selection even if its instance has just exited.
@@ -204,8 +217,10 @@ private fun ConnectionPresentation.toChatUiState(
         ChatTranscriptUi(
             messages = messages,
             subagents = live?.subagents,
-            draft = if (pane.draft?.link == DraftLink.LIVE) pane.draft.text else snapshot.draft,
-            canEdit = pane.draft?.editable == true && !busy,
+            draft = pane.editorDraftText,
+            canEdit = pane.draft?.canType == true && !busy,
+            draftOffline = pane.draft?.let { it.link == DraftLink.DISCONNECTED && it.canType } == true,
+            recoveryBasis = pane.draft?.recoveryBasis?.takeIf { !busy && pane.liveWorkspaceTarget(state) != null },
             notice = when (pane.draft?.link) {
                 DraftLink.UNSUPPORTED -> chat.notice ?: "Live draft unavailable. Update the PC bridge and Pi extension."
                 DraftLink.DISCONNECTED -> chat.notice ?: "Draft sync disconnected. Checking the same Pi draft…"
@@ -290,6 +305,9 @@ private fun chatStatus(route: PiPaneRoute?, error: ConnectionError?): ChatStatus
         else -> ChatStatusUi("Checking for Pi…", "Looking for the agent’s conversation.")
     }
 }
+
+private val PanePreview.editorDraftText: String?
+    get() = draft?.editorText ?: chat?.snapshot?.draft?.takeUnless { draft?.link == DraftLink.LIVE }
 
 private val PanePreview.syncingDraft: Boolean
     get() = draft?.pending != null || chat?.pause == PiChatPause.SYNCING
