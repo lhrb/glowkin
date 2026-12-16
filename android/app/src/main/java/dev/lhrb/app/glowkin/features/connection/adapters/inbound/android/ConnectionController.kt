@@ -1,11 +1,10 @@
 package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android
 
-import android.os.Handler
-import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
-import dagger.Lazy
 import dagger.hilt.android.scopes.ViewModelScoped
+import dev.lhrb.app.glowkin.bridge.BridgeLifecycle
+import dev.lhrb.app.glowkin.bridge.BridgeRuntime
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.agents.AgentListActions
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.agents.AgentListResult
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.changes.ChangesActions
@@ -28,10 +27,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.util.UUID
-import java.util.concurrent.Executors
 import java.util.concurrent.FutureTask
-import java.util.concurrent.ScheduledFuture
-import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 import kotlin.coroutines.resume
@@ -224,27 +220,16 @@ private class PendingSend(val attempt: PiSendAttempt, val handoffDeadline: Long?
 @ViewModelScoped
 internal class ConnectionController @Inject constructor(
     private val transport: HttpSnapshotTransport,
-    useCaseProvider: Lazy<ConnectionUseCase>,
-) : AgentListActions, ChatActions, TerminalActions, HistoryActions, ChangesActions, BridgeSettingsActions {
+    private val runtime: BridgeRuntime,
+) : AgentListActions, ChatActions, TerminalActions, HistoryActions, ChangesActions, BridgeSettingsActions, BridgeRuntime.WorkspaceUpdates {
     private val _presentation = MutableStateFlow(WorkspacePresentation())
     override val presentation: StateFlow<WorkspacePresentation> = _presentation.asStateFlow()
     private val _bridgeStatus = MutableStateFlow(BridgeStatus())
     override val bridgeStatus = _bridgeStatus.asStateFlow()
     private val _agentListResult = MutableStateFlow(AgentListResult())
     override val agentListResult = _agentListResult.asStateFlow()
-    private val worker = Executors.newSingleThreadScheduledExecutor()
-    private val main = Handler(Looper.getMainLooper())
-    @Volatile private var useCase: ConnectionUseCase? = null
-    @Volatile private var epoch = 0L
-    private var polling: ScheduledFuture<*>? = null
-    private var foreground = false
-    private var wanted = true
-    private var mutating = false
     private var closingPane = false
     private var pickerBridge: PickerBridge? = null
-    // A mutation reserves the idle HTTP worker before handing it any input. Reads try the same
-    // reservation on the worker, so even already scheduled reads cannot jump ahead of it.
-    private val network = Semaphore(1)
     @Volatile private var selection: PaneSelection? = null
     @Volatile private var preview = PanePreview() // Worker only reads the immutable draft view for New session.
     private var gitChanges: PiGitChanges? = null
@@ -256,11 +241,8 @@ internal class ConnectionController @Inject constructor(
     // Remember unresolved delivery, not labels, if the user leaves this exact route.
     private val historyOperations = mutableMapOf<PiWorkspaceTarget, String>()
     private val checkingNavigation: Boolean get() = history?.reading == true && history?.operationId != null
-    private val inputBusy: Boolean get() = mutating || checkingNavigation
+    private val inputBusy: Boolean get() = runtime.mutating || checkingNavigation
     private var newSessionRequest: PiNewSessionTransition? = null
-    private val feedWorker = Executors.newSingleThreadExecutor()
-    private val editWorker = Executors.newSingleThreadExecutor()
-    private val stopWorker = Executors.newSingleThreadExecutor()
     private val stopRequests = PiStopRequests()
     @Volatile private var draftFeed: HttpSnapshotTransport.DraftFeed? = null
     private var draftRetry: Runnable? = null
@@ -273,82 +255,36 @@ internal class ConnectionController @Inject constructor(
     private var commandInput: Pair<PiConversation, PiComposerCommands>? = null
     private val uncertainCommands = mutableSetOf<PiConversation>()
 
-    init {
-        // Constructing the use case loads the saved endpoint; keep that I/O on the worker.
-        worker.execute {
-            useCase = useCaseProvider.get()
-        }
-    }
+    init { runtime.bindWorkspace(this) }
 
-    fun attachActivity() {
-        // A recreated Activity can restore the destination backed by this retained selection.
-        wanted = true
-    }
-
-    fun start() {
-        foreground = true
-        schedule()
-    }
-
-    fun stop() {
-        foreground = false
-        invalidate()
-    }
-
-    fun close() {
-        stop()
-        feedWorker.shutdownNow()
-        editWorker.shutdownNow()
-        stopWorker.shutdown()
-        worker.shutdownNow()
-    }
-
-    override fun disconnect() {
-        wanted = false
-        invalidate(forgetPane = true)
-    }
-
-    override fun retry() {
-        wanted = true
-        schedule()
-    }
-
-    override fun replace(endpoint: Endpoint) {
-        wanted = true
-        invalidate(forgetPane = true)
-        val token = epoch
-        worker.execute {
-            if (token != epoch) return@execute
-            try {
-                useCase!!.saveEndpoint(endpoint.host, endpoint.port)
-                publish(token)
-                main.post { if (token == epoch && foreground) schedule() }
-            } catch (failure: IllegalStateException) {
-                publish(token, failure.message)
-            }
-        }
-    }
+    fun attachActivity() = runtime.attachActivity()
+    fun start() = runtime.start()
+    fun stop() = runtime.stop()
+    fun close() = runtime.close()
+    override fun disconnect() = runtime.disconnect()
+    override fun retry() = runtime.retry()
+    override fun replace(endpoint: Endpoint) = runtime.replace(endpoint)
 
     override fun startAgent(shown: ConnectionState, anchor: WorkspacePane) {
-        val connection = useCase ?: return
-        if (!foreground || !wanted || mutating || shown.startAgentTarget(anchor) == null) return
-        val token = epoch
+        val connection = runtime.useCase ?: return
+        if (!runtime.foreground || !runtime.wanted || runtime.mutating || shown.startAgentTarget(anchor) == null) return
+        val token = runtime.epoch
         val readyAfter = SystemClock.elapsedRealtime() + 500
-        mutating = true // Set synchronously, before Compose can deliver another tap.
+        runtime.beginMutation() // Set synchronously, before Compose can deliver another tap.
         display(connection.state)
-        worker.execute {
+        runtime.worker.execute {
             try {
                 // The worker serializes the launch with inventory reads; recheck after any queued read.
-                if (token == epoch) {
+                if (token == runtime.epoch) {
                     connection.startAgent(shown, anchor) { endpoint, target ->
-                        if (token == epoch) transport.startAgent(endpoint, target) else ChangeOutcome.NOT_CONNECTED
+                        if (token == runtime.epoch) transport.startAgent(endpoint, target) else ChangeOutcome.NOT_CONNECTED
                     }
-                    refresh(token)
+                    runtime.refresh(token)
                 }
             } finally {
-                main.postDelayed({
-                    mutating = false
-                    if (foreground) display(connection.state)
+                runtime.main.postDelayed({
+                    runtime.endMutation()
+                    if (runtime.foreground) display(connection.state)
                 }, (readyAfter - SystemClock.elapsedRealtime()).coerceAtLeast(0L))
             }
         }
@@ -357,34 +293,34 @@ internal class ConnectionController @Inject constructor(
     override fun closePane(target: ClosePaneTarget) = closePane(target, chosen = null)
 
     override fun closePane(target: ClosePaneTarget, chosen: PaneSelection?) {
-        val connection = useCase ?: return
-        if (!foreground || !wanted || inputBusy || target.impact == ClosePaneImpact.FINAL_PANE) return
+        val connection = runtime.useCase ?: return
+        if (!runtime.foreground || !runtime.wanted || inputBusy || target.impact == ClosePaneImpact.FINAL_PANE) return
         if (chosen != null && (selection !== chosen || chosen.sync.view.pending != null ||
             stopRequests.view(chosen, connection.state, preview.chat, sessionActionsLocked(chosen)).pending ||
             gitChanges?.request == GitChangesRequest.COMMIT)) return
-        val token = epoch
-        mutating = true // Reserve the mutation before queuing it behind an inventory read.
+        val token = runtime.epoch
+        runtime.beginMutation() // Reserve the mutation before queuing it behind an inventory read.
         closingPane = true
         display(connection.state)
-        worker.execute {
+        runtime.worker.execute {
             try {
-                if (token == epoch) {
+                if (token == runtime.epoch) {
                     connection.closePane(target) {
                         when {
-                            token != epoch -> ChangeOutcome.NOT_CONNECTED
+                            token != runtime.epoch -> ChangeOutcome.NOT_CONNECTED
                             chosen != null && !matchesCloseSelection(chosen, connection.state, target) ->
                                 ChangeOutcome.TARGET_UNAVAILABLE
                             else -> transport.closePane(target)
                         }
                     }
                     // Read only. An unconfirmed close must never be resent during reconciliation.
-                    refresh(token)
+                    runtime.refresh(token)
                 }
             } finally {
-                main.post {
+                runtime.main.post {
                     closingPane = false
-                    mutating = false
-                    if (foreground) display(connection.state)
+                    runtime.endMutation()
+                    if (runtime.foreground) display(connection.state)
                 }
             }
         }
@@ -403,7 +339,7 @@ internal class ConnectionController @Inject constructor(
     private fun projectPickerBridge(shown: ConnectionState): ProjectBridge? {
         val target = ProjectTarget.from(shown)
         val bridge = target?.let {
-            pickerBridge?.takeIf { it.target == target && it.token == epoch } ?: PickerBridge(target, epoch)
+            pickerBridge?.takeIf { it.target == target && it.token == runtime.epoch } ?: PickerBridge(target, runtime.epoch)
         }
         pickerBridge = bridge
         return bridge?.takeIf { it.target.isAvailable(shown) }
@@ -411,10 +347,10 @@ internal class ConnectionController @Inject constructor(
 
     private inner class PickerBridge(val target: ProjectTarget, val token: Long) : ProjectBridge {
         private fun canUse(connection: ConnectionUseCase): Boolean =
-            foreground && wanted && token == epoch && pickerBridge === this && target.isAvailable(connection.state)
+            runtime.foreground && runtime.wanted && token == runtime.epoch && pickerBridge === this && target.isAvailable(connection.state)
 
         override suspend fun listFolders(folder: String): List<ProjectFolder> {
-            val connection = checkNotNull(useCase)
+            val connection = checkNotNull(runtime.useCase)
             check(canUse(connection))
             val folders = transport.listProjectFolders(target.endpoint, folder)
             check(canUse(connection))
@@ -422,29 +358,29 @@ internal class ConnectionController @Inject constructor(
         }
 
         override suspend fun launch(folder: String): ProjectLaunch = suspendCancellableCoroutine { result ->
-            val connection = useCase
+            val connection = runtime.useCase
             if (connection == null || !canUse(connection) || inputBusy || !result.isActive) {
                 result.resume(ProjectLaunch.REJECTED)
                 return@suspendCancellableCoroutine
             }
-            mutating = true // Reserve the mutation before queuing it behind any in-flight snapshot read.
+            runtime.beginMutation() // Reserve the mutation before queuing it behind any in-flight snapshot read.
             display(connection.state)
-            worker.execute {
+            runtime.worker.execute {
                 // Don't dispatch a queued tap after invalidation. Once sent, finish reconciliation
                 // even if the dialog's coroutine is cancelled.
                 var outcome = ChangeOutcome.UNCERTAIN
                 try {
-                    outcome = if (token == epoch && result.isActive) connection.openProject(target) {
-                        if (token == epoch && result.isActive) transport.openProject(target.endpoint, target.session, folder)
+                    outcome = if (token == runtime.epoch && result.isActive) connection.openProject(target) {
+                        if (token == runtime.epoch && result.isActive) transport.openProject(target.endpoint, target.session, folder)
                         else ChangeOutcome.NOT_CONNECTED
                     } else ChangeOutcome.NOT_CONNECTED
                 } catch (failure: Exception) {
                     Log.w("Glowkin", "Open project failed: ${failure.javaClass.simpleName}")
                     if (failure is InterruptedException) Thread.currentThread().interrupt()
                 } finally {
-                    main.post {
-                        mutating = false
-                        if (foreground) display(connection.state)
+                    runtime.main.post {
+                        runtime.endMutation()
+                        if (runtime.foreground) display(connection.state)
                         result.resume(when (outcome) {
                             ChangeOutcome.APPLIED -> ProjectLaunch.ACCEPTED
                             ChangeOutcome.UNCERTAIN -> ProjectLaunch.UNCERTAIN
@@ -452,22 +388,22 @@ internal class ConnectionController @Inject constructor(
                         })
                     }
                 }
-                if (outcome == ChangeOutcome.APPLIED || outcome == ChangeOutcome.UNCERTAIN) refresh(token)
+                if (outcome == ChangeOutcome.APPLIED || outcome == ChangeOutcome.UNCERTAIN) runtime.refresh(token)
             }
         }
     }
 
     override fun selectPane(shown: ConnectionState, target: PaneTarget): Boolean {
         if (newSessionRequest != null) return false
-        val current = useCase?.state ?: return false
+        val current = runtime.useCase?.state ?: return false
         val chosen = PaneSelection.forOpen(shown, current, target) ?: return false
         return openPane(shown, chosen)
     }
 
     private fun openPane(shown: ConnectionState, chosen: PaneSelection): Boolean {
-        val current = useCase?.state ?: return false
-        if (!foreground || !wanted || !chosen.matches(shown) || !chosen.matches(current)) return false
-        val token = epoch
+        val current = runtime.useCase?.state ?: return false
+        if (!runtime.foreground || !runtime.wanted || !chosen.matches(shown) || !chosen.matches(current)) return false
+        val token = runtime.epoch
         preview.commands?.invalidateRoute()
         stopDraftFeed()
         if (chosen.reopenRead) {
@@ -485,18 +421,18 @@ internal class ConnectionController @Inject constructor(
         preview = if (chosen.terminal) PanePreview(selection = chosen, terminal = TerminalPane())
         else PanePreview(chosen, chosen.route)
         updatePresentation(shown)
-        worker.execute {
-            readWhenIdle {
-                val state = useCase!!.state
+        runtime.worker.execute {
+            runtime.readWhenIdle {
+                val state = runtime.useCase!!.state
                 if (chosen.terminal) {
                     if (chosen.terminalRead == null) readTerminal(token, state, chosen)
                 } else if (!chosen.readStarted) readPreview(token, state, chosen, explicitReopen = chosen.reopenRead)
             }
-            if (chosen.reopenRead) main.post {
+            if (chosen.reopenRead) runtime.main.post {
                 if (chosen.sessionChange.reopenStatus == PiChatReopen.READING) {
                     chosen.sessionChange.reopenStatus = PiChatReopen.FAILED
                 }
-                if (token == epoch && selection === chosen && foreground) display(useCase!!.state)
+                if (token == runtime.epoch && selection === chosen && runtime.foreground) display(runtime.useCase!!.state)
             }
         }
         return true
@@ -520,9 +456,9 @@ internal class ConnectionController @Inject constructor(
     }
 
     private fun stopDraftFeed() {
-        draftRetry?.let(main::removeCallbacks)
+        draftRetry?.let(runtime.main::removeCallbacks)
         draftRetry = null
-        draftTimeout?.let(main::removeCallbacks)
+        draftTimeout?.let(runtime.main::removeCallbacks)
         draftTimeout = null
         val feed = draftFeed
         draftFeed = null
@@ -534,25 +470,25 @@ internal class ConnectionController @Inject constructor(
         val source = chosen.sync.open(instance) ?: return
         val feed = transport.openDraftFeed(chosen.endpoint, chosen.target, chosen.revision, instance)
         draftFeed = feed
-        feedWorker.execute {
+        runtime.feedWorker.execute {
             val unsupported = try {
                 feed.read { frame ->
                     // Bound queued delivery without dropping the matching echo of an applied mutation.
                     val delivery = FutureTask {
                         if (selection === chosen && draftFeed === feed) {
                             chosen.sync.receive(source, frame)
-                            display(useCase!!.state)
+                            display(runtime.useCase!!.state)
                             dispatchDraft(chosen)
                         }
                     }
-                    main.post(delivery)
+                    runtime.main.post(delivery)
                     delivery.get()
                 }
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
                 return@execute
             }
-            main.post {
+            runtime.main.post {
                 if (selection === chosen && draftFeed === feed) loseDraftFeed(chosen, unsupported)
             }
         }
@@ -564,17 +500,17 @@ internal class ConnectionController @Inject constructor(
         if (!unsupported) {
             val retry = Runnable {
                 draftRetry = null
-                if (selection === chosen) display(useCase!!.state)
+                if (selection === chosen) display(runtime.useCase!!.state)
             }
             draftRetry = retry
-            main.postDelayed(retry, 500)
+            runtime.main.postDelayed(retry, 500)
         }
-        display(useCase!!.state)
+        display(runtime.useCase!!.state)
     }
 
     override fun editPiDraft(chosen: PaneSelection, before: String, text: String) {
-        val state = useCase?.state ?: return
-        if (!foreground || !wanted || inputBusy || selection !== chosen || sessionActionsLocked(chosen)) return
+        val state = runtime.useCase?.state ?: return
+        if (!runtime.foreground || !runtime.wanted || inputBusy || selection !== chosen || sessionActionsLocked(chosen)) return
         if (!chosen.matches(state)) display(state)
         chosen.sync.edit(before, text)
         preview = preview.copy(sendFeedback = null)
@@ -585,12 +521,12 @@ internal class ConnectionController @Inject constructor(
     override fun discardDraftRecovery(chosen: PaneSelection) {
         if (selection !== chosen || sessionActionsLocked(chosen)) return
         chosen.sync.discardRecovery()
-        display(useCase!!.state)
+        display(runtime.useCase!!.state)
     }
 
     override fun applyDraftRecovery(chosen: PaneSelection, basis: PiDraftBasis, phoneText: String) {
-        val state = useCase?.state ?: return
-        if (!foreground || !wanted || inputBusy || selection !== chosen || sessionActionsLocked(chosen) ||
+        val state = runtime.useCase?.state ?: return
+        if (!runtime.foreground || !runtime.wanted || inputBusy || selection !== chosen || sessionActionsLocked(chosen) ||
             !chosen.confirmsCommandRoute(state, basis.instanceId) || draftFeed == null) return
         if (!chosen.sync.applyRecovery(basis, phoneText)) return
         display(state)
@@ -599,9 +535,9 @@ internal class ConnectionController @Inject constructor(
 
     private fun dispatchDraft(chosen: PaneSelection) {
         val feed = draftFeed ?: return
-        if (selection !== chosen || inputBusy || sessionActionsLocked(chosen) || !chosen.matches(useCase!!.state)) return
+        if (selection !== chosen || inputBusy || sessionActionsLocked(chosen) || !chosen.matches(runtime.useCase!!.state)) return
         val edit = chosen.sync.begin(SystemClock.elapsedRealtime()) ?: return
-        draftTimeout?.let(main::removeCallbacks)
+        draftTimeout?.let(runtime.main::removeCallbacks)
         val timeout = Runnable {
             if (selection === chosen && draftFeed === feed) {
                 chosen.sync.expire(edit, SystemClock.elapsedRealtime())
@@ -609,18 +545,18 @@ internal class ConnectionController @Inject constructor(
             }
         }
         draftTimeout = timeout
-        main.postDelayed(timeout, 4_000)
-        val token = epoch
-        editWorker.execute {
-            val revision = if (token == epoch && selection === chosen && draftFeed === feed && chosen.matches(useCase!!.state)) {
+        runtime.main.postDelayed(timeout, 4_000)
+        val token = runtime.epoch
+        runtime.editWorker.execute {
+            val revision = if (token == runtime.epoch && selection === chosen && draftFeed === feed && chosen.matches(runtime.useCase!!.state)) {
                 transport.editLiveDraft(chosen.endpoint, chosen.target, chosen.revision, edit)
             } else null
-            main.post {
+            runtime.main.post {
                 if (selection !== chosen || draftFeed !== feed) return@post
                 chosen.sync.acknowledge(edit, revision)
                 if (chosen.sync.view.link == DraftLink.DISCONNECTED) loseDraftFeed(chosen)
                 else {
-                    display(useCase!!.state)
+                    display(runtime.useCase!!.state)
                     dispatchDraft(chosen)
                 }
             }
@@ -629,31 +565,31 @@ internal class ConnectionController @Inject constructor(
 
     /** Returns whether the request started, not whether Pi received the draft. */
     override fun sendPiDraft(chosen: PaneSelection, shown: PiSendDraft, reviewed: PiSendAttempt?): Boolean {
-        val state = useCase?.state ?: return false
+        val state = runtime.useCase?.state ?: return false
         val endpoint = state.endpoint ?: return false
         val conversation = PiConversation(endpoint, chosen.target, shown.basis.instanceId)
         val feed = draftFeed ?: return false
-        if (!foreground || !wanted || inputBusy || selection !== chosen || sessionActionsLocked(chosen) ||
+        if (!runtime.foreground || !runtime.wanted || inputBusy || selection !== chosen || sessionActionsLocked(chosen) ||
             preview.sendablePiDraft(state) != shown) return false
         when (val notice = pendingSends[conversation]?.notice()) {
             PiSendNotice.HandedToPi -> return false
             is PiSendNotice.Unconfirmed -> if (notice.attempt !== reviewed || reviewed.text != shown.basis.text) return false
             else -> if (reviewed != null) return false
         }
-        if (!network.tryAcquire()) {
+        if (!runtime.reserveNetwork()) {
             preview = preview.copy(sendFeedback = "Bridge is busy. Try again.")
             display(state)
             return false
         }
-        val token = epoch
-        mutating = true
+        val token = runtime.epoch
+        runtime.beginMutation()
         sendingPane = chosen
         preview = preview.copy(sendFeedback = null)
         display(state)
-        worker.execute {
+        runtime.worker.execute {
             fun canStillSend(): Boolean {
-                val latest = useCase!!.state
-                return token == epoch && selection === chosen && draftFeed === feed && chosen.matches(latest) &&
+                val latest = runtime.useCase!!.state
+                return token == runtime.epoch && selection === chosen && draftFeed === feed && chosen.matches(latest) &&
                     !latest.needsReconciliation
             }
             var attempt: PiSendAttempt? = null
@@ -664,7 +600,7 @@ internal class ConnectionController @Inject constructor(
                 if (canStillSend() && route?.instanceId == shown.basis.instanceId) {
                     val read = transport.readPiChat(endpoint, chosen.target, shown.basis.instanceId)
                     if (read == PiChatRead.Exited && canStillSend()) {
-                        applyChatRead(token, useCase!!.state, chosen, route, read)
+                        applyChatRead(token, runtime.useCase!!.state, chosen, route, read)
                     }
                     val fresh = (read as? PiChatRead.Available)?.snapshot
                     attempt = fresh?.prepareSend(shown)
@@ -680,11 +616,11 @@ internal class ConnectionController @Inject constructor(
                     }
                 }
             } finally {
-                network.release()
+                runtime.releaseNetwork()
             }
-            main.post {
+            runtime.main.post {
                 sendingPane = null
-                mutating = false
+                runtime.endMutation()
                 when (outcome) {
                     PiSendOutcome.HANDED_TO_PI, PiSendOutcome.UNCERTAIN -> {
                         // Give local Pi preflight a short observation window. Silence never proves failure.
@@ -694,7 +630,7 @@ internal class ConnectionController @Inject constructor(
                     }
                     else -> Unit
                 }
-                if (token == epoch && selection === chosen) {
+                if (token == runtime.epoch && selection === chosen) {
                     preview = preview.copy(
                         sendFeedback = when (outcome) {
                             PiSendOutcome.HANDED_TO_PI, PiSendOutcome.UNCERTAIN -> null
@@ -706,8 +642,8 @@ internal class ConnectionController @Inject constructor(
                         unsupportedSendEpoch = shown.epoch.takeIf { outcome == PiSendOutcome.UNSUPPORTED },
                     )
                 }
-                if (foreground) display(useCase!!.state)
-                if (token == epoch && selection === chosen) worker.execute { refresh(token) }
+                if (runtime.foreground) display(runtime.useCase!!.state)
+                if (token == runtime.epoch && selection === chosen) runtime.worker.execute { runtime.refresh(token) }
             }
         }
         return true
@@ -720,7 +656,7 @@ internal class ConnectionController @Inject constructor(
         val pending = current.refreshing()
         runGitChangesRequest(chosen, pending) { canDispatch ->
             var read: GitChangesRead = GitChangesRead.Failed(GitChangesFailure.UNAVAILABLE)
-            readWhenIdle { if (canDispatch()) read = transport.readGitChanges(target) }
+            runtime.readWhenIdle { if (canDispatch()) read = transport.readGitChanges(target) }
             pending.afterRefresh(read)
         }
     }
@@ -729,14 +665,14 @@ internal class ConnectionController @Inject constructor(
         if (liveChangesRoute(target) == null) return
         val current = gitChanges?.takeIf { it.target == target } ?: return
         gitChanges = current.select(shown, paths)
-        display(useCase!!.state)
+        display(runtime.useCase!!.state)
     }
 
     override fun editGitMessage(target: PiWorkspaceTarget, message: String) {
         val current = gitChanges?.takeIf { it.target == target && it.request == null } ?: return
         if (liveChangesRoute(target) == null) return
         gitChanges = current.copy(message = message)
-        display(useCase!!.state)
+        display(runtime.useCase!!.state)
     }
 
     override fun commitGitChanges(target: PiWorkspaceTarget, shown: GitChangesSnapshot) {
@@ -746,15 +682,15 @@ internal class ConnectionController @Inject constructor(
         val pending = gitChanges!!.committing()
         runGitChangesRequest(chosen, pending) { canDispatch ->
             var failure: GitChangesFailure? = GitChangesFailure.STALE
-            readWhenIdle { if (canDispatch()) failure = transport.commitGitChanges(target, commit) }
+            runtime.readWhenIdle { if (canDispatch()) failure = transport.commitGitChanges(target, commit) }
             pending.afterCommit(failure)
         }
     }
 
     private fun liveChangesRoute(target: PiWorkspaceTarget): PaneSelection? {
-        val current = useCase?.state ?: return null
+        val current = runtime.useCase?.state ?: return null
         val chosen = selection ?: return null
-        if (!foreground || !wanted || sessionActionsLocked(chosen) || preview.liveWorkspaceTarget(current) != target) return null
+        if (!runtime.foreground || !runtime.wanted || sessionActionsLocked(chosen) || preview.liveWorkspaceTarget(current) != target) return null
         return chosen
     }
 
@@ -763,63 +699,63 @@ internal class ConnectionController @Inject constructor(
         pending: PiGitChanges,
         execute: (() -> Boolean) -> PiGitChanges,
     ) {
-        val token = epoch
+        val token = runtime.epoch
         val target = pending.target
         gitChanges = pending
-        display(useCase!!.state)
-        worker.execute {
+        display(runtime.useCase!!.state)
+        runtime.worker.execute {
             val result = execute {
-                token == epoch && selection === chosen && chosen.confirmsCommandRoute(useCase!!.state, target.instanceId)
+                token == runtime.epoch && selection === chosen && chosen.confirmsCommandRoute(runtime.useCase!!.state, target.instanceId)
             }
-            main.post {
+            runtime.main.post {
                 if (gitChanges !== pending) return@post
                 gitChanges = result
-                if (foreground) display(useCase!!.state)
+                if (runtime.foreground) display(runtime.useCase!!.state)
                 if (result.committed && pending.request == GitChangesRequest.COMMIT) refreshGitChanges(target)
             }
         }
     }
 
     override fun openPiModelPicker(chosen: PaneSelection) {
-        val state = useCase?.state ?: return
-        if (!foreground || !wanted || selection !== chosen || sessionActionsLocked(chosen) || modelPicker != null) return
+        val state = runtime.useCase?.state ?: return
+        if (!runtime.foreground || !runtime.wanted || selection !== chosen || sessionActionsLocked(chosen) || modelPicker != null) return
         val target = preview.modelSettingsTarget(state) ?: return
         val picker = PiModelPickerSession(chosen, target)
         modelPicker = picker
         display(state)
-        val token = epoch
-        worker.execute { readWhenIdle { readModelPicker(token, picker) } }
+        val token = runtime.epoch
+        runtime.worker.execute { runtime.readWhenIdle { readModelPicker(token, picker) } }
     }
 
     override fun closePiModelPicker(chosen: PaneSelection) {
         if (modelPicker?.selection !== chosen) return
         modelPicker = null
-        if (foreground) display(useCase!!.state)
+        if (runtime.foreground) display(runtime.useCase!!.state)
     }
 
     override fun choosePiModelSetting(chosen: PaneSelection, revision: String, choice: PiModelChoice) {
-        val state = useCase?.state ?: return
+        val state = runtime.useCase?.state ?: return
         val picker = modelPicker?.takeIf { it.selection === chosen } ?: return
         val view = picker.view
         val settings = (view.read as? PiModelSettingsResult.Available)?.settings ?: return
         val conversation = PiConversation(picker.target.endpoint, picker.target.pane, picker.target.instanceId)
-        if (!foreground || !wanted || view.changing || inputBusy || sessionActionsLocked(chosen) ||
-            !isLiveModelPicker(epoch, picker) || preview.modelSettingsTarget(state) != picker.target ||
+        if (!runtime.foreground || !runtime.wanted || view.changing || inputBusy || sessionActionsLocked(chosen) ||
+            !isLiveModelPicker(runtime.epoch, picker) || preview.modelSettingsTarget(state) != picker.target ||
             preview.chat?.snapshot?.canChangeModelSettings != true || chosen.sync.view.pending != null ||
             stopRequests.view(chosen, state, preview.chat, locked = false).pending ||
             pendingSends[conversation]?.notice() == PiSendNotice.HandedToPi ||
             settings.revision != revision || !settings.offers(choice)) return
-        if (!network.tryAcquire()) {
+        if (!runtime.reserveNetwork()) {
             picker.view = view.copy(changeFailure = PiModelSettingsFailure.BRIDGE_BUSY)
             display(state)
             return
         }
-        val token = epoch
+        val token = runtime.epoch
         modelMutation = picker
-        mutating = true
+        runtime.beginMutation()
         picker.view = view.copy(changing = true, changeFailure = null)
         display(state)
-        worker.execute {
+        runtime.worker.execute {
             val result: PiModelSettingsResult
             val fresh: PiModelSettingsResult?
             try {
@@ -834,23 +770,23 @@ internal class ConnectionController @Inject constructor(
                     else -> null
                 }
             } finally {
-                network.release()
+                runtime.releaseNetwork()
             }
-            main.post {
+            runtime.main.post {
                 modelMutation = null
-                mutating = false
-                if (token == epoch && modelPicker === picker) {
+                runtime.endMutation()
+                if (token == runtime.epoch && modelPicker === picker) {
                     picker.view = PiModelPickerView(fresh, (result as? PiModelSettingsResult.Failed)?.failure)
                 }
-                if (foreground) display(useCase!!.state)
+                if (runtime.foreground) display(runtime.useCase!!.state)
             }
         }
     }
 
     private fun isLiveModelPicker(token: Long, picker: PiModelPickerSession): Boolean {
         val chosen = picker.selection
-        return token == epoch && modelPicker === picker && selection === chosen &&
-            chosen.confirmsCommandRoute(useCase!!.state, picker.target.instanceId) &&
+        return token == runtime.epoch && modelPicker === picker && selection === chosen &&
+            chosen.confirmsCommandRoute(runtime.useCase!!.state, picker.target.instanceId) &&
             (chosen.route as? PiPaneRoute.Chat)?.snapshot?.inputEnabled == true
     }
 
@@ -861,16 +797,16 @@ internal class ConnectionController @Inject constructor(
         if (view.changing || failure == PiModelSettingsFailure.UNSUPPORTED || failure == PiModelSettingsFailure.EXITED ||
             !isLiveModelPicker(token, picker)) return
         val result = transport.readPiModelSettings(picker.target)
-        main.post {
+        runtime.main.post {
             if (isLiveModelPicker(token, picker) && picker.view === view) {
                 picker.view = view.copy(read = result)
-                display(useCase!!.state)
+                display(runtime.useCase!!.state)
             }
         }
     }
 
     override fun refreshPiHistory(chosen: PaneSelection, target: PiWorkspaceTarget, checkAgain: Boolean) {
-        val state = useCase?.state ?: return
+        val state = runtime.useCase?.state ?: return
         if (!isLiveHistoryRoute(chosen, target, state)) return
         if (history?.reading == true) return
         val operation = historyOperations[target]
@@ -885,7 +821,7 @@ internal class ConnectionController @Inject constructor(
         val pending = PiHistory(operationId = operation, reading = true)
         history = pending
         display(state)
-        checkPiHistory(epoch, chosen, target, pending, reviewed = checkAgain)
+        checkPiHistory(runtime.epoch, chosen, target, pending, reviewed = checkAgain)
     }
 
     override fun navigatePiHistory(
@@ -895,7 +831,7 @@ internal class ConnectionController @Inject constructor(
         nodeId: String,
         summarize: Boolean,
     ) {
-        val state = useCase?.state ?: return
+        val state = runtime.useCase?.state ?: return
         if (!isLiveHistoryRoute(chosen, target, state)) return
         val conversation = PiConversation(target.endpoint, target.pane, target.instanceId)
         val feed = draftFeed ?: return
@@ -905,37 +841,37 @@ internal class ConnectionController @Inject constructor(
         } ?: return
         if (target in historyOperations) return
         val move = history?.move(shown, nodeId, summarize, UUID.randomUUID().toString().replace("-", "")) ?: return
-        if (!network.tryAcquire()) {
+        if (!runtime.reserveNetwork()) {
             history = history?.copy(notice = PiHistoryNotice.BUSY)
             display(state)
             return
         }
-        val token = epoch
+        val token = runtime.epoch
         val pending = PiHistory(snapshot = shown, operationId = move.operationId, reading = true)
         history = pending
         historyOperations[target] = move.operationId
-        mutating = true
+        runtime.beginMutation()
         display(state)
-        worker.execute {
+        runtime.worker.execute {
             val rejected = try {
-                if (token == epoch && selection === chosen && draftFeed === feed &&
-                    chosen.newSessionDraft(useCase!!.state, preview.draft) == draft) {
+                if (token == runtime.epoch && selection === chosen && draftFeed === feed &&
+                    chosen.newSessionDraft(runtime.useCase!!.state, preview.draft) == draft) {
                     transport.navigatePiHistory(target, move)
                 } else PiHistoryNotice.CONFLICT
             } finally {
-                network.release()
+                runtime.releaseNetwork()
             }
-            main.post {
-                mutating = false
+            runtime.main.post {
+                runtime.endMutation()
                 val shouldCheck = rejected == null || rejected == PiHistoryNotice.UNCERTAIN
                 if (!shouldCheck) historyOperations.remove(target)
-                if (token == epoch && selection === chosen && history === pending) {
+                if (token == runtime.epoch && selection === chosen && history === pending) {
                     if (shouldCheck) {
                         checkPiHistory(token, chosen, target, pending,
                             polling = PiHistoryPolling(SystemClock.elapsedRealtime() + 75_000))
                     } else history = PiHistory(notice = rejected)
                 }
-                if (foreground) display(useCase!!.state)
+                if (runtime.foreground) display(runtime.useCase!!.state)
             }
         }
     }
@@ -947,7 +883,7 @@ internal class ConnectionController @Inject constructor(
     }
 
     private fun isLiveHistoryRoute(chosen: PaneSelection, target: PiWorkspaceTarget, state: ConnectionState): Boolean =
-        foreground && wanted && selection === chosen && !sessionActionsLocked(chosen) && preview.liveWorkspaceTarget(state) == target
+        runtime.foreground && runtime.wanted && selection === chosen && !sessionActionsLocked(chosen) && preview.liveWorkspaceTarget(state) == target
 
     private fun checkPiHistory(
         token: Long,
@@ -958,27 +894,27 @@ internal class ConnectionController @Inject constructor(
         reviewed: Boolean = false,
         delay: Long = 0,
     ) {
-        worker.schedule({
+        runtime.worker.schedule({
             // Even polling is bound to the displayed selection, bridge, pane, and Pi instance.
-            fun current() = token == epoch && selection === chosen
-            fun live() = current() && chosen.confirmsCommandRoute(useCase!!.state, target.instanceId)
+            fun current() = token == runtime.epoch && selection === chosen
+            fun live() = current() && chosen.confirmsCommandRoute(runtime.useCase!!.state, target.instanceId)
             if (!current()) return@schedule
             var read: PiHistoryRead = PiHistoryRead.Failed(PiHistoryNotice.UNAVAILABLE)
-            readWhenIdle { if (live()) read = transport.listPiHistory(target) }
+            runtime.readWhenIdle { if (live()) read = transport.listPiHistory(target) }
             val nextPoll = polling?.after(read, pending.operationId, SystemClock.elapsedRealtime())
             val result = pending.afterRead(read, moreChecks = nextPoll != null, reviewed = reviewed)
             var refreshed: PiChatSnapshot? = null
             if (result.notice == PiHistoryNotice.SUCCEEDED) {
-                readWhenIdle {
+                runtime.readWhenIdle {
                     if (live()) {
-                        val chat = readPreview(token, useCase!!.state, chosen) as? PiChatRead.Available
+                        val chat = readPreview(token, runtime.useCase!!.state, chosen) as? PiChatRead.Available
                         refreshed = chat?.snapshot?.takeIf { it.instanceId == target.instanceId }
                     }
                 }
             }
-            main.post {
-                if (!current() || !foreground || history !== pending) return@post
-                val state = useCase!!.state
+            runtime.main.post {
+                if (!current() || !runtime.foreground || history !== pending) return@post
+                val state = runtime.useCase!!.state
                 val next = when {
                     chosen.route == PiPaneRoute.Exited || result.notice == PiHistoryNotice.EXITED ->
                         PiHistory(notice = PiHistoryNotice.EXITED)
@@ -999,21 +935,21 @@ internal class ConnectionController @Inject constructor(
     }
 
     override fun stopPiRun(chosen: PaneSelection, shown: PiStopRun) {
-        val connection = useCase ?: return
-        if (!foreground || !wanted || closingPane || selection !== chosen || sessionActionsLocked(chosen) ||
+        val connection = runtime.useCase ?: return
+        if (!runtime.foreground || !runtime.wanted || closingPane || selection !== chosen || sessionActionsLocked(chosen) ||
             preview.chat?.stoppableRun != shown) return
         val request = stopRequests.begin(chosen, connection.state, shown) ?: return
-        val token = epoch
+        val token = runtime.epoch
         display(connection.state)
         // Stop is bound to the displayed run, not to Send's HTTP response or tracking state.
-        stopWorker.execute {
-            val outcome = if (token == epoch && request.canDispatch(selection, connection.state)) {
+        runtime.stopWorker.execute {
+            val outcome = if (token == runtime.epoch && request.canDispatch(selection, connection.state)) {
                 transport.stopPiRun(chosen.endpoint, chosen.target, chosen.revision, request.run)
             } else PiStopOutcome.STALE
-            main.post {
+            runtime.main.post {
                 stopRequests.finish(request, outcome)
-                if (foreground) display(connection.state)
-                if (token == epoch && selection === chosen) worker.execute { refresh(token) }
+                if (runtime.foreground) display(connection.state)
+                if (token == runtime.epoch && selection === chosen) runtime.worker.execute { runtime.refresh(token) }
             }
         }
     }
@@ -1023,46 +959,46 @@ internal class ConnectionController @Inject constructor(
 
     /** Returns whether the request started, not whether Pi switched sessions. */
     override fun newPiSession(chosen: PaneSelection, shown: PiDraftBasis): Boolean {
-        val state = useCase?.state ?: return false
+        val state = runtime.useCase?.state ?: return false
         val feed = draftFeed ?: return false
         val conversation = PiConversation(chosen.endpoint, chosen.target, shown.instanceId)
-        if (!foreground || !wanted || selection !== chosen || sessionActionsLocked(chosen) ||
+        if (!runtime.foreground || !runtime.wanted || selection !== chosen || sessionActionsLocked(chosen) ||
             preview.newSessionDraft(state, inputBusy) != shown || conversation in pendingSends) return false
         val change = chosen.sessionChange
-        if (!network.tryAcquire()) {
+        if (!runtime.reserveNetwork()) {
             change.outcome = PiNewSessionOutcome.BLOCKED
             display(state)
             return false
         }
-        val token = epoch
+        val token = runtime.epoch
         newSessionRequest = change
         change.outcome = null
-        mutating = true
+        runtime.beginMutation()
         display(state)
-        worker.execute {
+        runtime.worker.execute {
             val outcome = try {
-                if (token == epoch && selection === chosen && draftFeed === feed &&
-                    chosen.newSessionDraft(useCase!!.state, preview.draft) == shown) {
+                if (token == runtime.epoch && selection === chosen && draftFeed === feed &&
+                    chosen.newSessionDraft(runtime.useCase!!.state, preview.draft) == shown) {
                     transport.newPiSession(chosen.endpoint, chosen.target, chosen.revision, shown.instanceId)
                 } else PiNewSessionOutcome.BLOCKED
             } finally {
-                network.release()
+                runtime.releaseNetwork()
             }
-            main.post {
+            runtime.main.post {
                 // Keep the result even if the old instance disappeared or the Activity stopped.
                 change.outcome = outcome
                 newSessionRequest = null
-                mutating = false
-                if (foreground) display(useCase!!.state)
-                if (token == epoch && selection === chosen) worker.execute { refresh(token) }
+                runtime.endMutation()
+                if (runtime.foreground) display(runtime.useCase!!.state)
+                if (token == runtime.epoch && selection === chosen) runtime.worker.execute { runtime.refresh(token) }
             }
         }
         return true
     }
 
     override fun reopenPiChat(chosen: PaneSelection): Boolean {
-        val state = useCase?.state ?: return false
-        if (!foreground || !wanted || selection !== chosen || mutating ||
+        val state = runtime.useCase?.state ?: return false
+        if (!runtime.foreground || !runtime.wanted || selection !== chosen || runtime.mutating ||
             chosen.sessionChange.reopenStatus == PiChatReopen.READING) return false
         val fresh = chosen.freshChatForReopen(state) ?: return false
         return openPane(state, fresh)
@@ -1070,12 +1006,12 @@ internal class ConnectionController @Inject constructor(
 
     private fun commandRoute(conversation: PiConversation): PaneSelection? {
         val chosen = selection ?: return null
-        if (!foreground || !wanted || sessionActionsLocked(chosen) || !isCommandRoute(chosen, conversation)) return null
+        if (!runtime.foreground || !runtime.wanted || sessionActionsLocked(chosen) || !isCommandRoute(chosen, conversation)) return null
         return chosen
     }
 
     private fun isCommandRoute(chosen: PaneSelection, conversation: PiConversation): Boolean {
-        val state = useCase?.state ?: return false
+        val state = runtime.useCase?.state ?: return false
         return selection === chosen && chosen.endpoint == conversation.endpoint && chosen.target == conversation.target &&
             chosen.confirmsCommandRoute(state, conversation.instanceId)
     }
@@ -1087,17 +1023,17 @@ internal class ConnectionController @Inject constructor(
             commands.listed(request, PiCommandList.Failed(PiCommandFailure.UNAVAILABLE))
             return
         }
-        val token = epoch
-        worker.execute {
+        val token = runtime.epoch
+        runtime.worker.execute {
             // Queue behind a poll, then recheck the same instance and route before sending.
             var result: PiCommandList = PiCommandList.Failed(PiCommandFailure.BUSY)
-            readWhenIdle {
-                if (token == epoch && isCommandRoute(chosen, conversation)) {
+            runtime.readWhenIdle {
+                if (token == runtime.epoch && isCommandRoute(chosen, conversation)) {
                     result = transport.listPiCommands(chosen.endpoint, chosen.target, chosen.revision, conversation.instanceId)
                 }
             }
-            main.post {
-                if (token == epoch && selection === chosen) {
+            runtime.main.post {
+                if (token == runtime.epoch && selection === chosen) {
                     commands.listed(request, if (isCommandRoute(chosen, conversation)) result
                         else PiCommandList.Failed(PiCommandFailure.STALE))
                 }
@@ -1110,23 +1046,23 @@ internal class ConnectionController @Inject constructor(
             selection?.let(::sessionActionsLocked) == true) return false
         val attempt = commands.begin() ?: return false
         val chosen = commandRoute(conversation)
-        if (chosen == null || chosen.sync.view.pending != null || !network.tryAcquire()) {
+        if (chosen == null || chosen.sync.view.pending != null || !runtime.reserveNetwork()) {
             commands.finished(attempt, PiCommandRun.Rejected(
                 if (chosen == null) PiCommandFailure.STALE else PiCommandFailure.BUSY))
             return false
         }
-        val token = epoch
-        mutating = true
-        display(useCase!!.state)
-        worker.execute {
+        val token = runtime.epoch
+        runtime.beginMutation()
+        display(runtime.useCase!!.state)
+        runtime.worker.execute {
             val result = try {
-                if (token == epoch && isCommandRoute(chosen, conversation)) {
+                if (token == runtime.epoch && isCommandRoute(chosen, conversation)) {
                     transport.runPiCommand(chosen.endpoint, chosen.target, chosen.revision, conversation.instanceId, attempt)
                 } else PiCommandRun.Rejected(PiCommandFailure.STALE)
             } finally {
-                network.release()
+                runtime.releaseNetwork()
             }
-            main.post {
+            runtime.main.post {
                 // Record delivery even if the screen closed or the foreground epoch changed.
                 commands.finished(attempt, result)
                 if (result == PiCommandRun.Uncertain) {
@@ -1134,32 +1070,33 @@ internal class ConnectionController @Inject constructor(
                     commandInput?.takeIf { it.first == conversation && it.second !== commands }
                         ?.second?.restoreUncertainty()
                 }
-                mutating = false
-                if (foreground) display(useCase!!.state)
-                if (token == epoch && selection === chosen) worker.execute { refresh(token) }
+                runtime.endMutation()
+                if (runtime.foreground) display(runtime.useCase!!.state)
+                if (token == runtime.epoch && selection === chosen) runtime.worker.execute { runtime.refresh(token) }
             }
         }
         return true
     }
 
     override fun stopTrackingSend(chosen: PaneSelection, attempt: PiSendAttempt) {
-        val state = useCase?.state ?: return
+        val state = runtime.useCase?.state ?: return
         val endpoint = state.endpoint ?: return
-        if (!foreground || selection !== chosen || mutating || preview.chat?.instanceId != attempt.draft.basis.instanceId) return
+        if (!runtime.foreground || selection !== chosen || runtime.mutating || preview.chat?.instanceId != attempt.draft.basis.instanceId) return
         val conversation = PiConversation(endpoint, chosen.target, attempt.draft.basis.instanceId)
         if (pendingSends[conversation]?.attempt !== attempt) return
         pendingSends.remove(conversation)
         display(state)
     }
 
-    private fun invalidate(forgetPane: Boolean = false) {
-        preview.commands?.invalidateRoute()
-        epoch++
+    override fun beforeInvalidation() { preview.commands?.invalidateRoute() }
+
+    override fun clearTransientReads() {
         history = null
         modelPicker = null
-        polling?.cancel(false)
-        polling = null
-        if (forgetPane) resetPane() else {
+    }
+
+    override fun invalidatePane(reason: BridgeLifecycle) {
+        if (reason.clearsPane) resetPane() else {
             stopDraftFeed()
             selection = selection?.let {
                 if (it.terminal) return@let it
@@ -1176,38 +1113,14 @@ internal class ConnectionController @Inject constructor(
             preview = if (terminal != null) preview.copy(terminal = terminal.afterRead(TerminalRead.Unavailable))
             else PanePreview(selection, selection?.route, selection?.sync?.view, commands = preview.commands)
         }
-        val connection = useCase
-        connection?.disconnect() // No I/O; invalidates even a currently blocked HTTP response.
-        updatePresentation(connection?.state ?: _presentation.value.state)
     }
 
-    private fun schedule() {
-        invalidate()
-        if (!foreground) return
-        val token = epoch
-        polling = worker.scheduleWithFixedDelay({ refresh(token) }, 0, 2, TimeUnit.SECONDS)
-    }
+    override fun onInvalidated(state: ConnectionState?) = updatePresentation(state ?: _presentation.value.state)
 
-    private inline fun readWhenIdle(read: () -> Unit) {
-        if (!network.tryAcquire()) return
-        try { read() } finally { network.release() }
-    }
+    override fun onInventory(state: ConnectionState, error: String?) = display(state, error)
 
-    private fun refresh(token: Long) = readWhenIdle {
-        if (token != epoch) return
-        val connection = useCase!!
-        if (wanted && connection.state.endpoint != null) {
-            if (connection.state.status != ConnectionStatus.CONNECTED) {
-                publish(token, connecting = true)
-                connection.connect()
-            } else {
-                connection.poll()
-            }
-        }
-        // Stop may race the instant just before connect registers its read.
-        // The worker is serial, so no newer request can be invalidated here.
-        if (token != epoch) connection.disconnect()
-        publish(token)
+    override fun readSelection(token: Long) {
+        val connection = runtime.useCase!!
         selection?.let {
             if (it.terminal) readTerminal(token, connection.state, it)
             else readPreview(token, connection.state, it)
@@ -1217,7 +1130,7 @@ internal class ConnectionController @Inject constructor(
 
     // Runs with the network lease. Publish Pi detection before any subsequent terminal write can run.
     private fun readTerminal(token: Long, state: ConnectionState, chosen: PaneSelection) {
-        if (token != epoch || selection !== chosen) return
+        if (token != runtime.epoch || selection !== chosen) return
         val mode = chosen.freshMode(state)
         val read = when {
             mode == PaneMode.PI || chosen.terminalRead == TerminalRead.PiDetected -> TerminalRead.PiDetected
@@ -1226,9 +1139,9 @@ internal class ConnectionController @Inject constructor(
             else -> TerminalRead.Unavailable
         }
         chosen.terminalRead = read
-        main.post {
-            if (token != epoch || !foreground || selection !== chosen) return@post
-            val latest = useCase!!.state
+        runtime.main.post {
+            if (token != runtime.epoch || !runtime.foreground || selection !== chosen) return@post
+            val latest = runtime.useCase!!.state
             val terminal = preview.terminal ?: return@post
             if (chosen.freshMode(latest) == PaneMode.PI) {
                 // Replace the raw route permanently, even if the structured open fails.
@@ -1241,7 +1154,7 @@ internal class ConnectionController @Inject constructor(
     }
 
     override fun editTerminalDraft(chosen: PaneSelection, text: String) {
-        val state = useCase?.state ?: return
+        val state = runtime.useCase?.state ?: return
         val terminal = liveTerminal(chosen, state) ?: return
         preview = preview.copy(terminal = terminal.copy(draft = text))
         display(state)
@@ -1258,45 +1171,45 @@ internal class ConnectionController @Inject constructor(
     }
 
     private fun liveTerminal(chosen: PaneSelection, state: ConnectionState): TerminalPane? = preview.terminal?.takeIf {
-        foreground && wanted && selection === chosen && !inputBusy && chosen.allowsTerminalInput(state) &&
+        runtime.foreground && runtime.wanted && selection === chosen && !inputBusy && chosen.allowsTerminalInput(state) &&
             it.status == TerminalStatus.LIVE
     }
 
     private fun sendTerminal(chosen: PaneSelection, command: Boolean, send: () -> ChangeOutcome) {
-        val connection = useCase ?: return
+        val connection = runtime.useCase ?: return
         val terminal = liveTerminal(chosen, connection.state) ?: return
-        if (!network.tryAcquire()) {
+        if (!runtime.reserveNetwork()) {
             preview = preview.copy(terminal = terminal.copy(sendOutcome = ChangeOutcome.RECONCILIATION_REQUIRED))
             display(connection.state)
             return
         }
-        val token = epoch
-        mutating = true
+        val token = runtime.epoch
+        runtime.beginMutation()
         preview = preview.copy(terminal = terminal.copy(status = TerminalStatus.REFRESHING, sendOutcome = null))
         display(connection.state)
-        worker.execute {
+        runtime.worker.execute {
             val outcome = try {
-                if (token == epoch && selection === chosen && chosen.allowsTerminalInput(connection.state) &&
+                if (token == runtime.epoch && selection === chosen && chosen.allowsTerminalInput(connection.state) &&
                     chosen.terminalRead is TerminalRead.Output) {
                     chosen.terminalRead = null
                     connection.attemptChange(send)
                 } else ChangeOutcome.TARGET_UNAVAILABLE
             } finally {
-                network.release()
+                runtime.releaseNetwork()
             }
-            main.post {
-                mutating = false
+            runtime.main.post {
+                runtime.endMutation()
                 if (selection === chosen) {
                     preview = preview.copy(terminal = preview.terminal?.afterSend(outcome, command))
                 }
-                if (foreground) display(connection.state)
-                if (token == epoch && selection === chosen) worker.execute { refresh(token) }
+                if (runtime.foreground) display(connection.state)
+                if (token == runtime.epoch && selection === chosen) runtime.worker.execute { runtime.refresh(token) }
             }
         }
     }
 
     private fun readPreview(token: Long, state: ConnectionState, chosen: PaneSelection, explicitReopen: Boolean = false): PiChatRead? {
-        if (token != epoch || selection !== chosen) return null
+        if (token != runtime.epoch || selection !== chosen) return null
         val route = chosen.chatReadRoute(explicitReopen) ?: return null
         if (!chosen.matches(state) || (explicitReopen && state.needsReconciliation)) {
             chosen.route = route.unavailable()
@@ -1316,11 +1229,11 @@ internal class ConnectionController @Inject constructor(
         route: PiPaneRoute.Chat,
         result: PiChatRead,
     ) {
-        if (token != epoch || selection !== chosen) return
+        if (token != runtime.epoch || selection !== chosen) return
         val next = route.afterRead(result)
         chosen.route = next
-        main.post {
-            if (token != epoch || !foreground || selection !== chosen || chosen.route !== next) return@post
+        runtime.main.post {
+            if (token != runtime.epoch || !runtime.foreground || selection !== chosen || chosen.route !== next) return@post
             if (next == PiPaneRoute.Exited && route.instanceId != null) {
                 uncertainCommands.remove(PiConversation(chosen.endpoint, chosen.target, route.instanceId))
                 stopRequests.exited(chosen, route.instanceId)
@@ -1349,7 +1262,7 @@ internal class ConnectionController @Inject constructor(
             preview = preview.copy(route = shown)
             display(state)
             val unread = (result as? PiChatRead.Available)?.unreadToken
-            val latest = useCase!!.state
+            val latest = runtime.useCase!!.state
             if (chosen.opening && route.instanceId == null && available != null && unread != null &&
                 chosen.matches(latest) && !latest.needsReconciliation) {
                 acknowledgeOpen(token, chosen, available.instanceId, unread)
@@ -1358,24 +1271,15 @@ internal class ConnectionController @Inject constructor(
     }
 
     private fun acknowledgeOpen(token: Long, chosen: PaneSelection, instance: String, unread: String) {
-        worker.execute {
-            readWhenIdle {
-                val state = useCase!!.state
+        runtime.worker.execute {
+            runtime.readWhenIdle {
+                val state = runtime.useCase!!.state
                 val chat = chosen.route as? PiPaneRoute.Chat
-                if (token == epoch && selection === chosen && chosen.matches(state) && !state.needsReconciliation &&
+                if (token == runtime.epoch && selection === chosen && chosen.matches(state) && !state.needsReconciliation &&
                     chat != null && chat.snapshot?.instanceId == instance && chat.pause == null) {
                     transport.acknowledgePiUnread(chosen.endpoint, chosen.target, chosen.revision, instance, unread)
                 }
             }
-        }
-    }
-
-    private fun publish(token: Long, error: String? = null, connecting: Boolean = false) {
-        val state = useCase!!.state.let {
-            if (connecting) it.copy(status = ConnectionStatus.CONNECTING) else it
-        }
-        main.post {
-            if (token == epoch && foreground) display(state, error)
         }
     }
 
@@ -1431,7 +1335,7 @@ internal class ConnectionController @Inject constructor(
                 modelPicker = modelPicker?.takeIf { it.selection === pane.selection }?.view,
                 settingModel = modelMutation?.selection?.sync?.let { it === pane.selection?.sync } == true,
             ),
-            projectBridge = if (wanted) projectPickerBridge(state) else null,
+            projectBridge = if (runtime.wanted) projectPickerBridge(state) else null,
         )
         _bridgeStatus.value = BridgeStatus(
             endpoint = state.endpoint,
@@ -1443,7 +1347,7 @@ internal class ConnectionController @Inject constructor(
             uncertainMessage = state.uncertainMessage,
             busy = inputBusy,
             recovering = when {
-                !wanted -> true
+                !runtime.wanted -> true
                 state.status == ConnectionStatus.CONNECTED -> false
                 state.error != null && pane.selection == null -> true
                 else -> _bridgeStatus.value.recovering
@@ -1459,7 +1363,7 @@ internal class ConnectionController @Inject constructor(
             val chat = preview.chat
             val unavailable = !chosen.matches(state) || state.needsReconciliation
             if (unavailable || chat?.pause != null || chat?.snapshot == null) preview.commands?.invalidateRoute()
-            if (!foreground || !wanted || unavailable || chat?.instanceId == null ||
+            if (!runtime.foreground || !runtime.wanted || unavailable || chat?.instanceId == null ||
                 chosen.sessionChange.outcome?.requiresReopen == true) {
                 if (draftFeed != null || draftRetry != null) {
                     stopDraftFeed()
@@ -1470,7 +1374,7 @@ internal class ConnectionController @Inject constructor(
             }
             val draft = chosen.sync.view
             preview = preview.copy(
-                route = if (unavailable && foreground && chat != null) {
+                route = if (unavailable && runtime.foreground && chat != null) {
                     chat.unavailable().copy(snapshot = chat.snapshot?.takeIf { draft.canType })
                 } else preview.route,
                 draft = draft,
