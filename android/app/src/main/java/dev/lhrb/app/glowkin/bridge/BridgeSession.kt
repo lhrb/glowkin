@@ -1,7 +1,10 @@
 package dev.lhrb.app.glowkin.bridge
 
-import dev.lhrb.app.glowkin.features.connection.domain.*
-import dev.lhrb.app.glowkin.features.connection.domain.ports.SnapshotTransportPort
+import dev.lhrb.app.glowkin.features.connection.domain.ConnectionFailure
+import dev.lhrb.app.glowkin.features.connection.domain.ConnectionStatus
+import dev.lhrb.app.glowkin.features.connection.domain.Endpoint
+import dev.lhrb.app.glowkin.features.workspace.domain.*
+import dev.lhrb.app.glowkin.features.workspace.domain.ports.SnapshotTransportPort
 
 /** Blocking ports belong on a worker. Invalidation never waits for an in-flight read. */
 internal class BridgeSession(initialEndpoint: Endpoint?, private val transport: SnapshotTransportPort) : WorkspaceBridge {

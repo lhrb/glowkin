@@ -1,7 +1,0 @@
-package dev.lhrb.app.glowkin
-
-import dev.lhrb.app.glowkin.features.connection.domain.ChangeOutcome
-import dev.lhrb.app.glowkin.features.connection.domain.WorkspaceState
-
-internal val WorkspaceState.uncertainMessage: String?
-    get() = "The Pi draft may have changed. Check it on the PC.".takeIf { feedback.changeOutcome == ChangeOutcome.UNCERTAIN }

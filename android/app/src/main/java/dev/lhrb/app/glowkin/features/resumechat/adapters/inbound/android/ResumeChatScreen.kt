@@ -46,9 +46,9 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.lhrb.app.glowkin.DestinationScaffold
 import dev.lhrb.app.glowkin.R
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.chat.PiChatDetail
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.chat.PiChatMessage
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.chat.PiChatRole
+import dev.lhrb.app.glowkin.features.workspace.adapters.inbound.android.chat.PiChatDetail
+import dev.lhrb.app.glowkin.features.workspace.adapters.inbound.android.chat.PiChatMessage
+import dev.lhrb.app.glowkin.features.workspace.adapters.inbound.android.chat.PiChatRole
 import dev.lhrb.app.glowkin.ui.theme.PlexMono
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter

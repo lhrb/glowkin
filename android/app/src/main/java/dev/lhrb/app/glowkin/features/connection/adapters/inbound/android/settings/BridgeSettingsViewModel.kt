@@ -3,6 +3,7 @@ package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.settin
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.BridgeStatus
 import dev.lhrb.app.glowkin.features.connection.domain.ConnectionError
 import dev.lhrb.app.glowkin.features.connection.domain.ConnectionStatus
 import dev.lhrb.app.glowkin.features.connection.domain.Endpoint
@@ -10,7 +11,6 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.BridgeStatus
 
 internal interface BridgeSettingsActions {
     val bridgeStatus: StateFlow<BridgeStatus>

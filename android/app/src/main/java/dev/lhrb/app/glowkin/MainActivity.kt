@@ -19,19 +19,9 @@ import androidx.navigation3.runtime.rememberNavBackStack
 import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
 import androidx.navigation3.ui.NavDisplay
 import dagger.hilt.android.AndroidEntryPoint
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.agents.AgentListHeader
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.agents.AgentListScreen
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.agents.AgentListViewModel
+import dev.lhrb.app.glowkin.bridge.BridgeViewModel
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.settings.BridgeSettingsRoute
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.settings.BridgeSettingsViewModel
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.changes.ChangesViewModel
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.chat.ChatUiState
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.chat.ChatViewModel
-import dev.lhrb.app.glowkin.bridge.BridgeViewModel
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.history.HistoryViewModel
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PiSendNotice
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.terminal.TerminalViewModel
-import dev.lhrb.app.glowkin.features.connection.domain.PiActivity
 import dev.lhrb.app.glowkin.features.openproject.adapters.inbound.android.ProjectPickerViewModel
 import dev.lhrb.app.glowkin.features.openproject.adapters.inbound.android.WithProjectPicker
 import dev.lhrb.app.glowkin.features.resumechat.adapters.inbound.android.ResumeChatDemo
@@ -39,6 +29,17 @@ import dev.lhrb.app.glowkin.features.resumechat.adapters.inbound.android.ResumeC
 import dev.lhrb.app.glowkin.features.resumechat.adapters.inbound.android.ResumeChatViewModel
 import dev.lhrb.app.glowkin.features.resumechat.adapters.inbound.android.ResumeScope
 import dev.lhrb.app.glowkin.features.resumechat.adapters.inbound.android.ResumedDemoChat
+import dev.lhrb.app.glowkin.features.workspace.adapters.inbound.android.PaneDestination
+import dev.lhrb.app.glowkin.features.workspace.adapters.inbound.android.PiSendNotice
+import dev.lhrb.app.glowkin.features.workspace.adapters.inbound.android.agents.AgentListHeader
+import dev.lhrb.app.glowkin.features.workspace.adapters.inbound.android.agents.AgentListScreen
+import dev.lhrb.app.glowkin.features.workspace.adapters.inbound.android.agents.AgentListViewModel
+import dev.lhrb.app.glowkin.features.workspace.adapters.inbound.android.changes.ChangesViewModel
+import dev.lhrb.app.glowkin.features.workspace.adapters.inbound.android.chat.ChatUiState
+import dev.lhrb.app.glowkin.features.workspace.adapters.inbound.android.chat.ChatViewModel
+import dev.lhrb.app.glowkin.features.workspace.adapters.inbound.android.history.HistoryViewModel
+import dev.lhrb.app.glowkin.features.workspace.adapters.inbound.android.terminal.TerminalViewModel
+import dev.lhrb.app.glowkin.features.workspace.domain.PiActivity
 import dev.lhrb.app.glowkin.ui.theme.GlowkinTheme
 
 @AndroidEntryPoint
@@ -81,7 +82,7 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun AppNavigation() {
-        val presentation by workspace.presentation.collectAsStateWithLifecycle()
+        val navigation by workspace.navigation.collectAsStateWithLifecycle()
         val settings by bridgeSettingsViewModel.uiState.collectAsStateWithLifecycle()
         val backStack = rememberNavBackStack(Agents)
         val active = backStack.last()
@@ -123,7 +124,7 @@ class MainActivity : ComponentActivity() {
                     DestinationScaffold(topBar = { AgentListHeader(onConnection = openConnection) }) { modifier ->
                         WithProjectPicker(
                             viewModel = projectPickerViewModel,
-                            bridge = presentation.projectBridge.takeIf { backStack.last() == Agents && !recoveryGate },
+                            bridge = navigation.projectBridge.takeIf { backStack.last() == Agents && !recoveryGate },
                         ) { openProject ->
                             AgentListScreen(
                                 viewModel = agentListViewModel,
@@ -158,9 +159,7 @@ class MainActivity : ComponentActivity() {
                 }
                 entry<PaneDetail> { destination ->
                     PaneDestination(
-                        destination = destination,
-                        state = presentation.state,
-                        preview = presentation.pane,
+                        pane = navigation.pane?.takeIf { it.matches(destination.windowId, destination.paneId) },
                         chatViewModel = chatViewModel,
                         historyViewModel = historyViewModel,
                         changesViewModel = changesViewModel,
@@ -179,12 +178,10 @@ class MainActivity : ComponentActivity() {
                     val blocker = if (destination.inCurrentFolder) {
                         val chat by chatViewModel.uiState.collectAsStateWithLifecycle()
                         val source = backStack.getOrNull(backStack.lastIndex - 1) as? PaneDetail
-                        val pane = presentation.pane
-                        val selection = pane.selection
+                        val pane = navigation.pane
                         chat.takeIf {
-                            source != null && selection != null && selection.target.windowId == source.windowId &&
-                                selection.target.paneId == source.paneId && it.selectionKey === selection.uiKey &&
-                                it.instanceId == pane.chat?.instanceId
+                            source != null && pane != null && pane.matches(source.windowId, source.paneId) &&
+                                it.selectionKey === pane.key && it.instanceId == pane.instanceId
                         }.resumeBlocker()
                     } else null
                     ResumeChatRoute(

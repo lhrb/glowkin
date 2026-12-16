@@ -2,12 +2,12 @@ package dev.lhrb.app.glowkin.bridge
 
 import android.os.Handler
 import android.os.Looper
-import dev.lhrb.app.glowkin.features.connection.domain.WorkspaceState
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.BridgeConnectionPort
 import dev.lhrb.app.glowkin.features.connection.domain.ConnectionStatus
 import dev.lhrb.app.glowkin.features.connection.domain.Endpoint
-import dev.lhrb.app.glowkin.features.connection.domain.WorkspaceBridge
-import dev.lhrb.app.glowkin.features.connection.domain.ports.SnapshotTransportPort
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.BridgeConnectionPort
+import dev.lhrb.app.glowkin.features.workspace.domain.WorkspaceBridge
+import dev.lhrb.app.glowkin.features.workspace.domain.WorkspaceState
+import dev.lhrb.app.glowkin.features.workspace.domain.ports.SnapshotTransportPort
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.Semaphore
@@ -162,5 +162,4 @@ internal class BridgeRuntime @Inject constructor(private val transport: Snapshot
             if (token == epoch && foreground) workspace.onInventory(state, error)
         }
     }
-
 }
