@@ -8,6 +8,7 @@ Glowkin is a collection of tools and extensions for working with Pi in tmux. The
 - [`server/`](server/) — Standalone Rust bridge for Android. See [bridge setup](#bridge-with-a-custom-tmux-socket).
 - [`pi-tmux-signals/`](pi-tmux-signals/) — Local Pi state inspection by tmux pane.
 - [`tmux-herd-names/`](tmux-herd-names/) — Short tmux pane and window names, assigned locally when Pi starts.
+- [`tmux-project-picker/`](tmux-project-picker/) — Optional tmux popup for jumping between panes grouped by project.
 - [`sandbox-example/`](sandbox-example/) — Optional Linux example for running Pi and Glowkin's tmux helpers in a private tmux server.
 
 ## Bridge with a custom tmux socket
