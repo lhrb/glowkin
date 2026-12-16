@@ -1,4 +1,4 @@
-package dev.lhrb.app.glowkin
+package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.changes
 
 import android.content.res.Configuration
 import androidx.compose.foundation.background
@@ -33,7 +33,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChangesUiState
+import dev.lhrb.app.glowkin.PiPaneTab
+import dev.lhrb.app.glowkin.PiPaneTabs
 import dev.lhrb.app.glowkin.ui.theme.GlowkinTheme
 import dev.lhrb.app.glowkin.ui.theme.PlexMono
 import dev.lhrb.app.glowkin.ui.theme.terminalMetadata

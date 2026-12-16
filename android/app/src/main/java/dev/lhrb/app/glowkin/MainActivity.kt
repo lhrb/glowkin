@@ -24,7 +24,7 @@ import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.agents.
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.agents.AgentListViewModel
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.settings.BridgeSettingsRoute
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.settings.BridgeSettingsViewModel
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChangesViewModel
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.changes.ChangesViewModel
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChatUiState
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChatViewModel
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ConnectionController

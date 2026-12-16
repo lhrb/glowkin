@@ -1,7 +1,8 @@
-package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android
+package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.changes
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ConnectionPresentation
 import dev.lhrb.app.glowkin.features.connection.domain.GitChangedFile
 import dev.lhrb.app.glowkin.features.connection.domain.GitChangesFailure
 import dev.lhrb.app.glowkin.features.connection.domain.GitChangesRequest

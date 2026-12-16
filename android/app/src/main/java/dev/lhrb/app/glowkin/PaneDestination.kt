@@ -12,8 +12,8 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import androidx.core.view.SoftwareKeyboardControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChangesRoute
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChangesViewModel
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.changes.ChangesRoute
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.changes.ChangesViewModel
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChatHeaderUi
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChatRoute
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChatStatus
