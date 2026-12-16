@@ -1,4 +1,4 @@
-package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android
+package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.terminal
 
 import dev.lhrb.app.glowkin.features.connection.domain.ChangeOutcome
 import dev.lhrb.app.glowkin.features.connection.domain.TerminalRead

@@ -1,5 +1,6 @@
-package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android
+package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.terminal
 
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PaneSelection
 import dev.lhrb.app.glowkin.features.connection.domain.*
 import org.junit.Assert.*
 import org.junit.Test

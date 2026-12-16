@@ -22,8 +22,8 @@ import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.History
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.HistoryViewModel
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PanePreview
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PaneSelection
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.TerminalRoute
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.TerminalViewModel
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.terminal.TerminalRoute
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.terminal.TerminalViewModel
 import dev.lhrb.app.glowkin.features.connection.domain.ClosePaneTarget
 import dev.lhrb.app.glowkin.features.connection.domain.ConnectionState
 

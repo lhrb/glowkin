@@ -29,7 +29,7 @@ import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.Connect
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ConnectionViewModel
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.HistoryViewModel
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PiSendNotice
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.TerminalViewModel
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.terminal.TerminalViewModel
 import dev.lhrb.app.glowkin.features.connection.domain.PiActivity
 import dev.lhrb.app.glowkin.features.openproject.adapters.inbound.android.ProjectPickerViewModel
 import dev.lhrb.app.glowkin.features.openproject.adapters.inbound.android.WithProjectPicker

@@ -1,4 +1,4 @@
-package dev.lhrb.app.glowkin
+package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.terminal
 
 import android.content.res.Configuration
 import androidx.compose.runtime.Composable

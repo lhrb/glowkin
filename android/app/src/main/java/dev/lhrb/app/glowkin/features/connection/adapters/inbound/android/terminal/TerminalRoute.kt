@@ -1,4 +1,4 @@
-package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android
+package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.terminal
 
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
@@ -14,7 +14,6 @@ import dev.lhrb.app.glowkin.ClosePaneConfirmation
 import dev.lhrb.app.glowkin.ClosePaneDialog
 import dev.lhrb.app.glowkin.ClosePaneNotice
 import dev.lhrb.app.glowkin.PaneActions
-import dev.lhrb.app.glowkin.TerminalScreen
 
 @Composable
 internal fun TerminalRoute(viewModel: TerminalViewModel, selectionKey: Any, onBack: () -> Unit) {
