@@ -1,4 +1,4 @@
-package dev.lhrb.app.glowkin
+package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.agents
 
 import android.content.res.Configuration
 import androidx.compose.foundation.layout.consumeWindowInsets
@@ -8,8 +8,6 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.tooling.preview.Preview
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.AgentListResult
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.toUiState
 import dev.lhrb.app.glowkin.features.connection.domain.ConnectionState
 import dev.lhrb.app.glowkin.features.connection.domain.ConnectionStatus
 import dev.lhrb.app.glowkin.features.connection.domain.Endpoint

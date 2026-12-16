@@ -7,6 +7,8 @@ import android.util.Log
 import dagger.Lazy
 import dagger.hilt.android.scopes.ViewModelScoped
 import dev.lhrb.app.glowkin.PiComposerCommands
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.agents.AgentListActions
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.agents.AgentListResult
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.terminal.TerminalActions
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.terminal.TerminalPane
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.terminal.TerminalStatus

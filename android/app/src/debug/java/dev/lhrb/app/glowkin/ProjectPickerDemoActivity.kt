@@ -18,8 +18,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.ViewModel
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.AgentListResult
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.toUiState
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.agents.AgentList
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.agents.AgentListResult
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.agents.toUiState
 import dev.lhrb.app.glowkin.features.connection.domain.ConnectionState
 import dev.lhrb.app.glowkin.features.connection.domain.ConnectionStatus
 import dev.lhrb.app.glowkin.features.connection.domain.PaneMode

@@ -1,4 +1,4 @@
-package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android
+package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.agents
 
 import androidx.lifecycle.viewModelScope
 import dev.lhrb.app.glowkin.features.connection.domain.ChangeOutcome

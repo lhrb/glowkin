@@ -1,4 +1,4 @@
-package dev.lhrb.app.glowkin.features.connection
+package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.agents
 
 import android.content.Context
 import androidx.compose.ui.semantics.SemanticsProperties

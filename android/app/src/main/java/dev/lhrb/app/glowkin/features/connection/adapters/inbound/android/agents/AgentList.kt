@@ -1,4 +1,4 @@
-package dev.lhrb.app.glowkin
+package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.agents
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandHorizontally
@@ -70,8 +70,11 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.AgentListUiState
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.AgentListViewModel
+import dev.lhrb.app.glowkin.BuildConfig
+import dev.lhrb.app.glowkin.ClosePaneConfirmation
+import dev.lhrb.app.glowkin.ClosePaneDialog
+import dev.lhrb.app.glowkin.ClosePaneNotice
+import dev.lhrb.app.glowkin.R
 import dev.lhrb.app.glowkin.features.connection.domain.ClosePaneImpact
 import dev.lhrb.app.glowkin.features.connection.domain.ClosePaneTarget
 import dev.lhrb.app.glowkin.features.connection.domain.ConnectionState
@@ -84,6 +87,7 @@ import dev.lhrb.app.glowkin.features.connection.domain.closePaneTarget
 import dev.lhrb.app.glowkin.ui.theme.PlexMono
 import dev.lhrb.app.glowkin.ui.theme.agentBodyColor
 import dev.lhrb.app.glowkin.ui.theme.terminalMetadata
+import dev.lhrb.app.glowkin.uncertainMessage
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable

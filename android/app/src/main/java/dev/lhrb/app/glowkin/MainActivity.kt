@@ -19,7 +19,9 @@ import androidx.navigation3.runtime.rememberNavBackStack
 import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
 import androidx.navigation3.ui.NavDisplay
 import dagger.hilt.android.AndroidEntryPoint
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.AgentListViewModel
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.agents.AgentListHeader
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.agents.AgentListScreen
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.agents.AgentListViewModel
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.BridgeSettingsRoute
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.BridgeSettingsViewModel
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChangesViewModel
