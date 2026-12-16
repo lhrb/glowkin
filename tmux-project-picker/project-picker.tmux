@@ -19,7 +19,8 @@ set-hook -g after-split-window[18767] {
 }
 
 # tmux 3.8 expands formats in run-shell, but not in display-popup's -e arguments.
-bind-key -T prefix p run-shell -C "display-popup -EE -w 85% -h 80% \
+bind-key -T prefix P run-shell -C "display-popup -EE -w 85% -h 80% \
+    -s fg=terminal,bg=terminal -S fg=blue,bg=terminal \
     -e GLOWKIN_PICKER_SOCKET=#{q:socket_path} \
     -e GLOWKIN_PICKER_SESSION=#{q:session_id} \
     -e GLOWKIN_PICKER_PANE=#{q:pane_id} \

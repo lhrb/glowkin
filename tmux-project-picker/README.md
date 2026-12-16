@@ -7,24 +7,28 @@ An opt-in popup for Linux and tmux 3.8+. It groups live panes in the current tmu
 From the repository root:
 
 ```sh
-cargo install --locked --path tmux-project-picker --root "$HOME/.local"
+./tmux-project-picker/install.sh
 ```
 
-Add this line to `~/.tmux.conf`, using the full path to your checkout, then reload the config:
+This installs the executable in `~/.local/bin/` and the tmux snippet in `~/.local/share/glowkin-tmux/`. It does not edit your tmux config.
+
+Add this line to `~/.tmux.conf` if it is not already there:
 
 ```tmux
-source-file ~/workspace/glowkin/tmux-project-picker/project-picker.tmux
+source-file ~/.local/share/glowkin-tmux/project-picker.tmux
 ```
 
-To reload, press `Ctrl+b`, then `:` and run `source-file ~/.tmux.conf`.
+To enable or reload it in a running tmux server, press `Ctrl+b`, then `:` and run `source-file ~/.local/share/glowkin-tmux/project-picker.tmux`.
 
-The snippet takes over `p` in the tmux prefix table. It leaves the `w` picker alone and does not require the bridge or Android app. It uses Glowkin pane names when available.
+The snippet binds uppercase `P`, leaving lowercase `p` (previous window) and `w` (standard picker) alone. If you previously installed the lowercase binding, run `bind-key -T prefix p previous-window` at the tmux prompt once.
+
+The picker uses your terminal's default colors and Glowkin pane names when available. It does not require the bridge or Android app.
 
 ## Keys
 
 | Key | Action |
 | --- | --- |
-| `Ctrl+b`, then `p` | Open with the current pane highlighted |
+| `Ctrl+b`, then `Shift+p` | Open with the current pane highlighted |
 | `Tab` / `Shift+Tab` | Highlight the most recently visited pane in the next / previous group; wrap around |
 | `↓` / `↑` or `Ctrl+n` / `Ctrl+p` | Move by one pane |
 | `Enter` | Focus the highlighted pane |

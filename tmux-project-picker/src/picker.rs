@@ -30,7 +30,7 @@ pub(crate) struct Group {
 impl Group {
     pub fn label(&self) -> std::borrow::Cow<'_, str> {
         match &self.project {
-            Some(name) => format!("~/workspace/{}", name.to_string_lossy()).into(),
+            Some(name) => name.to_string_lossy(),
             None => "Outside ~/workspace".into(),
         }
     }
@@ -179,7 +179,7 @@ mod tests {
         let mut picker = Picker::new(panes, Path::new(WORKSPACE), 11);
         assert_eq!(
             picker.groups().iter().map(Group::label).collect::<Vec<_>>(),
-            ["~/workspace/a", "~/workspace/b", "Outside ~/workspace"]
+            ["a", "b", "Outside ~/workspace"]
         );
         assert_eq!(picker.target().unwrap().pane, 11);
         for expected in [21, 20, 20] {

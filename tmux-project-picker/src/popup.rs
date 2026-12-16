@@ -9,7 +9,7 @@ use crossterm::{
 };
 use unicode_width::UnicodeWidthChar;
 
-use crate::picker::{Direction, Picker, Target};
+use crate::picker::{Direction, Group, Pane, Picker, Target};
 
 pub(crate) fn pick(picker: &mut Picker) -> io::Result<Option<Target>> {
     let mut screen = Screen::open()?;
@@ -72,89 +72,130 @@ impl Drop for Screen {
     }
 }
 
+enum Row<'a> {
+    Gap,
+    Project(&'a Group),
+    Pane(&'a Pane),
+}
+
 fn draw(output: &mut Stdout, picker: &Picker, top: &mut usize) -> io::Result<()> {
     let (columns, height) = terminal::size()?;
     // Leave the last column unused to avoid triggering terminal auto-wrap.
-    let width = usize::from(columns.saturating_sub(1));
+    let inset = u16::from(columns >= 20);
+    let width = usize::from(columns.saturating_sub(1 + 2 * inset));
+    let spacious = height >= 10;
+    let body_start = u16::from(height > 2) + u16::from(spacious);
+    let footer = height >= 5;
+    let body_rows = usize::from(height - body_start - u16::from(footer));
     queue!(output, Clear(ClearType::All))?;
-    if let Some((group, pane)) = picker.selection() {
+    if body_start > 0 {
+        line(
+            output,
+            (inset, 0),
+            width,
+            "Switch pane",
+            Some(Attribute::Bold),
+        )?;
+    }
+    if footer {
+        let hints = "Tab/⇧Tab project · ↑↓ pane · Enter focus · Esc close";
+        let hints = if text_width(hints) <= width {
+            hints
+        } else {
+            "Tab · ↑↓ · ↵ · Esc"
+        };
+        line(
+            output,
+            (inset, height - 1),
+            width,
+            hints,
+            Some(Attribute::Dim),
+        )?;
+    }
+    if let Some((group, pane)) = picker.selection().filter(|_| body_rows > 0) {
         let groups = picker.groups();
-        let selected = groups[..group]
-            .iter()
-            .map(|group| 1 + group.panes.len())
-            .sum::<usize>()
-            + 1
-            + pane;
-        let header_rows = u16::from(height > 2);
-        if header_rows != 0 {
-            line(
-                output,
-                0,
-                width,
-                &format!(
-                    "{}  [{}/{}]   Tab project · ↑↓ pane · Enter focus · Esc close",
-                    groups[group].label(),
-                    group + 1,
-                    groups.len()
-                ),
-                false,
-            )?;
-        }
-        let body_rows = usize::from(height - header_rows);
-        if body_rows > 0 {
-            // Prefer showing the group header when there is room above the selection.
-            let anchor = selected - usize::from(pane == 0 && body_rows > 1);
-            let last_top = groups
-                .iter()
-                .map(|group| 1 + group.panes.len())
-                .sum::<usize>()
-                .saturating_sub(body_rows);
-            *top = (*top)
-                .clamp((selected + 1).saturating_sub(body_rows), anchor)
-                .min(last_top);
-            let rows = groups
-                .iter()
-                .flat_map(|group| {
-                    std::iter::once((group, None))
-                        .chain(group.panes.iter().map(move |pane| (group, Some(pane))))
-                })
-                .enumerate()
-                .skip(*top)
-                .take(body_rows);
-            for (row, (index, (group, pane))) in rows.enumerate() {
-                let y = header_rows + row as u16;
-                if let Some(pane) = pane {
-                    let current = index == selected;
-                    let marker = if current { '>' } else { ' ' };
-                    let kind = if pane.agent { "Agent" } else { "Term" };
+        let group_size = |group: &Group| 1 + group.panes.len() + usize::from(spacious);
+        let selected = groups[..group].iter().map(group_size).sum::<usize>() + 1 + pane;
+        let total_rows = groups.iter().map(group_size).sum::<usize>() - usize::from(spacious);
+        // Keep the project heading above its first pane when both fit.
+        let anchor = selected - usize::from(pane == 0 && body_rows > 1);
+        *top = (*top)
+            .clamp((selected + 1).saturating_sub(body_rows), anchor)
+            .min(total_rows.saturating_sub(body_rows));
+        let rows = groups.iter().enumerate().flat_map(|(index, group)| {
+            (spacious && index > 0)
+                .then_some(Row::Gap)
+                .into_iter()
+                .chain(std::iter::once(Row::Project(group)))
+                .chain(group.panes.iter().map(Row::Pane))
+        });
+        for (row, (index, entry)) in rows.enumerate().skip(*top).take(body_rows).enumerate() {
+            let position = (inset, body_start + row as u16);
+            match entry {
+                Row::Gap => {}
+                Row::Project(group) => {
                     line(
                         output,
-                        y,
+                        position,
                         width,
-                        &format!(
-                            "{marker} {}.{} {kind:<5} {}",
-                            pane.window_index, pane.pane_index, pane.label
-                        ),
-                        current,
+                        &group.label(),
+                        Some(Attribute::Bold),
                     )?;
-                } else {
-                    line(output, y, width, &group.label(), false)?;
+                }
+                Row::Pane(pane) => {
+                    let selected = index == selected;
+                    let text = pane_line(pane, width, selected);
+                    line(
+                        output,
+                        position,
+                        width,
+                        &text,
+                        selected.then_some(Attribute::Reverse),
+                    )?;
                 }
             }
         }
-    } else if height > 0 {
-        line(output, 0, width, "No live panes · Esc close", false)?;
+    } else if body_rows > 0 {
+        let message = if footer {
+            "No live panes"
+        } else {
+            "No live panes · Esc close"
+        };
+        line(output, (inset, body_start), width, message, None)?;
     }
     output.flush()
 }
 
-fn line(output: &mut Stdout, y: u16, width: usize, text: &str, selected: bool) -> io::Result<()> {
-    queue!(output, MoveTo(0, y))?;
-    if selected {
-        queue!(output, SetAttribute(Attribute::Reverse))?;
+fn pane_line(pane: &Pane, width: usize, selected: bool) -> String {
+    let marker = if selected { "› " } else { "  " };
+    let kind = if pane.agent { "Agent" } else { "Term" };
+    let detail = format!("{kind}  {}.{}", pane.window_index, pane.pane_index);
+    let title_width = width.saturating_sub(2 + detail.len() + 2);
+    if title_width < 12 {
+        return format!("{marker}{}", pane.label);
     }
-    queue!(output, Print(clip(text, width)))?;
-    if selected {
+    let title = clip(&pane.label, title_width);
+    let gap = width - 2 - text_width(&title) - detail.len();
+    format!("{marker}{title}{:gap$}{detail}", "")
+}
+
+fn line(
+    output: &mut Stdout,
+    (x, y): (u16, u16),
+    width: usize,
+    text: &str,
+    attribute: Option<Attribute>,
+) -> io::Result<()> {
+    let text = clip(text, width);
+    queue!(output, MoveTo(x, y))?;
+    if let Some(attribute) = attribute {
+        queue!(output, SetAttribute(attribute))?;
+    }
+    queue!(output, Print(&text))?;
+    if attribute == Some(Attribute::Reverse) {
+        queue!(output, Print(" ".repeat(width - text_width(&text))))?;
+    }
+    if attribute.is_some() {
         queue!(output, SetAttribute(Attribute::Reset))?;
     }
     Ok(())
@@ -179,15 +220,23 @@ fn clip(text: &str, width: usize) -> String {
     text.chars()
         .map(safe_char)
         .take_while(|ch| {
-            // Emoji presentation and keycap marks can widen the preceding cell.
-            used += if matches!(ch, '\u{fe0f}' | '\u{20e3}') {
-                1
-            } else {
-                ch.width().unwrap_or(0)
-            };
+            used += cell_width(*ch);
             used <= width
         })
         .collect()
+}
+
+fn text_width(text: &str) -> usize {
+    text.chars().map(cell_width).sum()
+}
+
+fn cell_width(ch: char) -> usize {
+    // Emoji presentation and keycap marks can widen the preceding cell.
+    if matches!(ch, '\u{fe0f}' | '\u{20e3}') {
+        1
+    } else {
+        ch.width().unwrap_or(0)
+    }
 }
 
 #[cfg(test)]
