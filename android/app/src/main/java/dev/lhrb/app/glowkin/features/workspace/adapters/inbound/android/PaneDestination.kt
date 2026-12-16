@@ -35,7 +35,7 @@ internal fun PaneDestination(
     changesViewModel: ChangesViewModel,
     terminalViewModel: TerminalViewModel,
     onBack: () -> Unit,
-    onResumeInFolder: () -> Unit,
+    onResumeInFolder: (() -> Unit)?,
 ) {
     // The coordinator replaces the selection only after fresh inventory verifies Pi on the same target.
     if (pane?.terminal == true) {
@@ -86,7 +86,7 @@ private fun PaneTabs(
     historyViewModel: HistoryViewModel,
     changesViewModel: ChangesViewModel,
     modifier: Modifier,
-    onResumeInFolder: () -> Unit,
+    onResumeInFolder: (() -> Unit)?,
 ) {
     val target = pane.liveTarget
     val shownChanges by changesViewModel.uiState.collectAsStateWithLifecycle()

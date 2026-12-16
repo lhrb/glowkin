@@ -24,11 +24,10 @@ import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.setting
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.settings.BridgeSettingsViewModel
 import dev.lhrb.app.glowkin.features.openproject.adapters.inbound.android.ProjectPickerViewModel
 import dev.lhrb.app.glowkin.features.openproject.adapters.inbound.android.WithProjectPicker
-import dev.lhrb.app.glowkin.features.resumechat.adapters.inbound.android.ResumeChatDemo
 import dev.lhrb.app.glowkin.features.resumechat.adapters.inbound.android.ResumeChatRoute
 import dev.lhrb.app.glowkin.features.resumechat.adapters.inbound.android.ResumeChatViewModel
-import dev.lhrb.app.glowkin.features.resumechat.adapters.inbound.android.ResumeScope
-import dev.lhrb.app.glowkin.features.resumechat.adapters.inbound.android.ResumedDemoChat
+import dev.lhrb.app.glowkin.features.resumechat.domain.ResumeScope
+import dev.lhrb.app.glowkin.features.resumechat.domain.SavedChatRequest
 import dev.lhrb.app.glowkin.features.workspace.adapters.inbound.android.PaneDestination
 import dev.lhrb.app.glowkin.features.workspace.adapters.inbound.android.PiSendNotice
 import dev.lhrb.app.glowkin.features.workspace.adapters.inbound.android.agents.AgentListHeader
@@ -54,7 +53,7 @@ class MainActivity : ComponentActivity() {
     }
     private val projectPickerViewModel: ProjectPickerViewModel by viewModels()
     private val resumeChatViewModel: ResumeChatViewModel by viewModels {
-        viewModelFactory { initializer { ResumeChatViewModel(ResumeChatDemo::load, ResumeChatDemo::resume) } }
+        viewModelFactory { initializer { ResumeChatViewModel(workspace) } }
     }
     private val chatViewModel: ChatViewModel by viewModels {
         viewModelFactory { initializer { ChatViewModel(workspace) } }
@@ -97,11 +96,11 @@ class MainActivity : ComponentActivity() {
                 }
                 BridgeSettings -> if (bridgeSettingsViewModel.leaveSettings()) backStack.removeLastOrNull()
                 is ResumeSavedChat -> {
-                    SoftwareKeyboardControllerCompat(view).hide()
-                    resumeChatViewModel.leave()
-                    backStack.removeLastOrNull()
+                    if (resumeChatViewModel.leave()) {
+                        SoftwareKeyboardControllerCompat(view).hide()
+                        backStack.removeLastOrNull()
+                    }
                 }
-                is DemoChat -> backStack.removeLastOrNull()
             }
         }
         val openConnection: () -> Unit = {
@@ -134,9 +133,12 @@ class MainActivity : ComponentActivity() {
                                 onPaneOpened = { target -> backStack.add(PaneDetail(target.windowId, target.paneId)) },
                                 modifier = modifier,
                                 onOpenProject = openProject,
-                                onResumeSavedChat = {
-                                    if (backStack.last() == Agents && !bridgeSettingsViewModel.isRecoveryGated()) {
-                                        backStack.add(ResumeSavedChat(inCurrentFolder = false))
+                                onResumeSavedChat = navigation.savedChats?.let { bridge ->
+                                    {
+                                        if (backStack.last() == Agents && !bridgeSettingsViewModel.isRecoveryGated()) {
+                                            resumeChatViewModel.start(SavedChatRequest(bridge))
+                                            backStack.add(ResumeSavedChat(inCurrentFolder = false))
+                                        }
                                     }
                                 },
                             )
@@ -165,10 +167,15 @@ class MainActivity : ComponentActivity() {
                         changesViewModel = changesViewModel,
                         terminalViewModel = terminalViewModel,
                         onBack = goBack,
-                        onResumeInFolder = {
-                            if (backStack.last() == destination) {
-                                SoftwareKeyboardControllerCompat(view).hide()
-                                backStack.add(ResumeSavedChat(inCurrentFolder = true))
+                        onResumeInFolder = navigation.savedChatsInFolder?.takeIf {
+                            navigation.pane?.matches(destination.windowId, destination.paneId) == true
+                        }?.let { request ->
+                            {
+                                if (backStack.last() == destination) {
+                                    SoftwareKeyboardControllerCompat(view).hide()
+                                    resumeChatViewModel.start(request)
+                                    backStack.add(ResumeSavedChat(inCurrentFolder = true))
+                                }
                             }
                         },
                     )
@@ -187,18 +194,20 @@ class MainActivity : ComponentActivity() {
                     ResumeChatRoute(
                         resumeChatViewModel, scope, blocker,
                         onBack = { if (backStack.last() == destination) goBack() },
-                        onOpened = { chat ->
-                            if (backStack.last() == destination) {
-                                resumeChatViewModel.leave()
-                                backStack[backStack.lastIndex] = DemoChat(chat.id)
-                            }
+                        onOpened = { request, target ->
+                            val onPicker = backStack.last() == destination
+                            val originIsCurrent = if (destination.inCurrentFolder) {
+                                val source = request.source?.pane
+                                source != null && backStack.getOrNull(backStack.lastIndex - 1) == PaneDetail(source.windowId, source.paneId)
+                            } else request.source == null && backStack.getOrNull(backStack.lastIndex - 1) == Agents
+                            if (onPicker && originIsCurrent && workspace.openVerifiedSavedChat(request, target)) {
+                                SoftwareKeyboardControllerCompat(view).hide()
+                                if (destination.inCurrentFolder) backStack.removeLastOrNull()
+                                backStack[backStack.lastIndex] = PaneDetail(target.pane.windowId, target.pane.paneId)
+                                true
+                            } else false
                         },
                     )
-                }
-                entry<DemoChat> { destination ->
-                    ResumeChatDemo.chats.firstOrNull { it.id == destination.sampleId }?.let {
-                        ResumedDemoChat(it, onBack = { if (backStack.last() == destination) goBack() })
-                    }
                 }
             },
         )
@@ -221,7 +230,7 @@ class MainActivity : ComponentActivity() {
             !transcript.draft.isNullOrEmpty() || !draftRecovery.isNullOrEmpty() || !commands?.text.isNullOrEmpty() ->
                 "Go back and send or clear your draft before switching chats."
             transcript.queued || transcript.activity?.let { it != PiActivity.IDLE } == true || sending ||
-                sendNotice == PiSendNotice.HandedToPi || commands?.running == true || transcript.pendingDraft ||
+                (sendNotice == PiSendNotice.HandedToPi || sendNotice is PiSendNotice.Unconfirmed) || commands?.running == true || transcript.pendingDraft ||
                 transcript.settingModel || sessionActionsLocked || stop.pending ->
                 "The current chat is busy. Wait until it’s idle before switching chats."
             transcript.activity == null -> "The current chat is unavailable. Go back to check it."

@@ -26,7 +26,7 @@ internal fun ChatRoute(
     selectionKey: Any,
     instanceId: String?,
     modifier: Modifier,
-    onResumeInFolder: () -> Unit,
+    onResumeInFolder: (() -> Unit)?,
 ) {
     val shown by viewModel.uiState.collectAsStateWithLifecycle()
     val state = shown

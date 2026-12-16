@@ -4,6 +4,14 @@ mod git_changes;
 
 pub(crate) use git_changes::{GitCommit, GitError, commit_git_changes, read_git_changes};
 mod pi_chat;
+mod saved_chat;
+#[path = "adapters/outbound/saved_session_store.rs"]
+mod saved_session_store;
+
+pub(crate) use saved_chat::{
+    SavedChatError, SavedChatKey, SavedChatOutcome, SavedChatScope, SavedChats, SavedOperationId,
+    SavedPiTarget,
+};
 #[path = "adapters/outbound/pi_chat_socket.rs"]
 mod pi_chat_socket;
 #[path = "adapters/outbound/tmux.rs"]
@@ -67,13 +75,14 @@ pub(crate) struct Folder {
     pub name: String,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Target {
     pub session_id: u32,
     pub server_pid: u32,
     pub server_start: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PaneTarget {
     pub session: Target,
     pub window_id: u32,

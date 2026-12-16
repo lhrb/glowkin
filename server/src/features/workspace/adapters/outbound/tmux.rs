@@ -22,7 +22,7 @@ use tokio::{
 use super::{
     CloseError, CloseMode, Folder, InputError, LiteralText, OpenError, Pane, PaneActivity,
     PaneInput, PaneInputCommand, PaneKey, PaneMode, PaneTarget, PiChatError, PiInstanceId,
-    ReadError, Session, Target, UnreadToken, Workspace, read_pi_chat,
+    ReadError, Session, Target, UnreadToken, Workspace, read_pi_chat, saved_chat::SavedChatError,
 };
 
 const DEADLINE: Duration = Duration::from_secs(2);
@@ -124,6 +124,61 @@ impl Tmux {
             }
         })
         .await;
+    }
+
+    pub(super) async fn saved_chat_candidates(
+        &self,
+    ) -> Result<(Target, Vec<PaneTarget>), SavedChatError> {
+        // Scan alive panes with a pane-local registration, even if an eligibility
+        // guard will later prevent verifying one. Never trust inherited markers.
+        let registered = "#{O/p:#{?#{==:#{option_name},@glowkin-chat},#{?#{m/r:^exited:[0-9a-f]{32}$,#{option_value}},,1},}}";
+        // The format parser sees braces in a regex as syntax, so spell out the count.
+        let registered = registered.replace("[0-9a-f]{32}", &"[0-9a-f]".repeat(32));
+        let rows = format!(
+            "#{{S:#{{pid}} #{{start_time}} #{{session_id}}\n#{{W:#{{P:#{{?#{{&&:#{{==:#{{pane_dead}},0}},{registered}}},#{{window_id}} #{{pane_id}}\n,}}}}}}}}"
+        );
+        let format = format!("#{{?#{{==:#{{server_sessions}},1}},#{{s/\n$//:{rows}}},conflict}}");
+        let out = self
+            .run(&["list-commands", "-F", &format, "new-window"])
+            .await
+            .map_err(|_| SavedChatError::Unavailable)?;
+        if !out.status.success() || !out.stderr.is_empty() {
+            let error = String::from_utf8_lossy(&out.stderr);
+            return Err(
+                if no_server(&error) && !error.trim_end().ends_with(" (Permission denied)") {
+                    SavedChatError::Conflict
+                } else {
+                    SavedChatError::Unavailable
+                },
+            );
+        }
+        if out.stdout == b"conflict\n" {
+            return Err(SavedChatError::Conflict);
+        }
+        fn parse(bytes: &[u8]) -> Option<(Target, Vec<PaneTarget>)> {
+            let mut rows = std::str::from_utf8(bytes).ok()?.lines();
+            let mut header = rows.next()?.split(' ');
+            let target = Target {
+                server_pid: header.next()?.parse().ok()?,
+                server_start: header.next()?.parse().ok()?,
+                session_id: header.next()?.strip_prefix('$')?.parse().ok()?,
+            };
+            if header.next().is_some() {
+                return None;
+            }
+            let panes = rows
+                .map(|row| {
+                    let (window, pane) = row.split_once(' ')?;
+                    Some(PaneTarget {
+                        session: target,
+                        window_id: window.strip_prefix('@')?.parse().ok()?,
+                        pane_id: pane.strip_prefix('%')?.parse().ok()?,
+                    })
+                })
+                .collect::<Option<_>>()?;
+            Some((target, panes))
+        }
+        parse(&out.stdout).ok_or(SavedChatError::Unavailable)
     }
 
     async fn list_panes(
@@ -358,16 +413,48 @@ impl Tmux {
             OsStr::from_bytes(&check),
             Path::new(OsStr::from_bytes(&path)),
             &launcher,
+            None,
         )
         .await
+        .map(|_| ())
     }
 
     pub(crate) async fn open_project(&self, target: Target, path: &Path) -> Result<(), OpenError> {
         let launcher = self.find_pi_launcher().await?;
         let session = format!("${}:", target.session_id);
         let guard = session_guard(&target);
-        self.launch_pi(target, &session, OsStr::new(&guard), path, &launcher)
+        self.launch_pi(target, &session, OsStr::new(&guard), path, &launcher, None)
             .await
+            .map(|_| ())
+    }
+
+    pub(super) async fn launch_saved_pi(
+        &self,
+        target: Target,
+        cwd: &Path,
+        file: &Path,
+    ) -> Result<Option<PaneTarget>, SavedChatError> {
+        let launcher = self
+            .find_pi_launcher()
+            .await
+            .map_err(|_| SavedChatError::Unavailable)?;
+        let session = format!("${}:", target.session_id);
+        let guard = session_guard(&target);
+        match self
+            .launch_pi(
+                target,
+                &session,
+                OsStr::new(&guard),
+                cwd,
+                &launcher,
+                Some(file),
+            )
+            .await
+        {
+            Ok(pane) => Ok(pane),
+            Err(OpenError::Uncertain) => Ok(None),
+            Err(OpenError::Unavailable) => Err(SavedChatError::Conflict),
+        }
     }
 
     async fn find_pi_launcher(&self) -> Result<PathBuf, OpenError> {
@@ -392,17 +479,26 @@ impl Tmux {
         guard: &OsStr,
         path: &Path,
         launcher: &Path,
-    ) -> Result<(), OpenError> {
+        saved_file: Option<&Path>,
+    ) -> Result<Option<PaneTarget>, OpenError> {
         let check = quote_tmux_argument(guard);
         let sid = target.session_id;
         let cwd = quote_tmux_argument(path.as_os_str());
         let launcher = quote_tmux_argument(launcher.as_os_str());
+        let (format, file_check, saved_arg) = match saved_file {
+            Some(file) => (
+                "'opened #{window_id} #{pane_id}'",
+                r#"[ -f "$4" ] && [ -r "$4" ] || exit 1; "#,
+                format!(" --session {}", quote_tmux_argument(file.as_os_str())),
+            ),
+            None => ("opened", "", String::new()),
+        };
         // -c expands tmux formats and tmux can fall back if its chdir fails. Instead
         // pass cwd as literal argv and exec only after an exact physical chdir.
         let script = format!(
             "if-shell -F -t '{selection}' {check} {{ \
-                new-window -d -P -F opened -t '${sid}:' -c / /bin/sh -c \
-                'CDPATH= cd -P -- \"$1\" && [ \"$PWD\" = \"$1\" ] || exit 1; exec \"$2\"' glowkin {cwd} {launcher} \
+                new-window -d -P -F {format} -t '${sid}:' -c / /bin/sh -c \
+                'CDPATH= cd -P -- \"$1\" && [ \"$PWD\" = \"$1\" ] || exit 1; {file_check}shift; exec \"$@\"' glowkin {cwd} {launcher}{saved_arg} \
             }} {{ list-commands -F stale new-window }}\n"
         );
         let out = self
@@ -414,7 +510,23 @@ impl Tmux {
             out.stdout.as_slice(),
             out.stderr.as_slice(),
         ) {
-            (true, b"opened\n", b"") => Ok(()),
+            (true, b"opened\n", b"") if saved_file.is_none() => Ok(None),
+            (true, bytes, b"") if bytes.starts_with(b"opened ") && saved_file.is_some() => {
+                let (window_id, pane_id) = std::str::from_utf8(bytes)
+                    .ok()
+                    .and_then(|line| {
+                        line.strip_prefix("opened @")?
+                            .strip_suffix('\n')?
+                            .split_once(" %")
+                    })
+                    .and_then(|(window, pane)| Some((window.parse().ok()?, pane.parse().ok()?)))
+                    .ok_or(OpenError::Uncertain)?;
+                Ok(Some(PaneTarget {
+                    session: target,
+                    window_id,
+                    pane_id,
+                }))
+            }
             (true, b"stale\n", b"") => Err(OpenError::Unavailable),
             (false, b"", error)
                 if no_server(&String::from_utf8_lossy(error))

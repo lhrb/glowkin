@@ -36,6 +36,12 @@ struct Args {
     /// Allow reachable peers to start a fresh session in eligible Pi chats (requires pane input).
     #[arg(long)]
     enable_pi_new_session: bool,
+    /// Allow reachable peers to discover and resume saved Pi chats.
+    #[arg(long)]
+    enable_saved_chat: bool,
+    /// Limit saved chats to the canonical directory and its descendants.
+    #[arg(long, value_name = "PATH", requires = "enable_saved_chat")]
+    saved_chat_root: Option<PathBuf>,
     /// Allow reachable peers to start Pi in eligible project folders.
     #[arg(long)]
     enable_start_agent: bool,
@@ -88,6 +94,18 @@ async fn main() -> io::Result<()> {
             in eligible Pi chats."
         );
     }
+    let saved_chat_root = args
+        .saved_chat_root
+        .as_deref()
+        .map(features::workspace::SavedChats::resolve_root)
+        .transpose()
+        .map_err(|error| io::Error::other(format!("invalid --saved-chat-root: {error}")))?;
+    if args.enable_saved_chat {
+        eprintln!(
+            "WARNING: saved chats are enabled. Any reachable peer can discover eligible saved Pi \
+            chats and resume them as the tmux user."
+        );
+    }
     if args.enable_start_agent {
         eprintln!(
             "WARNING: agent launch is enabled. Any reachable peer can start Pi as the tmux user \
@@ -122,12 +140,14 @@ async fn main() -> io::Result<()> {
                 pi_commands: args.enable_pi_commands,
                 pi_history: args.enable_pi_history,
                 pi_new_session: args.enable_pi_new_session,
+                resume_saved_chat: args.enable_saved_chat,
                 start_agent: args.enable_start_agent,
                 open_project: args.enable_open_project,
                 git_changes: args.enable_git_changes,
                 close_pane: args.enable_close_pane,
             },
             args.tmux_socket,
+            saved_chat_root,
         ) => result,
     }
 }

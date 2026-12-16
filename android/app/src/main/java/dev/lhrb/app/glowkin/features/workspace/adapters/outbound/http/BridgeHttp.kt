@@ -45,6 +45,8 @@ private enum class Reply(val mediaType: String, val shape: WireShape? = null, va
     GIT_CHANGES(JsonType, WireShape.GIT_CHANGES, 2 * 1024 * 1024),
     // A folder ID can occupy six bytes per byte of decoded text when JSON-escaped.
     PROJECT_FOLDERS(JsonType, WireShape.PROJECT_FOLDERS, 16 * 1024 * 1024),
+    SAVED_CHATS(JsonType, WireShape.SAVED_CHATS, 16 * 1024 * 1024),
+    SAVED_OUTCOME(JsonType, WireShape.SAVED_OUTCOME, 16 * 1024),
     TERMINAL("text/plain", limit = 64 * 1024),
     FEED(NdjsonType),
 }
@@ -114,6 +116,18 @@ internal interface BridgeApi {
     @POST
     suspend fun startAgent(@Url url: HttpUrl, @Body body: PaneRequest): Response<Unit>
 
+    @POST @ReadReply(Reply.SAVED_CHATS)
+    @Headers("Accept: application/json", "Cache-Control: no-cache, no-store")
+    suspend fun listSavedChats(@Url url: HttpUrl, @Body body: SavedChatRequestDto): Response<SavedChatListDto>
+
+    @POST @ReadReply(Reply.SAVED_OUTCOME)
+    @Headers("Accept: application/json", "Cache-Control: no-cache, no-store")
+    suspend fun resumeSavedChat(@Url url: HttpUrl, @Body body: SavedChatRequestDto): Response<SavedChatOutcomeDto>
+
+    @POST @ReadReply(Reply.SAVED_OUTCOME)
+    @Headers("Accept: application/json", "Cache-Control: no-cache, no-store")
+    suspend fun savedChatOutcome(@Url url: HttpUrl, @Body body: SavedChatOutcomeRequest): Response<SavedChatOutcomeDto>
+
     @POST @ReadReply(Reply.PROJECT_FOLDERS)
     @Headers("Accept: application/json", "Cache-Control: no-cache, no-store")
     suspend fun listProjectFolders(@Url url: HttpUrl, @Body body: ProjectFoldersRequest): Response<ProjectFoldersDto>
@@ -175,9 +189,11 @@ private fun applyWirePolicy(chain: Interceptor.Chain): okhttp3.Response {
     }).build()
     val method = request.tag(Invocation::class.java)?.method()
     val reply = method?.getAnnotation(ReadReply::class.java)?.value
-    val exchange = if (method?.isAnnotationPresent(GitOperation::class.java) == true) {
-        chain.withReadTimeout(10, TimeUnit.SECONDS)
-    } else chain
+    val exchange = when {
+        reply == Reply.SAVED_CHATS || reply == Reply.SAVED_OUTCOME -> chain.withReadTimeout(15, TimeUnit.SECONDS)
+        method?.isAnnotationPresent(GitOperation::class.java) == true -> chain.withReadTimeout(10, TimeUnit.SECONDS)
+        else -> chain
+    }
     val response = exchange.proceed(outgoing)
     if (reply == null || response.code != 200) {
         response.body.discard()

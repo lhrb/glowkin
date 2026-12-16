@@ -10,9 +10,11 @@ internal fun invalidProtocol(): Nothing = throw WireProtocolException()
 internal enum class WireShape {
     SNAPSHOT, WORKSPACE, SESSION, PANES, PANE, FOLDER, CHAT, MESSAGES, MESSAGE, TOOL_RUNS, TOOL_RUN,
     WORK, WORK_TOOL, SUBAGENTS, SUBAGENT, DRAFT, COMMANDS, COMMAND_ITEMS, COMMAND, GIT_CHANGES, GIT_FILES, GIT_FILE,
-    HISTORY, HISTORY_NODES, HISTORY_NODE, HISTORY_NAVIGATION, MODEL_SETTINGS, MODELS, MODEL, PROJECT_FOLDERS, PROJECT_FOLDER_ITEMS, PROJECT_FOLDER, OTHER;
+    HISTORY, HISTORY_NODES, HISTORY_NODE, HISTORY_NAVIGATION, MODEL_SETTINGS, MODELS, MODEL, PROJECT_FOLDERS, PROJECT_FOLDER_ITEMS, PROJECT_FOLDER, SAVED_CHATS, SAVED_CHAT_ITEMS, SAVED_CHAT, SAVED_OUTCOME, SAVED_TARGET, OTHER;
 
     fun child(field: String): WireShape = when {
+        this == SAVED_CHATS && field == "sessions" -> SAVED_CHAT_ITEMS
+        this == SAVED_OUTCOME && field == "target" -> SAVED_TARGET
         this == PROJECT_FOLDERS && field == "folders" -> PROJECT_FOLDER_ITEMS
         this == SNAPSHOT && field == "workspace" -> WORKSPACE
         this == WORKSPACE && field == "session" -> SESSION
@@ -33,6 +35,7 @@ internal enum class WireShape {
     }
 
     fun item(): WireShape = when (this) {
+        SAVED_CHAT_ITEMS -> SAVED_CHAT
         PROJECT_FOLDER_ITEMS -> PROJECT_FOLDER
         PANES -> PANE
         MESSAGES -> MESSAGE
@@ -65,7 +68,7 @@ internal enum class WireShape {
     }
 }
 
-private val SnapshotFields = setOf("protocolVersion", "revision", "workspace", "paneInputEnabled", "startAgentEnabled", "terminalInputEnabled", "openProjectEnabled", "closePaneEnabled")
+private val SnapshotFields = setOf("protocolVersion", "revision", "workspace", "paneInputEnabled", "startAgentEnabled", "terminalInputEnabled", "openProjectEnabled", "closePaneEnabled", "resumeSavedChat")
 private val SubagentNonNullFields = setOf("task", "toolUses", "stopReason", "turnsUsed", "turnLimit", "waitingForAnswer")
 private val JsonToken = Pattern.compile(
     """\G[ \r\n\t]*(("(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*+")(?:[ \r\n\t]*(:))?|[{}\[\],]|(?:true|false|null|-?(?:0|[1-9][0-9]*+)(?:\.[0-9]++)?(?:[eE][+-]?[0-9]++)?)(?=[\],} \r\n\t]|\z))""",

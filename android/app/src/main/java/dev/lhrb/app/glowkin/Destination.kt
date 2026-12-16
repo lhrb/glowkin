@@ -15,6 +15,3 @@ internal data class PaneDetail(val windowId: String, val paneId: String) : NavKe
 
 @Serializable
 internal data class ResumeSavedChat(val inCurrentFolder: Boolean) : NavKey
-
-@Serializable
-internal data class DemoChat(val sampleId: String) : NavKey

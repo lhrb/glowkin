@@ -68,6 +68,14 @@ Update the bridge and `pi-chat` extension. `run-server.sh` enables new sessions 
 
 When Pi is idle and the shared draft is empty, tap **+ → New session**. This starts a fresh conversation in the same pane without deleting the old session. Tap **Reopen chat** to read the current session after Pi accepts the request. See the [API contract](docs/pi-new-session-api.md).
 
+## Resume a saved Pi chat
+
+Update Android, the bridge, and `pi-chat`, then restart any open Pi panes. Start the bridge with `--enable-saved-chat`; this is off by default. Only enable it on a trusted network: reachable peers can read saved-chat previews and start Pi. Make the same Pi installation and session store available to the bridge and tmux.
+
+Use **Agents → Resume saved chat** to open a verified pane or start the saved chat in a detached window. Use **Resume saved chat** inside a live chat to browse just its folder; switching in place requires pane input, idle Pi, and an empty shared draft.
+
+There is no default project root. To limit both pickers to a directory and its descendants, use `./server/run-server.sh --enable-saved-chat --saved-chat-root "$HOME/workspace"`. Missing or inaccessible folders are hidden from the list. See the [API contract](docs/pi-saved-chat-api.md).
+
 ## Browse and continue Pi conversation history
 
 Update Android, the bridge, and the `pi-chat` extension. Restart Pi with the updated extension. `run-server.sh` enables history and the pane input required to continue from a point. Use only on a trusted network: the unauthenticated bridge exposes inactive conversation branches as well as the current one.

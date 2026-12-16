@@ -81,6 +81,7 @@ internal data class SnapshotDto(
     val terminalInputEnabled: JsonElement = JsonPrimitive(false),
     val openProjectEnabled: JsonElement = JsonPrimitive(false),
     val closePaneEnabled: JsonElement = JsonPrimitive(false),
+    val resumeSavedChat: JsonElement = JsonPrimitive(false),
 ) {
     fun toDomain(): Snapshot {
         if (protocolVersion.isString || protocolVersion.content != "1") invalidProtocol()
@@ -88,6 +89,7 @@ internal data class SnapshotDto(
         return Snapshot(
             revision.requireId(), workspace?.toDomain(), startAgentEnabled.strictBoolean(),
             terminalInputEnabled.strictBoolean(), openProjectEnabled.strictBoolean(), closePaneEnabled.strictBoolean(),
+            resumeSavedChat.strictBoolean(),
         )
     }
 }

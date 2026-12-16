@@ -7,6 +7,7 @@ import { registerHistory } from "./history.ts";
 import { createModelSettings } from "./model-settings.ts";
 import { registerNewSession } from "./new-session.ts";
 import { tmuxPane } from "./pane.ts";
+import { savedSessionIdentity } from "./saved-session-socket.ts";
 import { activeEndpointGone, openEndpoint, prepareSocketDirectory } from "./socket.ts";
 
 function findSubagents(): SubagentsService | undefined {
@@ -150,7 +151,7 @@ export default function (pi: ExtensionAPI) {
         },
       });
       const close = await openEndpoint(directory, instanceId, async (request, connected, flushAcceptance) => {
-        if (request.op === "newSession") {
+        if (request.op === "newSession" || request.op === "resumeSavedSession") {
           return newSession.request(request, {
             target, instanceId, context: ctx, live: liveTarget,
             validate,
@@ -159,13 +160,15 @@ export default function (pi: ExtensionAPI) {
           }, flushAcceptance);
         }
         const modelSettings = request.op === "readModelSettings" || request.op === "setModelSettings";
-        const strictTarget = modelSettings || request.op === "listCommands" || request.op === "runCommand" ||
+        const strictTarget = modelSettings || request.op === "savedSessionIdentity" ||
+          request.op === "listCommands" || request.op === "runCommand" ||
           request.op === "listHistory" || request.op === "navigateHistory" || request.op === "send" || request.op === "stopRun";
         const rejected = { status: strictTarget || request.op === "subscribe" ? "conflict" : "unavailable" } as const;
         if (request.instanceId !== instanceId || !sameTarget(request, target) || shutdown || fromSignal) return rejected;
         const valid = await pane.validate(target, marker);
         if (strictTarget && valid === undefined) throw new Error("Cannot verify Pi pane");
         if (!valid || !connected() || !liveTarget(ctx)) return rejected;
+        if (request.op === "savedSessionIdentity") return savedSessionIdentity(ctx);
         if (request.op === "subscribe") {
           return {
             sample: () => {

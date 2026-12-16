@@ -358,7 +358,7 @@ pub(crate) async fn new_pi_session(
     pi_chat_socket::new_session(&target, instance).await
 }
 
-fn active_instance<'a>(
+pub(super) fn active_instance<'a>(
     marker: Option<&'a str>,
     expected: Option<PiInstanceId<'_>>,
 ) -> Result<PiInstanceId<'a>, PiChatError> {

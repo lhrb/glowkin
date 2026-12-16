@@ -1,5 +1,6 @@
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { nonce, sameTarget, type Reply, type Request, type Target } from "./chat.ts";
+import { matchesSavedSession } from "./saved-session-socket.ts";
 
 interface SessionGuard {
   target: Target;
@@ -30,7 +31,8 @@ export function registerNewSession(pi: Pick<ExtensionAPI, "registerCommand" | "g
   }
 
   async function request(
-    request: Extract<Request, { op: "newSession" }>, session: SessionGuard, flushAcceptance: () => Promise<boolean>,
+    request: Extract<Request, { op: "newSession" | "resumeSavedSession" }>,
+    session: SessionGuard, flushAcceptance: () => Promise<boolean>,
   ): Promise<Reply | undefined> {
     if (request.instanceId !== session.instanceId || !sameTarget(request, session.target) || !session.live(session.context)) {
       return { status: "conflict" };
@@ -42,6 +44,9 @@ export function registerNewSession(pi: Pick<ExtensionAPI, "registerCommand" | "g
       if (valid === undefined) throw new Error("Cannot verify Pi pane");
       if (!valid || !session.live(session.context)) return { status: "conflict" };
       if (!ready(session, session.context)) return { status: "blocked" };
+      if (request.op === "resumeSavedSession" && !matchesSavedSession(request, session.context.cwd)) {
+        return { status: "conflict" };
+      }
       // A collision can rename the registered command. Never send text that
       // Pi could resolve as a prompt, skill, or a different command.
       if (pi.getCommands().filter((command) => command.name === name && command.source === "extension").length !== 1) {
@@ -51,14 +56,17 @@ export function registerNewSession(pi: Pick<ExtensionAPI, "registerCommand" | "g
       const switchAfterReply = async (ctx: ExtensionCommandContext) => {
         if (!await flushAcceptance()) return;
         if (await session.validate() === true && session.live(ctx) && ready(session, ctx)) {
-          await ctx.newSession();
+          if (request.op === "newSession") await ctx.newSession();
+          // Recheck the file immediately before entering Pi. Its replacement
+          // runtime registers a fresh socket via session_start.
+          else if (matchesSavedSession(request, ctx.cwd)) await ctx.switchSession(request.sessionFile);
         }
         // Pi may have replaced the runtime. Only touch local state now.
       };
       let operation: Promise<void> | undefined;
       armed = (ctx) => (operation = switchAfterReply(ctx));
       try {
-        // Pi 1.7 normally enters this handler synchronously. If Pi defers it
+        // Pi normally enters this handler synchronously. If Pi defers it
         // (e.g. during agent_settled), the later invocation is an unarmed no-op.
         pi.sendUserMessage(`/${name}`, { expandPromptTemplates: true });
       } finally {

@@ -2,11 +2,25 @@ package dev.lhrb.app.glowkin.features.resumechat.adapters.inbound.android
 
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.tooling.preview.Preview
+import dev.lhrb.app.glowkin.features.resumechat.domain.ResumeScope
+import dev.lhrb.app.glowkin.features.resumechat.domain.SavedChat
+import dev.lhrb.app.glowkin.features.resumechat.domain.SavedChatFailure
 import dev.lhrb.app.glowkin.ui.theme.GlowkinTheme
+import java.time.Instant
 
-private val allProjects = ResumeChatUiState(ResumeScope.ALL_PROJECTS, chats = ResumeChatDemo.chats)
-private val currentFolder = ResumeChatUiState(ResumeScope.CURRENT_FOLDER,
-    chats = ResumeChatDemo.chats.filter { it.folder == ResumeScope.CURRENT_FOLDER.folder })
+private const val Folder = "/home/demo/workspace/glowkin"
+private val chats = listOf(
+    SavedChat("release", "Release checklist", "Review the Android release checklist before the next build.",
+        Folder, Instant.parse("2026-03-12T10:24:00Z")),
+    SavedChat("search", null, "Make search results easier to scan on a small screen.",
+        Folder, Instant.parse("2026-03-11T16:08:00Z")),
+    SavedChat("tests", "Garden layout tests", "Add tests for the spring planting calendar.",
+        "/home/demo/workspace/garden-planner", Instant.parse("2026-03-11T09:52:00Z")),
+    SavedChat("drafts", "Draft recovery", "Keep unsent text when the connection drops.",
+        Folder, Instant.parse("2026-03-10T14:15:00Z"), alreadyOpen = true),
+)
+private val allProjects = ResumeChatUiState(ResumeScope.ALL_PROJECTS, chats = chats)
+private val currentFolder = ResumeChatUiState(ResumeScope.CURRENT_FOLDER, folder = Folder, chats = chats.filter { it.folder == Folder })
 
 @Preview(name = "All projects · light", widthDp = 360, heightDp = 720)
 @Composable
@@ -37,17 +51,17 @@ private fun ResumeBlockedPreview() = GlowkinTheme {
 @Preview(name = "Load failure and Retry", widthDp = 360, heightDp = 720)
 @Composable
 private fun ResumeLoadErrorPreview() = GlowkinTheme {
-    ResumeChatScreen(ResumeChatUiState(ResumeScope.ALL_PROJECTS, loadFailed = true))
+    ResumeChatScreen(ResumeChatUiState(ResumeScope.ALL_PROJECTS, loadFailure = SavedChatFailure.UNAVAILABLE))
 }
 
-@Preview(name = "Open failure with retained query", widthDp = 360, heightDp = 720)
+@Preview(name = "Uncertain open with retained query", widthDp = 360, heightDp = 720)
 @Composable
 private fun ResumeOpenErrorPreview() = GlowkinTheme {
-    ResumeChatScreen(currentFolder.copy(query = "search", failedOpen = ResumeChatDemo.chats.first { it.id == "search" }))
+    ResumeChatScreen(currentFolder.copy(query = "search", recovery = ResumeRecovery.UNCERTAIN))
 }
 
 @Preview(name = "Opening", widthDp = 360, heightDp = 720)
 @Composable
 private fun ResumeOpeningPreview() = GlowkinTheme {
-    ResumeChatScreen(allProjects.copy(opening = ResumeChatDemo.chats.first()))
+    ResumeChatScreen(allProjects.copy(opening = chats.first()))
 }

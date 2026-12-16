@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { isAbsolute } from "node:path";
 import type { SubagentSnapshot, Work } from "./activity.ts";
 import type { ModelSettingsOperation, ModelSettingsSnapshot } from "./model-settings.ts";
 
@@ -26,6 +27,8 @@ export type Request = Target & { instanceId: string } & (
   | { op: "listCommands" }
   | { op: "runCommand"; commandRevision: string; name: string; arguments: string }
   | { op: "newSession" }
+  | { op: "savedSessionIdentity" }
+  | { op: "resumeSavedSession"; savedSessionId: string; sessionFile: string }
   | { op: "listHistory" }
   | { op: "navigateHistory"; revision: string; nodeId: string; summarize: boolean; operationId: string }
   | { op: "stopRun"; stopRevision: string }
@@ -72,7 +75,7 @@ export interface HistorySnapshot {
   navigation?: { id: string; state: "pending" | "succeeded" | "cancelled" | "uncertain" };
 }
 
-export type Reply = HistorySnapshot | ModelSettingsSnapshot | { status: "ok"; draftRevision: string } | { status: "ok" | "conflict" | "blocked" | "unavailable" } |
+export type Reply = { status: "ok"; savedSessionId: string; sessionFile?: string; cwd: string } | HistorySnapshot | ModelSettingsSnapshot | { status: "ok"; draftRevision: string } | { status: "ok" | "conflict" | "blocked" | "unavailable" } |
   { status: "ok"; commandRevision: string; commands: CommandInfo[] } | {
   status: "ok";
   instanceId: string;
@@ -96,6 +99,7 @@ export const SESSION_ID = /^\$[0-9]{1,10}$/;
 export const WINDOW_ID = /^@[0-9]{1,10}$/;
 export const PANE_ID = /^%[0-9]{1,10}$/;
 export const GENERATION = /^[1-9][0-9]{0,9}-[1-9][0-9]{0,19}$/;
+const SAVED_SESSION_ID = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9])?$/;
 const COMMAND_NAME = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 // Pi 1.7's built-in TUI names (including hidden ones). getCommands() does not
 // expose these, but a prompt template can otherwise reuse one of their names.
@@ -107,6 +111,14 @@ const BUILTIN_COMMANDS = new Set([
 
 function matches(value: unknown, re: RegExp): value is string {
   return typeof value === "string" && re.test(value);
+}
+
+export function supportsSavedSessionId(value: unknown): value is string {
+  return matches(value, SAVED_SESSION_ID);
+}
+
+export function supportsSessionPath(value: unknown): value is string {
+  return typeof value === "string" && isAbsolute(value) && !/[\0\p{Cs}]/u.test(value) && Buffer.byteLength(value) <= 4096;
 }
 
 export function supportsModelIdentifier(value: unknown): value is string {
@@ -143,6 +155,12 @@ export function parseRequest(line: Uint8Array): Request | undefined {
     if (value.op === "subscribe") return { ...target, op: "subscribe" };
     if (value.op === "listCommands") return { ...target, op: "listCommands" };
     if (value.op === "newSession" && Object.keys(value).length === 6) return { ...target, op: "newSession" };
+    if (value.op === "savedSessionIdentity" && Object.keys(value).length === 6) return { ...target, op: "savedSessionIdentity" };
+    // The bridge resolves the saved key to a host file before sending this internal request.
+    if (value.op === "resumeSavedSession" && Object.keys(value).length === 8 &&
+      supportsSavedSessionId(value.savedSessionId) && supportsSessionPath(value.sessionFile)) {
+      return { ...target, op: "resumeSavedSession", savedSessionId: value.savedSessionId, sessionFile: value.sessionFile };
+    }
     if (value.op === "listHistory" && Object.keys(value).length === 6) return { ...target, op: "listHistory" };
     if (value.op === "navigateHistory" && Object.keys(value).length === 10 && matches(value.revision, INSTANCE_ID) &&
       matches(value.nodeId, ENTRY_ID) && typeof value.summarize === "boolean" && matches(value.operationId, INSTANCE_ID)) {
@@ -268,7 +286,7 @@ export function createChat(instanceId: string, target: Target, pi: ChatPort) {
     };
   }
 
-  function handle(request: Exclude<Request, ModelSettingsOperation | { op: "subscribe" | "newSession" | "listHistory" | "navigateHistory" }>): Reply {
+  function handle(request: Exclude<Request, ModelSettingsOperation | { op: "subscribe" | "newSession" | "savedSessionIdentity" | "resumeSavedSession" | "listHistory" | "navigateHistory" }>): Reply {
     const command = request.op === "listCommands" || request.op === "runCommand";
     if (request.instanceId !== instanceId || !sameTarget(target, request)) {
       return { status: command || request.op === "send" || request.op === "stopRun" ? "conflict" : "unavailable" };

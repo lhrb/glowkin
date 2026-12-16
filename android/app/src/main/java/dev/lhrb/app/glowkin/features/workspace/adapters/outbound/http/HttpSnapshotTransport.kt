@@ -5,6 +5,7 @@ import dev.lhrb.app.glowkin.features.connection.domain.ConnectionError
 import dev.lhrb.app.glowkin.features.connection.domain.ConnectionFailure
 import dev.lhrb.app.glowkin.features.connection.domain.Endpoint
 import dev.lhrb.app.glowkin.features.openproject.domain.ProjectFolder
+import dev.lhrb.app.glowkin.features.resumechat.domain.*
 import dev.lhrb.app.glowkin.features.workspace.domain.*
 import dev.lhrb.app.glowkin.features.workspace.domain.ports.SnapshotTransportPort
 import java.io.IOException
@@ -286,6 +287,37 @@ internal class HttpSnapshotTransport @Inject constructor(private val http: Bridg
             else -> ChangeOutcome.UNCERTAIN
         }
 
+    fun listSavedChats(request: SavedChatRequest): SavedChatList = try {
+        val response = runBlocking {
+            api.listSavedChats(request.bridge.endpoint.workspaceUrl("list-saved-pi-sessions"), request.toDto()).discardError()
+        }
+        if (response.code() == 200) response.body()?.toDomain() ?: invalidProtocol()
+        else SavedChatList.Failed(savedChatFailure(response.code()) ?: SavedChatFailure.UNAVAILABLE)
+    } catch (_: IOException) {
+        SavedChatList.Failed(SavedChatFailure.UNAVAILABLE)
+    } catch (_: SerializationException) {
+        SavedChatList.Failed(SavedChatFailure.UNAVAILABLE)
+    }
+
+    fun resumeSavedChat(request: SavedChatRequest, key: String, operationId: String): SavedChatOutcome =
+        savedChatOutcome(request.bridge) {
+            api.resumeSavedChat(request.bridge.endpoint.workspaceUrl("resume-saved-pi-session"), request.toDto(key, operationId))
+        }
+
+    fun checkSavedChat(bridge: SavedChatBridge, operationId: String): SavedChatOutcome = savedChatOutcome(bridge) {
+        api.savedChatOutcome(bridge.endpoint.workspaceUrl("saved-pi-session-outcome"), SavedChatOutcomeRequest(operationId, bridge.revision))
+    }
+
+    private fun savedChatOutcome(bridge: SavedChatBridge, call: suspend () -> Response<SavedChatOutcomeDto>): SavedChatOutcome = try {
+        val response = runBlocking { call().discardError() }
+        if (response.code() == 200) response.body()?.toDomain(bridge) ?: invalidProtocol()
+        else savedChatFailure(response.code())?.let(SavedChatOutcome::Rejected) ?: SavedChatOutcome.Uncertain
+    } catch (_: IOException) {
+        SavedChatOutcome.Uncertain
+    } catch (_: SerializationException) {
+        SavedChatOutcome.Uncertain
+    }
+
     suspend fun listProjectFolders(endpoint: Endpoint, folderId: String): List<ProjectFolder> {
         if (!folderId.isProjectFolderId()) invalidProtocol()
         val response = api.listProjectFolders(endpoint.workspaceUrl("list-project-folders"), ProjectFoldersRequest(folderId))
@@ -381,5 +413,14 @@ private fun historyFailure(code: Int?) = when (code) {
     404 -> PiHistoryNotice.UNSUPPORTED
     409 -> PiHistoryNotice.CONFLICT
     410 -> PiHistoryNotice.EXITED
+    else -> null
+}
+
+private fun savedChatFailure(code: Int): SavedChatFailure? = when (code) {
+    400 -> SavedChatFailure.INVALID
+    403 -> SavedChatFailure.DISABLED
+    404 -> SavedChatFailure.UNSUPPORTED
+    409 -> SavedChatFailure.CONFLICT
+    410 -> SavedChatFailure.GONE
     else -> null
 }

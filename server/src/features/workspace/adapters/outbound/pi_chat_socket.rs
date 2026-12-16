@@ -93,6 +93,13 @@ enum Operation<'a> {
     },
     #[serde(rename = "newSession")]
     NewSession,
+    #[serde(rename = "savedSessionIdentity")]
+    SavedSessionIdentity,
+    #[serde(rename = "resumeSavedSession")]
+    ResumeSavedSession {
+        saved_session_id: &'a str,
+        session_file: &'a str,
+    },
     #[serde(rename = "stopRun")]
     StopRun {
         stop_revision: &'a str,
@@ -993,6 +1000,69 @@ pub(super) async fn new_session(
     exchange::<HandoffReply>(target, instance, Operation::NewSession)
         .await?
         .into_result()
+}
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "status",
+    rename_all = "lowercase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+enum SavedIdentityReply {
+    Ok {
+        saved_session_id: String,
+        session_file: Option<PathBuf>,
+        cwd: PathBuf,
+    },
+    Conflict {},
+    Blocked {},
+    Unavailable {},
+}
+
+pub(super) struct SavedIdentity {
+    pub id: String,
+    pub file: Option<PathBuf>,
+    pub cwd: PathBuf,
+}
+
+pub(super) async fn saved_session_identity(
+    target: &PaneTarget,
+    instance: PiInstanceId<'_>,
+) -> Result<SavedIdentity, PiChatError> {
+    match exchange(target, instance, Operation::SavedSessionIdentity).await? {
+        SavedIdentityReply::Ok {
+            saved_session_id,
+            session_file,
+            cwd,
+        } => Ok(SavedIdentity {
+            id: saved_session_id,
+            file: session_file,
+            cwd,
+        }),
+        SavedIdentityReply::Conflict {} | SavedIdentityReply::Blocked {} => {
+            Err(PiChatError::Conflict)
+        }
+        SavedIdentityReply::Unavailable {} => Err(PiChatError::Unsupported),
+    }
+}
+
+pub(super) async fn resume_saved_session(
+    target: &PaneTarget,
+    instance: PiInstanceId<'_>,
+    saved_session_id: &str,
+    session_file: &str,
+) -> Result<(), PiChatError> {
+    exchange::<HandoffReply>(
+        target,
+        instance,
+        Operation::ResumeSavedSession {
+            saved_session_id,
+            session_file,
+        },
+    )
+    .await?
+    .into_result()
 }
 
 pub(super) async fn stop_run(

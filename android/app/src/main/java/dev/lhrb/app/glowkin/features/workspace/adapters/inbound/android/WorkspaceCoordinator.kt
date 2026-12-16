@@ -9,6 +9,7 @@ import dev.lhrb.app.glowkin.features.connection.domain.Endpoint
 import dev.lhrb.app.glowkin.features.openproject.domain.ProjectBridge
 import dev.lhrb.app.glowkin.features.openproject.domain.ProjectFolder
 import dev.lhrb.app.glowkin.features.openproject.domain.ProjectLaunch
+import dev.lhrb.app.glowkin.features.resumechat.domain.*
 import dev.lhrb.app.glowkin.features.workspace.adapters.inbound.android.agents.AgentListActions
 import dev.lhrb.app.glowkin.features.workspace.adapters.inbound.android.agents.AgentListResult
 import dev.lhrb.app.glowkin.features.workspace.adapters.inbound.android.changes.ChangesActions
@@ -190,6 +191,8 @@ internal data class WorkspacePresentation(
 internal data class WorkspaceNavigation(
     val pane: PaneNavigation? = null,
     val projectBridge: ProjectBridge? = null,
+    val savedChats: SavedChatBridge? = null,
+    val savedChatsInFolder: SavedChatRequest? = null,
 )
 
 internal data class PaneNavigation(
@@ -234,7 +237,7 @@ internal class WorkspaceCoordinator(
     private val runtime: BridgeRuntime,
     private val retryBridge: () -> Unit,
     private val reportBridge: (WorkspaceState, String?, busy: Boolean, paneBound: Boolean) -> Unit,
-) : AgentListActions, ChatActions, TerminalActions, HistoryActions, ChangesActions, BridgeRuntime.WorkspaceUpdates {
+) : AgentListActions, ChatActions, TerminalActions, HistoryActions, ChangesActions, SavedChatPort, BridgeRuntime.WorkspaceUpdates {
     private val _presentation = MutableStateFlow(WorkspacePresentation())
     override val presentation: StateFlow<WorkspacePresentation> = _presentation.asStateFlow()
     private val _navigation = MutableStateFlow(WorkspaceNavigation())
@@ -398,6 +401,96 @@ internal class WorkspaceCoordinator(
         }
     }
 
+    private fun savedChatSource(state: WorkspaceState): PiWorkspaceTarget? =
+        preview.liveWorkspaceTarget(state)?.takeIf {
+            preview.chat?.snapshot?.inputEnabled == true
+        }
+
+    private fun matchesSavedChatRequest(request: SavedChatRequest, state: WorkspaceState): Boolean =
+        SavedChatBridge.from(state) == request.bridge &&
+            (request.source?.let { it == savedChatSource(state) } ?: (selection == null))
+
+    override suspend fun listSavedChats(request: SavedChatRequest): SavedChatList = savedChatWork(
+        unavailable = SavedChatList.Failed(SavedChatFailure.UNAVAILABLE),
+    ) { state ->
+        if (matchesSavedChatRequest(request, state)) transport.listSavedChats(request)
+        else SavedChatList.Failed(SavedChatFailure.CONFLICT)
+    }
+
+    override suspend fun resumeSavedChat(request: SavedChatRequest, key: String, operationId: String): SavedChatOutcome {
+        val blocked = SavedChatOutcome.Rejected(SavedChatFailure.BLOCKED)
+        val state = runtime.workspaceBridge?.state ?: return blocked
+        if (inputBusy || !matchesSavedChatRequest(request, state)) return blocked
+        val chosen = selection
+        // The worker rechecks the exact empty draft basis immediately before submitting.
+        val draft = if (request.source != null) preview.historyDraft(state, busy = false) ?: return blocked else null
+        if (preview.settingModel || chosen?.let { stopRequests.view(it, state, preview.chat, locked = false).pending } == true) return blocked
+        return savedChatWork(unavailable = blocked, mutating = true) { latest ->
+            if (!matchesSavedChatRequest(request, latest) || selection !== chosen ||
+                (chosen != null && chosen.newSessionDraft(latest, preview.draft) != draft)) blocked
+            else transport.resumeSavedChat(request, key, operationId)
+        }
+    }
+
+    override suspend fun checkSavedChat(bridge: SavedChatBridge, operationId: String): SavedChatOutcome = savedChatWork(
+        unavailable = SavedChatOutcome.Rejected(SavedChatFailure.UNAVAILABLE),
+    ) { state ->
+        if (SavedChatBridge.from(state) != bridge) SavedChatOutcome.Rejected(SavedChatFailure.UNAVAILABLE)
+        else transport.checkSavedChat(bridge, operationId)
+    }
+
+    private suspend fun <T> savedChatWork(
+        unavailable: T,
+        mutating: Boolean = false,
+        action: (WorkspaceState) -> T,
+    ): T = suspendCancellableCoroutine { result ->
+        val connection = runtime.workspaceBridge
+        if (connection == null || !runtime.foreground || !runtime.wanted || inputBusy) {
+            result.resume(unavailable)
+            return@suspendCancellableCoroutine
+        }
+        val token = runtime.epoch
+        if (mutating) {
+            runtime.beginMutation()
+            display(connection.state)
+        }
+        runtime.worker.execute {
+            var outcome = unavailable
+            try {
+                runtime.readWhenIdle {
+                    if (token == runtime.epoch && result.isActive) outcome = action(connection.state)
+                }
+                // A verified pane can be new to the inventory. Reconcile before attempting attachment.
+                if (outcome is SavedChatOutcome.Verified) runtime.refresh(token)
+            } finally {
+                runtime.main.post {
+                    if (mutating) {
+                        runtime.endMutation()
+                        if (runtime.foreground) display(connection.state)
+                    }
+                    if (result.isActive) result.resume(outcome)
+                }
+            }
+        }
+    }
+
+    fun openVerifiedSavedChat(request: SavedChatRequest, target: PiWorkspaceTarget): Boolean {
+        val current = runtime.workspaceBridge?.state ?: return false
+        if (!runtime.foreground || !runtime.wanted || inputBusy || !request.bridge.canAttach(target, current)) return false
+        val chosen = selection
+        val source = request.source
+        if (source == null) {
+            if (chosen != null) return false
+        } else {
+            if (chosen == null || chosen.endpoint != source.endpoint || chosen.target != source.pane ||
+                chosen.revision != source.bridgeRevision || !chosen.sync.view.editorText.isNullOrEmpty() ||
+                chosen.sync.view.pending != null || !preview.commands?.view?.text.isNullOrEmpty()) return false
+        }
+        // Never reuse the source composer or draft sync, even if Pi reports the same instance.
+        return openPane(current, PaneSelection(target.endpoint, target.pane, target.bridgeRevision,
+            route = PiPaneRoute.Chat(instanceId = target.instanceId)), resetComposer = true)
+    }
+
     override fun selectPane(shown: WorkspaceState, target: PaneTarget): Boolean {
         if (newSessionRequest != null) return false
         val current = runtime.workspaceBridge?.state ?: return false
@@ -405,18 +498,18 @@ internal class WorkspaceCoordinator(
         return openPane(shown, chosen)
     }
 
-    private fun openPane(shown: WorkspaceState, chosen: PaneSelection): Boolean {
+    private fun openPane(shown: WorkspaceState, chosen: PaneSelection, resetComposer: Boolean = false): Boolean {
         val current = runtime.workspaceBridge?.state ?: return false
         if (!runtime.foreground || !runtime.wanted || !chosen.matches(shown) || !chosen.matches(current)) return false
         val token = runtime.epoch
         preview.commands?.invalidateRoute()
         stopDraftFeed()
-        if (chosen.reopenRead) {
-            // Reopen may find the same instance. Do not retain its phone composer or Send feedback.
+        if (resetComposer || chosen.reopenRead) {
+            // A replacement may find the same instance. Do not retain its phone composer or Send feedback.
             fun isSamePane(it: PiConversation) = it.endpoint == chosen.endpoint && it.target == chosen.target
             if (commandInput?.first?.let(::isSamePane) == true) commandInput = null
             if (seenSend?.conversation?.let(::isSamePane) == true) seenSend = null
-            chosen.sessionChange.reopenStatus = PiChatReopen.READING
+            if (chosen.reopenRead) chosen.sessionChange.reopenStatus = PiChatReopen.READING
         }
         gitChanges = null
         history = null
@@ -1346,6 +1439,10 @@ internal class WorkspaceCoordinator(
                     pane.terminal != null, next.pane.liveWorkspaceTarget(state))
             },
             projectBridge = if (runtime.wanted) projectPickerBridge(state) else null,
+            savedChats = SavedChatBridge.from(state).takeIf { runtime.wanted },
+            savedChatsInFolder = SavedChatBridge.from(state)?.takeIf { runtime.wanted }?.let { bridge ->
+                savedChatSource(state)?.let { SavedChatRequest(bridge, it) }
+            },
         )
         reportBridge(state, error, inputBusy, pane.selection != null)
         _agentListResult.value = AgentListResult(state, error, next.busy)

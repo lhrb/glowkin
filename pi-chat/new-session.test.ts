@@ -1,5 +1,5 @@
 import { strict as assert } from "node:assert";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,6 +7,7 @@ import { test } from "node:test";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { createChat, parseRequest, type ChatPort } from "./chat.ts";
 import { registerNewSession } from "./new-session.ts";
+import { savedSessionIdentity } from "./saved-session-socket.ts";
 import { openEndpoint } from "./socket.ts";
 
 const target = { sessionId: "$1", generation: "123-456", windowId: "@2", paneId: "%3" };
@@ -30,14 +31,21 @@ function fixture() {
     draft: "" as string | null, idle: true, queued: false, custom: false, uiBlocked: false, live: true,
     validate: async (): Promise<boolean | undefined> => true,
     onSwitch: async () => ({ cancelled: true }), defer: false, historyPending: false,
+    cwd: tmpdir(),
   };
+  const resumed: string[] = [];
   const ctx = {
+    get cwd() { return state.cwd; },
     isIdle: () => state.idle,
     hasPendingMessages: () => state.queued,
     ui: { getEditorComponent: () => state.custom ? () => {} : undefined, getEditorText: () => state.draft },
     newSession: async (...args: unknown[]) => {
       assert.deepEqual(args, []);
       switches++;
+      return state.onSwitch();
+    },
+    switchSession: async (path: string) => {
+      resumed.push(path);
       return state.onSwitch();
     },
   } as unknown as ExtensionCommandContext;
@@ -65,7 +73,7 @@ function fixture() {
     validate: () => state.validate(), mutationBlocked: () => state.historyPending,
   };
   return {
-    state, catalog, name, session, guard,
+    state, catalog, name, session, guard, resumed,
     calls: () => calls, switches: () => switches, invoke: () => handler("", ctx),
     run: (flush: () => Promise<boolean>, change?: Partial<typeof request>) =>
       session.request({ ...request, ...change }, guard, flush),
@@ -226,6 +234,114 @@ test("local socket flushes acceptance before Pi shutdown and never switches on a
     assert.equal(await exchange(), '{"status":"ok"}\n');
     await completed.promise;
     assert.equal(f.switches(), 1);
+  } finally {
+    close?.();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("saved-session socket requests require exact fields and an absolute host file", () => {
+  const identity = { ...request, op: "savedSessionIdentity" };
+  const resume = { ...request, op: "resumeSavedSession", savedSessionId: "saved-1", sessionFile: "/host/session.jsonl" };
+  assert.deepEqual(parse(identity), identity);
+  assert.deepEqual(parse(resume), resume);
+  assert.equal(parse({ ...identity, cwd: "/host" }), undefined);
+  for (const change of [
+    { savedSessionId: undefined }, { savedSessionId: "../saved" }, { sessionFile: "session.jsonl" },
+    { sessionFile: "/host/\0session.jsonl" }, { sessionFile: "file:///host/session.jsonl" }, { cwd: "/host" },
+  ]) assert.equal(parse({ ...resume, ...change }), undefined);
+});
+
+test("saved identity uses Pi's active cwd, not the file header", () => {
+  const ctx = {
+    cwd: "/active",
+    sessionManager: {
+      getSessionId: () => "saved-1",
+      getSessionFile: () => "/storage/chat.jsonl",
+      getHeader: () => ({ cwd: "/old" }),
+    },
+  } as unknown as ExtensionCommandContext;
+  assert.deepEqual(savedSessionIdentity(ctx), {
+    status: "ok", cwd: "/active", savedSessionId: "saved-1", sessionFile: "/storage/chat.jsonl",
+  });
+});
+
+test("resume rejects stale, busy, queued, drafted and mismatched requests; acceptance does not promise a switch", { timeout: 3500 }, async () => {
+  const f = fixture();
+  const directory = await mkdtemp(join(tmpdir(), "glowkin-resume-"));
+  const sessionFile = join(directory, "saved.jsonl");
+  const resume = { ...request, op: "resumeSavedSession" as const, savedSessionId: "saved-1", sessionFile };
+  const path = join(directory, `${instanceId}.sock`);
+  let close: (() => void) | undefined;
+  let completed = Promise.withResolvers<void>();
+  let checks = 0;
+  function header(id: string, cwd: string) {
+    return writeFile(sessionFile, `${JSON.stringify({ type: "session", version: 3, id, cwd })}\n`);
+  }
+  async function exchange(change?: Partial<typeof resume>) {
+    completed = Promise.withResolvers<void>();
+    const reply = await new Promise<string>((resolve, reject) => {
+      const client = createConnection(path, () => { client.end(`${JSON.stringify({ ...resume, ...change })}\n`); });
+      let reply = "";
+      client.on("data", (chunk) => { reply += chunk; });
+      client.on("error", reject);
+      client.on("end", () => resolve(reply));
+    });
+    await completed.promise;
+    return JSON.parse(reply).status;
+  }
+  try {
+    f.state.cwd = directory;
+    await header(resume.savedSessionId, directory);
+    close = await openEndpoint(directory, instanceId, async (value, _connected, flush) => {
+      if (value.op !== "resumeSavedSession") return { status: "unavailable" };
+      try {
+        return await f.session.request(value, f.guard, flush);
+      } finally {
+        completed.resolve();
+      }
+    });
+    assert.ok(close);
+    assert.equal(await exchange({ instanceId: "b".repeat(32) }), "conflict");
+    const initial = { ...f.state };
+    for (const blocker of blockers) {
+      Object.assign(f.state, initial, blocker);
+      assert.equal(await exchange(), "blocked");
+      assert.deepEqual(f.state, { ...initial, ...blocker });
+    }
+    Object.assign(f.state, initial);
+    assert.equal(await exchange({ savedSessionId: "another" }), "conflict");
+    assert.equal(await exchange({ sessionFile: join(directory, "missing.jsonl") }), "conflict");
+    await header(resume.savedSessionId, tmpdir());
+    assert.equal(await exchange(), "conflict");
+    await header(resume.savedSessionId, directory);
+    assert.equal(f.calls(), 0);
+
+    f.state.validate = async () => {
+      if (++checks === 2) f.state.draft = "typed after admission";
+      return true;
+    };
+    assert.equal(await exchange(), "ok");
+    assert.deepEqual(f.resumed, []);
+    assert.equal(f.state.draft, "typed after admission");
+
+    checks = 0;
+    f.state.draft = "";
+    f.state.validate = async () => {
+      if (++checks === 2) await header("replaced", directory);
+      return true;
+    };
+    assert.equal(await exchange(), "ok");
+    assert.deepEqual(f.resumed, []);
+
+    const alias = join(directory, "cwd-alias");
+    await symlink(directory, alias);
+    await header(resume.savedSessionId, alias);
+    f.state.validate = async () => true;
+    assert.equal(await exchange(), "ok"); // Pi can cancel; don't retry.
+    assert.deepEqual(f.resumed, [sessionFile]);
+    assert.equal(f.switches(), 0);
+    assert.ok(!f.session.isPending());
   } finally {
     close?.();
     await rm(directory, { recursive: true, force: true });

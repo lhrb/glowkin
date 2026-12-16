@@ -1,4 +1,4 @@
-use std::{convert::Infallible, io, sync::Arc, time::Duration};
+use std::{convert::Infallible, io, path::PathBuf, sync::Arc, time::Duration};
 
 use axum::{
     Extension, Json, Router,
@@ -27,12 +27,16 @@ use crate::features::workspace::{
     InputError, LiteralText, OpenError, PaneActivity, PaneInput, PaneInputCommand, PaneKey,
     PaneMode, PaneTarget, PiChatError, PiCommandInvocation, PiHistory, PiHistoryNavigation,
     PiHistoryReader, PiHistoryState, PiInstanceId, PiModelChange, PiModelUpdate, ProjectFolderId,
-    ProjectFolders, ReadError, StopRevision, Target, Tmux, UnreadToken, Workspace,
+    ProjectFolders, ReadError, SavedChats, StopRevision, Target, Tmux, UnreadToken, Workspace,
     commit_git_changes as commit_workspace_git_changes, edit_pi_draft, list_pi_commands,
     navigate_pi_history, new_pi_session, pi_model_settings,
     read_git_changes as read_workspace_git_changes, read_pi_chat, run_pi_command, send_pi_draft,
     stop_pi_run, stream_pi_draft,
 };
+
+#[path = "saved_chat.rs"]
+mod saved_chat;
+use saved_chat::{LIST_SAVED_CHAT_PATH, RESUME_SAVED_CHAT_PATH, SAVED_CHAT_OUTCOME_PATH};
 
 const SNAPSHOT_PATH: &str = "/v1/connection/snapshot";
 const START_AGENT_PATH: &str = "/v1/workspace/start-agent";
@@ -79,10 +83,16 @@ pub(super) struct BridgeState {
     draft_slots: Arc<Semaphore>,
     projects: ProjectFolders,
     git_slot: Option<Arc<Semaphore>>,
+    saved_chats: Option<Arc<SavedChats>>,
 }
 
 impl BridgeState {
-    pub(super) fn new(snapshot: Snapshot, tmux: Tmux, capabilities: Capabilities) -> Self {
+    pub(super) fn new(
+        snapshot: Snapshot,
+        tmux: Tmux,
+        capabilities: Capabilities,
+        saved_chat_root: Option<PathBuf>,
+    ) -> Self {
         let git_slot = capabilities
             .git_changes
             .then(|| Arc::new(Semaphore::new(1)));
@@ -90,6 +100,9 @@ impl BridgeState {
         Self {
             snapshot,
             pi_history: PiHistoryReader::new(Arc::clone(&tmux)),
+            saved_chats: capabilities
+                .resume_saved_chat
+                .then(|| Arc::new(SavedChats::new(Arc::clone(&tmux), saved_chat_root))),
             tmux,
             capabilities,
             draft_slots: Arc::new(Semaphore::new(8)),
@@ -126,6 +139,9 @@ fn router(state: BridgeState) -> Router {
         .route(READ_PI_MODEL_SETTINGS_PATH, post(read_model_settings))
         .route(SET_PI_MODEL_SETTINGS_PATH, post(set_model_settings))
         .route(NEW_PI_SESSION_PATH, post(new_session))
+        .route(LIST_SAVED_CHAT_PATH, post(saved_chat::list))
+        .route(RESUME_SAVED_CHAT_PATH, post(saved_chat::resume))
+        .route(SAVED_CHAT_OUTCOME_PATH, post(saved_chat::outcome))
         .route(READ_GIT_CHANGES_PATH, post(read_git_changes))
         .route(COMMIT_GIT_CHANGES_PATH, post(commit_git_changes))
         .with_state(Arc::new(state))
@@ -183,6 +199,9 @@ async fn wire_contract(request: Request, next: Next) -> Response {
             | READ_PI_MODEL_SETTINGS_PATH
             | SET_PI_MODEL_SETTINGS_PATH
             | NEW_PI_SESSION_PATH
+            | LIST_SAVED_CHAT_PATH
+            | RESUME_SAVED_CHAT_PATH
+            | SAVED_CHAT_OUTCOME_PATH
             | READ_GIT_CHANGES_PATH
             | COMMIT_GIT_CHANGES_PATH
     );
@@ -445,6 +464,13 @@ fn encode_snapshot(
                 encoded = sent.to_string();
             }
         }
+    }
+    const SAVED_CHAT_FIELD: &str = ",\"resumeSavedChat\":true}";
+    if capabilities.resume_saved_chat
+        && encoded.len() - 1 + SAVED_CHAT_FIELD.len() <= SNAPSHOT_BODY_LIMIT
+    {
+        encoded.pop();
+        encoded.push_str(SAVED_CHAT_FIELD);
     }
     encoded
 }
@@ -1573,6 +1599,7 @@ mod tests {
                     pi_new_session: enable_pi_new_session,
                     ..Capabilities::default()
                 },
+                None,
             )))
     }
 
@@ -1743,6 +1770,7 @@ mod tests {
                     close_pane,
                     ..Capabilities::default()
                 },
+                None,
             ));
             let request = command_post(CLOSE_PANE_PATH, body, "application/json");
             assert_eq!(app.call(request).await.unwrap().status(), expected);
@@ -1766,6 +1794,7 @@ mod tests {
                     terminal_input,
                     ..Capabilities::default()
                 },
+                None,
             ));
             // Invalid target never reaches tmux, even with the route enabled.
             let request = command_post(
@@ -1789,6 +1818,7 @@ mod tests {
                     git_changes: enabled,
                     ..Capabilities::default()
                 },
+                None,
             ))
         };
         for path in [READ_GIT_CHANGES_PATH, COMMIT_GIT_CHANGES_PATH] {
@@ -1903,6 +1933,7 @@ mod tests {
                 git_changes: true,
                 ..Capabilities::default()
             },
+            None,
         ));
         let review_body = json!({
             "sessionId": ids[0], "generation": ids[1], "windowId": ids[2], "paneId": ids[3],

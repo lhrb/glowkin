@@ -11,6 +11,7 @@ data class Snapshot(
     val terminalInputEnabled: Boolean = false,
     val openProjectEnabled: Boolean = false,
     val closePaneEnabled: Boolean = false,
+    val resumeSavedChat: Boolean = false,
 )
 
 sealed interface Workspace {

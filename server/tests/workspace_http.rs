@@ -39,6 +39,300 @@ const ENABLE_PANE_INPUT: &str = "--enable-pane-input";
 const ENABLE_TERMINAL_INPUT: &str = "--enable-terminal-input";
 const TIMEOUT: Duration = Duration::from_secs(5);
 
+const LIST_SAVED: &str = "/v1/workspace/list-saved-pi-sessions";
+const RESUME_SAVED: &str = "/v1/workspace/resume-saved-pi-session";
+const OUTCOME_SAVED: &str = "/v1/workspace/saved-pi-session-outcome";
+
+fn start_saved_bridge(tmux: &Tmux, rows: &Value, options: &[&str]) -> Bridge {
+    fs::write(tmux.dir.join("saved.json"), rows.to_string()).unwrap();
+    let write_program = |name, script| {
+        let path = tmux.dir.join(name);
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    write_program("node", "#!/bin/sh\nexec /bin/cat saved.json\n");
+    write_program(
+        "pi",
+        "#!/bin/sh\nprintf '%s\\0' \"$PWD\" \"$@\" >> \"${0%/*}/saved-launch\"\nexec /bin/sleep 300\n",
+    );
+    let path = std::env::join_paths(
+        std::iter::once(tmux.dir.clone())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let mut command = tmux.command(env!("CARGO_BIN_EXE_glowkin-bridge"));
+    command
+        .args(options)
+        .arg("--tmux-socket")
+        .arg(&tmux.socket)
+        .env("PATH", path)
+        .env_remove("XDG_DATA_HOME");
+    Bridge::start_command(command)
+}
+
+fn saved_row(id: &str, file: &std::path::Path, cwd: &std::path::Path) -> Value {
+    json!({"id":id,"file":file,"cwd":cwd,"name":id,"preview":"hi","lastActivity":"2026-01-03T11:15:00.000Z"})
+}
+
+fn saved_json(bridge: &Bridge, route: &str, request: &Value) -> Value {
+    let (status, headers, body) = bridge.post_json(route, request);
+    assert_eq!(status, 200, "{route} {request} {body}");
+    assert!(headers.contains("cache-control: no-store\r\n"));
+    serde_json::from_str(&body).unwrap()
+}
+
+fn saved_identity(id: &str, file: &std::path::Path, cwd: &std::path::Path) -> Value {
+    json!({"status":"ok","savedSessionId":id,"sessionFile":file,"cwd":cwd})
+}
+
+fn set_saved_marker(tmux: &Tmux, pane: &str, instance: &str) {
+    tmux.run(&[
+        "set-option",
+        "-pt",
+        pane,
+        "@glowkin-chat",
+        &format!("active:{instance}"),
+    ]);
+}
+
+#[test]
+fn saved_chat_agents_list_scope_and_guard_the_exact_launched_pane() {
+    let tmux = Tmux::new();
+    let anchor = tmux.start_named_pane("anchor", &["new-session", "-ds", "work", "/bin/sleep 300"]);
+    let root = tmux.dir.join("root");
+    let cwd = root.join("weird #{pane_id},' π");
+    let missing = root.join("missing");
+    fs::create_dir_all(&cwd).unwrap();
+    fs::create_dir(&missing).unwrap();
+    std::os::unix::fs::symlink(&tmux.dir, root.join("escape")).unwrap();
+    let file = tmux.dir.join("saved #{pane_id},' π.jsonl");
+    fs::write(&file, "{}").unwrap();
+    let rows = json!([
+        saved_row("eligible", &file, &cwd),
+        saved_row("missing", &file, &missing),
+        saved_row("outside", &file, &root.join("escape")),
+    ]);
+    let disabled = Bridge::start(&tmux);
+    assert!(disabled.snapshot().get("resumeSavedChat").is_none());
+    for route in [LIST_SAVED, RESUME_SAVED, OUTCOME_SAVED] {
+        assert_eq!(disabled.post_json(route, &json!({})).0, 403);
+    }
+    let bridge = start_saved_bridge(
+        &tmux,
+        &rows,
+        &[
+            "--enable-saved-chat",
+            "--saved-chat-root",
+            root.to_str().unwrap(),
+        ],
+    );
+    let snapshot = bridge.snapshot();
+    assert_eq!(snapshot["resumeSavedChat"], true);
+    assert_eq!(snapshot["paneInputEnabled"], false);
+    assert_eq!(snapshot["startAgentEnabled"], false);
+    let revision = &snapshot["revision"];
+    let list = json!({"scope":"allProjects","bridgeRevision":revision});
+    let rows = saved_json(&bridge, LIST_SAVED, &list);
+    assert!(rows.get("folder").is_none());
+    assert_eq!(rows["sessions"].as_array().unwrap().len(), 2);
+    let entry = &rows["sessions"][0];
+    assert_eq!(entry["cwd"], json!(cwd));
+    assert_eq!(entry["liveStatus"], "unknown");
+    assert!(entry.get("file").is_none());
+    let missing_key = rows["sessions"][1]["key"].clone();
+    fs::remove_dir(&missing).unwrap();
+    let op_id = "a".repeat(32);
+    let outcome = json!({"operationId":op_id,"bridgeRevision":revision});
+    assert_eq!(bridge.post_json(OUTCOME_SAVED, &outcome).0, 404);
+    let mut resume = list.clone();
+    resume["operationId"] = json!(op_id);
+    resume["key"] = missing_key;
+    assert_eq!(bridge.post_json(RESUME_SAVED, &resume).0, 410);
+    resume["key"] = json!("0".repeat(64));
+    assert_eq!(bridge.post_json(RESUME_SAVED, &resume).0, 404);
+    resume["key"] = entry["key"].clone();
+    let mut stale = resume.clone();
+    stale["bridgeRevision"] = disabled.snapshot()["revision"].clone();
+    assert_eq!(bridge.post_json(RESUME_SAVED, &stale).0, 409);
+
+    // Unknown active registrations cannot be taken as evidence no chat is open.
+    let unknown = uuid::Uuid::new_v4().simple().to_string();
+    set_saved_marker(&tmux, &anchor, &unknown);
+    let mut other = resume.clone();
+    other["operationId"] = json!("e".repeat(32));
+    assert_eq!(bridge.post_json(RESUME_SAVED, &other).0, 503);
+    assert_eq!(tmux.windows().len(), 1);
+    tmux.run(&["set-option", "-pu", "-t", &anchor, "@glowkin-chat"]);
+
+    assert_eq!(
+        saved_json(&bridge, RESUME_SAVED, &resume)["state"],
+        "pending"
+    );
+    assert_eq!(
+        saved_json(&bridge, RESUME_SAVED, &resume)["state"],
+        "pending"
+    );
+    other["operationId"] = json!("b".repeat(32));
+    assert_eq!(bridge.post_json(RESUME_SAVED, &other).0, 409);
+    let launched = tmux.run(&["list-panes", "-s", "-F", "#{pane_id}"]);
+    let launched = launched.lines().find(|pane| *pane != anchor).unwrap();
+    let mut expected = cwd.as_os_str().as_bytes().to_vec();
+    expected.extend_from_slice(b"\0--session\0");
+    expected.extend_from_slice(file.as_os_str().as_bytes());
+    expected.push(0);
+    tmux.assert_reader_bytes("saved-launch", &expected);
+
+    let instance = uuid::Uuid::new_v4().simple().to_string();
+    let socket = PiSocket::bind(&instance);
+    set_saved_marker(&tmux, launched, &instance);
+    let poll = |reply: Value| {
+        thread::scope(|scope| {
+            let request = scope.spawn(|| socket.reply_once(Some(reply)));
+            let result = saved_json(&bridge, OUTCOME_SAVED, &outcome);
+            let request = request.join().unwrap();
+            assert_eq!(request["op"], "savedSessionIdentity");
+            assert_eq!(request["paneId"], launched);
+            result
+        })
+    };
+    assert_eq!(
+        poll(saved_identity("wrong", &file, &cwd))["state"],
+        "pending"
+    );
+    let wrong_file = tmux.dir.join("wrong.jsonl");
+    fs::write(&wrong_file, "{}").unwrap();
+    assert_eq!(
+        poll(saved_identity("eligible", &wrong_file, &cwd))["state"],
+        "pending"
+    );
+    assert_eq!(
+        poll(saved_identity("eligible", &file, &root))["state"],
+        "pending"
+    );
+    let verified = poll(saved_identity("eligible", &file, &cwd));
+    assert_eq!(verified["state"], "verified");
+    assert_eq!(verified["target"]["paneId"], launched);
+    assert_eq!(verified["target"]["instanceId"], instance);
+    assert_eq!(verified["target"]["bridgeRevision"], *revision);
+    assert_eq!(poll(saved_identity("eligible", &file, &cwd)), verified);
+    tmux.run(&[
+        "set-option",
+        "-pt",
+        launched,
+        "@glowkin-chat",
+        &format!("exited:{instance}"),
+    ]);
+    assert_eq!(bridge.post_json(OUTCOME_SAVED, &outcome).0, 410);
+    assert_eq!(tmux.windows().len(), 2);
+}
+
+#[test]
+fn saved_chat_folder_resume_reconciles_uncertain_delivery_without_redispatch() {
+    let tmux = Tmux::new();
+    let pane = tmux.start_named_pane("source", &["new-session", "-ds", "work", "/bin/sleep 300"]);
+    let cwd = tmux.dir.join("folder");
+    fs::create_dir(&cwd).unwrap();
+    let file = tmux.dir.join("saved.jsonl");
+    fs::write(&file, "{}").unwrap();
+    let rows = json!([
+        saved_row("saved-1", &file, &cwd),
+        saved_row("other-folder", &file, &tmux.dir)
+    ]);
+    let enabled = start_saved_bridge(
+        &tmux,
+        &rows,
+        &["--enable-saved-chat", "--enable-pane-input"],
+    );
+    let snapshot = enabled.snapshot();
+    let old_instance = uuid::Uuid::new_v4().simple().to_string();
+    let old_socket = PiSocket::bind(&old_instance);
+    set_saved_marker(&tmux, &pane, &old_instance);
+    let mut source = pane_target(&snapshot["workspace"], "source");
+    source["bridgeRevision"] = snapshot["revision"].clone();
+    source["instanceId"] = json!(old_instance);
+    let mut list =
+        json!({"scope":"thisFolder","bridgeRevision":snapshot["revision"],"source":source});
+    let mut invalid = list.clone();
+    invalid.as_object_mut().unwrap().remove("source");
+    assert_eq!(enabled.post_json(LIST_SAVED, &invalid).0, 400);
+    invalid = list.clone();
+    invalid["source"]["instanceId"] = json!("a".repeat(32));
+    assert_eq!(enabled.post_json(LIST_SAVED, &invalid).0, 409);
+    let old_identity = json!({"status":"ok","savedSessionId":"old","cwd":cwd});
+    let scoped = thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            for _ in 0..2 {
+                assert_eq!(
+                    old_socket.reply_once(Some(old_identity.clone()))["op"],
+                    "savedSessionIdentity"
+                );
+            }
+        });
+        let result = saved_json(&enabled, LIST_SAVED, &list);
+        worker.join().unwrap();
+        result
+    });
+    assert_eq!(scoped["folder"], json!(cwd));
+    assert_eq!(scoped["sessions"].as_array().unwrap().len(), 1);
+    let key = scoped["sessions"][0]["key"].clone();
+    let op_id = "c".repeat(32);
+    let outcome = json!({"operationId":op_id,"bridgeRevision":snapshot["revision"]});
+    list["key"] = key;
+    list["operationId"] = json!(op_id);
+    let all = json!({"scope":"allProjects","bridgeRevision":snapshot["revision"],"key":list["key"],"operationId":op_id});
+    assert_eq!(enabled.post_json(RESUME_SAVED, &all).0, 404);
+
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            for _ in 0..3 {
+                assert_eq!(
+                    old_socket.reply_once(Some(old_identity.clone()))["op"],
+                    "savedSessionIdentity"
+                );
+            }
+            // Dispatch arrived, acceptance reply was lost. The old instance's
+            // identity alone cannot verify success, even with the desired file.
+            let mutation = old_socket.reply_once(None);
+            assert_eq!(mutation["op"], "resumeSavedSession");
+            assert_eq!(mutation["savedSessionId"], "saved-1");
+            assert_eq!(mutation["sessionFile"], json!(file));
+            let request = old_socket.reply_once(Some(saved_identity("saved-1", &file, &cwd)));
+            assert_eq!(request["op"], "savedSessionIdentity");
+        });
+        assert_eq!(
+            saved_json(&enabled, RESUME_SAVED, &list)["state"],
+            "uncertain"
+        );
+        worker.join().unwrap();
+    });
+    let mut duplicate = list.clone();
+    duplicate["operationId"] = json!("d".repeat(32));
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| old_socket.reply_once(Some(old_identity.clone())));
+        assert_eq!(enabled.post_json(RESUME_SAVED, &duplicate).0, 409);
+        assert_eq!(worker.join().unwrap()["op"], "savedSessionIdentity");
+    });
+    assert_eq!(
+        old_socket.listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+
+    let new_instance = uuid::Uuid::new_v4().simple().to_string();
+    let new_socket = PiSocket::bind(&new_instance);
+    set_saved_marker(&tmux, &pane, &new_instance);
+    let verified = thread::scope(|scope| {
+        let worker =
+            scope.spawn(|| new_socket.reply_once(Some(saved_identity("saved-1", &file, &cwd))));
+        let result = saved_json(&enabled, OUTCOME_SAVED, &outcome);
+        assert_eq!(worker.join().unwrap()["instanceId"], new_instance);
+        result
+    });
+    assert_eq!(verified["state"], "verified");
+    assert_eq!(verified["target"]["paneId"], pane);
+    assert_eq!(verified["target"]["instanceId"], new_instance);
+    assert_eq!(tmux.windows().len(), 1);
+}
+
 #[test]
 fn close_pane_rechecks_layout_and_preserves_a_session() {
     let tmux = Tmux::new();
