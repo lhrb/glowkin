@@ -1,4 +1,4 @@
-package dev.lhrb.app.glowkin.features.connection
+package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.settings
 
 import android.content.Context
 import androidx.compose.ui.test.*

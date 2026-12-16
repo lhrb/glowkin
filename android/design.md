@@ -64,5 +64,5 @@ Report what was checked and name any unrun checks. Screenshots are optional hand
 [Material 3 components](https://developer.android.com/develop/ui/compose/components) · [Android content structure](https://developer.android.com/design/ui/mobile/guides/layout-and-content/content-structure) · [Compose accessibility defaults](https://developer.android.com/develop/ui/compose/accessibility/api-defaults)
 
 [state]: app/src/main/java/dev/lhrb/app/glowkin/features/connection/domain/ConnectionUseCase.kt
-[settings]: app/src/main/java/dev/lhrb/app/glowkin/ConnectionScreen.kt
+[settings]: app/src/main/java/dev/lhrb/app/glowkin/features/connection/adapters/inbound/android/settings/ConnectionScreen.kt
 [chat]: app/src/main/java/dev/lhrb/app/glowkin/PiChatDetail.kt

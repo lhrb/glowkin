@@ -1,11 +1,10 @@
-package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android
+package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.settings
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.lhrb.app.glowkin.AppHeader
-import dev.lhrb.app.glowkin.ConnectionScreen
 import dev.lhrb.app.glowkin.DestinationScaffold
 
 @Composable

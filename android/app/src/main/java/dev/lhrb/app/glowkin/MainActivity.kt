@@ -22,8 +22,8 @@ import dagger.hilt.android.AndroidEntryPoint
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.agents.AgentListHeader
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.agents.AgentListScreen
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.agents.AgentListViewModel
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.BridgeSettingsRoute
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.BridgeSettingsViewModel
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.settings.BridgeSettingsRoute
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.settings.BridgeSettingsViewModel
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChangesViewModel
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChatUiState
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChatViewModel
