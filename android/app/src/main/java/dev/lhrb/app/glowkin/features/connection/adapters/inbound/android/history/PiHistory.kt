@@ -1,13 +1,10 @@
-package dev.lhrb.app.glowkin
+package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.history
 
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.PrimaryTabRow
-import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -17,27 +14,6 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.HistoryUiState
-
-internal enum class PiPaneTab { CHAT, HISTORY, CHANGES }
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-internal fun PiPaneTabs(
-    tab: PiPaneTab,
-    count: Int?,
-    canOpenChanges: Boolean = true,
-    canOpenHistory: Boolean = true,
-    onSelect: (PiPaneTab) -> Unit,
-) {
-    PrimaryTabRow(selectedTabIndex = tab.ordinal) {
-        Tab(tab == PiPaneTab.CHAT, onClick = { onSelect(PiPaneTab.CHAT) }, text = { Text("Chat") })
-        Tab(tab == PiPaneTab.HISTORY, onClick = { onSelect(PiPaneTab.HISTORY) }, enabled = canOpenHistory,
-            text = { Text("History") })
-        Tab(tab == PiPaneTab.CHANGES, onClick = { onSelect(PiPaneTab.CHANGES) }, enabled = canOpenChanges,
-            text = { Text(count?.let { "Changes · $it" } ?: "Changes") })
-    }
-}
 
 @Composable
 internal fun HistoryContent(

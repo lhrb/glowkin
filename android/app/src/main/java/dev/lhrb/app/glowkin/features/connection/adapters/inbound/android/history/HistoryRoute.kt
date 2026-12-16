@@ -1,11 +1,10 @@
-package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android
+package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.history
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import dev.lhrb.app.glowkin.HistoryContent
 
 @Composable
 internal fun HistoryRoute(

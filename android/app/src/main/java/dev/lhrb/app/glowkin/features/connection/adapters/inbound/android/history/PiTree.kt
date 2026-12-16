@@ -1,4 +1,4 @@
-package dev.lhrb.app.glowkin
+package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.history
 
 import android.content.res.Configuration
 import androidx.compose.foundation.Canvas

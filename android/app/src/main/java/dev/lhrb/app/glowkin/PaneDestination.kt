@@ -18,8 +18,8 @@ import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChatHea
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChatRoute
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChatStatus
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChatViewModel
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.HistoryRoute
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.HistoryViewModel
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.history.HistoryRoute
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.history.HistoryViewModel
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PanePreview
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PaneSelection
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.terminal.TerminalRoute

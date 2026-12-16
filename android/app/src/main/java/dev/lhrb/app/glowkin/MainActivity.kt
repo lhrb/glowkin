@@ -29,7 +29,7 @@ import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChatUiS
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChatViewModel
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ConnectionController
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ConnectionViewModel
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.HistoryViewModel
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.history.HistoryViewModel
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PiSendNotice
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.terminal.TerminalViewModel
 import dev.lhrb.app.glowkin.features.connection.domain.PiActivity

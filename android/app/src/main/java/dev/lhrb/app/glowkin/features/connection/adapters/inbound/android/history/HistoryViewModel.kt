@@ -1,7 +1,9 @@
-package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android
+package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.history
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ConnectionPresentation
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PaneSelection
 import dev.lhrb.app.glowkin.features.connection.domain.PiHistoryNavigationState
 import dev.lhrb.app.glowkin.features.connection.domain.PiHistoryNotice
 import dev.lhrb.app.glowkin.features.connection.domain.PiHistorySnapshot
