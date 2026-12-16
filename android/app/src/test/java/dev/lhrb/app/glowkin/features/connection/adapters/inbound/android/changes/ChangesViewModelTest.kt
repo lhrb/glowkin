@@ -1,7 +1,7 @@
 package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.changes
 
 import androidx.lifecycle.viewModelScope
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ConnectionPresentation
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.WorkspacePresentation
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PanePreview
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PaneSelection
 import dev.lhrb.app.glowkin.features.connection.domain.*
@@ -219,7 +219,7 @@ class ChangesViewModelTest {
     }
 
     private fun publish(pane: PanePreview) {
-        actions.presentation.value = ConnectionPresentation(state = connection, pane = pane, recovering = false)
+        actions.presentation.value = WorkspacePresentation(state = connection, pane = pane)
     }
 
     private fun livePane(
@@ -234,7 +234,7 @@ class ChangesViewModelTest {
     }
 
     private class FakeActions : ChangesActions {
-        override val presentation = MutableStateFlow(ConnectionPresentation())
+        override val presentation = MutableStateFlow(WorkspacePresentation())
         val refreshes = mutableListOf<PiWorkspaceTarget>()
         val commits = mutableListOf<Pair<PiWorkspaceTarget, GitChangesSnapshot>>()
 

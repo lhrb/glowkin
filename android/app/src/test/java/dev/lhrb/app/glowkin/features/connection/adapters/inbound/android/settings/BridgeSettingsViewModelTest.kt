@@ -2,13 +2,10 @@ package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.settin
 
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ConnectionPresentation
 import dev.lhrb.app.glowkin.features.connection.domain.ConnectionError
-import dev.lhrb.app.glowkin.features.connection.domain.ConnectionState
 import dev.lhrb.app.glowkin.features.connection.domain.ConnectionStatus
 import dev.lhrb.app.glowkin.features.connection.domain.Endpoint
 import dev.lhrb.app.glowkin.features.connection.domain.InvalidEndpoint
-import dev.lhrb.app.glowkin.features.connection.domain.Snapshot
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancel
@@ -113,7 +110,7 @@ class BridgeSettingsViewModelTest {
     }
 
     private inner class FakeActions : BridgeSettingsActions {
-        override val presentation = MutableStateFlow(ConnectionPresentation())
+        override val bridgeStatus = MutableStateFlow(BridgeStatus())
         val replacements = mutableListOf<Endpoint>()
         var retries = 0
 
@@ -121,21 +118,21 @@ class BridgeSettingsViewModelTest {
 
         override fun replace(endpoint: Endpoint) {
             replacements += endpoint
-            publish(presentation.value.state.endpoint!!, ConnectionStatus.DISCONNECTED)
+            publish(bridgeStatus.value.endpoint!!, ConnectionStatus.DISCONNECTED)
         }
 
         override fun retry() {
             retries++
-            publish(presentation.value.state.endpoint!!, ConnectionStatus.DISCONNECTED)
+            publish(bridgeStatus.value.endpoint!!, ConnectionStatus.DISCONNECTED)
         }
 
         override fun disconnect() {
-            publish(presentation.value.state.endpoint!!, ConnectionStatus.DISCONNECTED)
+            publish(bridgeStatus.value.endpoint!!, ConnectionStatus.DISCONNECTED)
         }
 
         fun publish(endpoint: Endpoint, status: ConnectionStatus, error: ConnectionError? = null, stale: Boolean = false) {
-            presentation.value = ConnectionPresentation(
-                state = ConnectionState(endpoint, status, Snapshot("revision"), stale, error),
+            bridgeStatus.value = BridgeStatus(
+                endpoint = endpoint, status = status, revision = "revision", stale = stale, failure = error,
                 recovering = status != ConnectionStatus.CONNECTED,
             )
         }

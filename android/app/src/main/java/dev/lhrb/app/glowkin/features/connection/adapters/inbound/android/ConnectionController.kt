@@ -13,6 +13,8 @@ import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.chat.Ch
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.chat.PiComposerCommands
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.history.HistoryActions
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.settings.BridgeSettingsActions
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.settings.BridgeStatus
+import dev.lhrb.app.glowkin.uncertainMessage
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.terminal.TerminalActions
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.terminal.TerminalPane
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.terminal.TerminalStatus
@@ -186,12 +188,11 @@ internal data class PanePreview(
         if (stop.pending || changes?.request == GitChangesRequest.COMMIT) null else newSessionDraft(state, busy)
 }
 
-internal data class ConnectionPresentation(
+internal data class WorkspacePresentation(
     val state: ConnectionState = ConnectionState(),
     val error: String? = null,
     val busy: Boolean = false,
     val pane: PanePreview = PanePreview(),
-    val recovering: Boolean = true,
     val projectBridge: ProjectBridge? = null,
 )
 
@@ -225,8 +226,10 @@ internal class ConnectionController @Inject constructor(
     private val transport: HttpSnapshotTransport,
     useCaseProvider: Lazy<ConnectionUseCase>,
 ) : AgentListActions, ChatActions, TerminalActions, HistoryActions, ChangesActions, BridgeSettingsActions {
-    private val _presentation = MutableStateFlow(ConnectionPresentation())
-    override val presentation: StateFlow<ConnectionPresentation> = _presentation.asStateFlow()
+    private val _presentation = MutableStateFlow(WorkspacePresentation())
+    override val presentation: StateFlow<WorkspacePresentation> = _presentation.asStateFlow()
+    private val _bridgeStatus = MutableStateFlow(BridgeStatus())
+    override val bridgeStatus = _bridgeStatus.asStateFlow()
     private val _agentListResult = MutableStateFlow(AgentListResult())
     override val agentListResult = _agentListResult.asStateFlow()
     private val worker = Executors.newSingleThreadScheduledExecutor()
@@ -1410,7 +1413,7 @@ internal class ConnectionController @Inject constructor(
         }
         gitChanges = changes
         val stop = pane.selection?.let { stopRequests.view(it, state, pane.chat, closingPane || sessionActionsLocked(it)) }
-        val next = ConnectionPresentation(
+        val next = WorkspacePresentation(
             state = state,
             error = error,
             busy = inputBusy,
@@ -1428,13 +1431,23 @@ internal class ConnectionController @Inject constructor(
                 modelPicker = modelPicker?.takeIf { it.selection === pane.selection }?.view,
                 settingModel = modelMutation?.selection?.sync?.let { it === pane.selection?.sync } == true,
             ),
+            projectBridge = if (wanted) projectPickerBridge(state) else null,
+        )
+        _bridgeStatus.value = BridgeStatus(
+            endpoint = state.endpoint,
+            status = state.status,
+            revision = state.snapshot?.revision,
+            stale = state.stale,
+            failure = state.error,
+            error = error,
+            uncertainMessage = state.uncertainMessage,
+            busy = inputBusy,
             recovering = when {
                 !wanted -> true
                 state.status == ConnectionStatus.CONNECTED -> false
                 state.error != null && pane.selection == null -> true
-                else -> _presentation.value.recovering
+                else -> _bridgeStatus.value.recovering
             },
-            projectBridge = if (wanted) projectPickerBridge(state) else null,
         )
         _agentListResult.value = AgentListResult(next.state, next.error, next.busy)
         _presentation.value = next

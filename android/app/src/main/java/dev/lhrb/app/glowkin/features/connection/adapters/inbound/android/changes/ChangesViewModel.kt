@@ -2,7 +2,7 @@ package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.change
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ConnectionPresentation
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.WorkspacePresentation
 import dev.lhrb.app.glowkin.features.connection.domain.GitChangedFile
 import dev.lhrb.app.glowkin.features.connection.domain.GitChangesFailure
 import dev.lhrb.app.glowkin.features.connection.domain.GitChangesRequest
@@ -16,7 +16,7 @@ import kotlinx.coroutines.flow.stateIn
 
 // Keep worktree operations under the retained connection adapter's shared route and network guards.
 internal interface ChangesActions {
-    val presentation: StateFlow<ConnectionPresentation>
+    val presentation: StateFlow<WorkspacePresentation>
     fun refreshGitChanges(target: PiWorkspaceTarget)
     fun selectGitPaths(target: PiWorkspaceTarget, shown: GitChangesSnapshot, paths: Set<String>)
     fun editGitMessage(target: PiWorkspaceTarget, message: String)
@@ -81,7 +81,7 @@ internal class ChangesViewModel(private val actions: ChangesActions) : ViewModel
 private fun PiGitChanges?.needsRead(): Boolean = this == null ||
     (committed && snapshot == null && request == null && readFailure == null)
 
-private fun ConnectionPresentation.toChangesUiState(): ChangesUiState {
+private fun WorkspacePresentation.toChangesUiState(): ChangesUiState {
     val chosen = pane.selection ?: return ChangesUiState()
     val target = pane.liveWorkspaceTarget(state)
     val changes = pane.changes

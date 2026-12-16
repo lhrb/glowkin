@@ -1,7 +1,7 @@
 package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.chat
 
 import androidx.lifecycle.viewModelScope
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ConnectionPresentation
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.WorkspacePresentation
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PanePreview
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PaneSelection
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PiChatReopen
@@ -326,7 +326,7 @@ class ChatViewModelTest {
     private fun createViewModel() = ChatViewModel(actions).also { models += it }
 
     private fun publish(pane: PanePreview, state: ConnectionState = connection) {
-        actions.presentation.value = ConnectionPresentation(state = state, pane = pane, recovering = false)
+        actions.presentation.value = WorkspacePresentation(state = state, pane = pane)
     }
 
     private fun livePane(
@@ -340,7 +340,7 @@ class ChatViewModelTest {
     }
 
     private class FakeActions : ChatActions {
-        override val presentation = MutableStateFlow(ConnectionPresentation())
+        override val presentation = MutableStateFlow(WorkspacePresentation())
         val sends = mutableListOf<Triple<PaneSelection, PiSendDraft, PiSendAttempt?>>()
         val reopens = mutableListOf<PaneSelection>()
         val closes = mutableListOf<Pair<ClosePaneTarget, PaneSelection?>>()

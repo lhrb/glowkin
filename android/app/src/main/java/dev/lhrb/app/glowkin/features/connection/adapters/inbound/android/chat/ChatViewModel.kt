@@ -3,7 +3,7 @@ package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.chat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dev.lhrb.app.glowkin.closePaneMessage
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ConnectionPresentation
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.WorkspacePresentation
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PanePreview
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PaneSelection
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PiChatReopen
@@ -21,7 +21,7 @@ import kotlinx.coroutines.flow.stateIn
 
 // The retained adapter executes existing use cases and owns delivery and foreground I/O.
 internal interface ChatActions {
-    val presentation: StateFlow<ConnectionPresentation>
+    val presentation: StateFlow<WorkspacePresentation>
     fun closePane(target: ClosePaneTarget, chosen: PaneSelection?)
     fun discardDraftRecovery(chosen: PaneSelection)
     fun applyDraftRecovery(chosen: PaneSelection, basis: PiDraftBasis, phoneText: String)
@@ -106,7 +106,7 @@ internal class ChatViewModel(private val actions: ChatActions) : ViewModel() {
         if (commands == null) flowOf(toUiState(result, null)) else commands.state.map { toUiState(result, it) }
     }.stateIn(viewModelScope, SharingStarted.Eagerly, actions.presentation.value.let { toUiState(it, it.pane.commands?.view) })
 
-    private fun toUiState(result: ConnectionPresentation, commands: PiCommandComposer.View?): ChatUiState {
+    private fun toUiState(result: WorkspacePresentation, commands: PiCommandComposer.View?): ChatUiState {
         val messages = result.pane.chat?.snapshot?.messages.orEmpty()
         // Draft and command edits usually leave the transcript unchanged.
         if (messages != sourceMessages) {
@@ -123,7 +123,7 @@ internal class ChatViewModel(private val actions: ChatActions) : ViewModel() {
         return result.toChatUiState(commands, chatMessages)
     }
 
-    private fun current(shown: ChatUiState): ConnectionPresentation? = actions.presentation.value.takeIf {
+    private fun current(shown: ChatUiState): WorkspacePresentation? = actions.presentation.value.takeIf {
         val chosen = it.pane.selection
         chosen != null && !chosen.terminal && chosen.uiKey === shown.selectionKey && it.pane.chat?.instanceId == shown.instanceId
     }
@@ -206,7 +206,7 @@ internal class ChatViewModel(private val actions: ChatActions) : ViewModel() {
 
 private val ChatUiState.reviewedSend get() = (sendNotice as? PiSendNotice.Unconfirmed)?.attempt
 
-private fun ConnectionPresentation.toChatUiState(
+private fun WorkspacePresentation.toChatUiState(
     commands: PiCommandComposer.View?,
     messages: List<PiChatMessage>,
 ): ChatUiState {
@@ -279,7 +279,7 @@ private fun ConnectionPresentation.toChatUiState(
     )
 }
 
-private fun ConnectionPresentation.toChatHeaderUi(): ChatHeaderUi {
+private fun WorkspacePresentation.toChatHeaderUi(): ChatHeaderUi {
     val chosen = pane.selection?.takeUnless { it.terminal } ?: return ChatHeaderUi()
     val snapshot = state.snapshot?.takeIf { state.endpoint == chosen.endpoint && it.revision == chosen.revision }
     val title = (snapshot?.workspace as? Workspace.Ready)?.findPane(chosen.target)?.name

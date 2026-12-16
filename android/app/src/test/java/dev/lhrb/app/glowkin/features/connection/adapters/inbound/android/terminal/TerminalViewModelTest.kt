@@ -1,7 +1,7 @@
 package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.terminal
 
 import androidx.lifecycle.viewModelScope
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ConnectionPresentation
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.WorkspacePresentation
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PanePreview
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PaneSelection
 import dev.lhrb.app.glowkin.features.connection.domain.*
@@ -209,7 +209,7 @@ class TerminalViewModelTest {
     private fun createViewModel() = TerminalViewModel(actions).also { viewModel = it }
 
     private fun publish(pane: PanePreview, state: ConnectionState = connection()) {
-        actions.presentation.value = ConnectionPresentation(state = state, pane = pane, recovering = false)
+        actions.presentation.value = WorkspacePresentation(state = state, pane = pane)
     }
 
     private fun connection(inputEnabled: Boolean = true, selectedRow: WorkspacePane = row) = ConnectionState(
@@ -242,7 +242,7 @@ class TerminalViewModelTest {
     }
 
     private class FakeActions : TerminalActions {
-        override val presentation = MutableStateFlow(ConnectionPresentation())
+        override val presentation = MutableStateFlow(WorkspacePresentation())
         val edits = mutableListOf<Pair<PaneSelection, String>>()
         val submissions = mutableListOf<PaneSelection>()
         val keys = mutableListOf<Pair<PaneSelection, TerminalInputKey>>()

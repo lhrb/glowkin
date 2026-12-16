@@ -2,7 +2,7 @@ package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.histor
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ConnectionPresentation
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.WorkspacePresentation
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PaneSelection
 import dev.lhrb.app.glowkin.features.connection.domain.PiHistoryNavigationState
 import dev.lhrb.app.glowkin.features.connection.domain.PiHistoryNotice
@@ -16,7 +16,7 @@ import kotlinx.coroutines.flow.stateIn
 
 // The retained connection adapter runs History operations under the shared network and draft guards.
 internal interface HistoryActions {
-    val presentation: StateFlow<ConnectionPresentation>
+    val presentation: StateFlow<WorkspacePresentation>
     fun refreshPiHistory(chosen: PaneSelection, target: PiWorkspaceTarget, checkAgain: Boolean)
     fun navigatePiHistory(
         chosen: PaneSelection,
@@ -78,11 +78,11 @@ internal class HistoryViewModel(private val actions: HistoryActions) : ViewModel
         return true
     }
 
-    private fun ConnectionPresentation.selectionFor(shown: HistoryUiState): PaneSelection? =
+    private fun WorkspacePresentation.selectionFor(shown: HistoryUiState): PaneSelection? =
         pane.selection?.takeIf { it.uiKey === shown.selectionKey && pane.chat?.instanceId == shown.instanceId }
 }
 
-private fun ConnectionPresentation.toHistoryUiState(): HistoryUiState {
+private fun WorkspacePresentation.toHistoryUiState(): HistoryUiState {
     val chosen = pane.selection ?: return HistoryUiState()
     val instance = pane.chat?.instanceId
     val target = pane.liveWorkspaceTarget(state)

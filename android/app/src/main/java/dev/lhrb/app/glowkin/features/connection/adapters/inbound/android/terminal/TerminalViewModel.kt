@@ -3,7 +3,7 @@ package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.termin
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dev.lhrb.app.glowkin.closePaneMessage
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ConnectionPresentation
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.WorkspacePresentation
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PanePreview
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PaneSelection
 import dev.lhrb.app.glowkin.features.connection.domain.ChangeOutcome
@@ -19,7 +19,7 @@ import kotlinx.coroutines.flow.stateIn
 
 // Use the retained controller for connection use cases and guarded, foreground I/O, as Chat does.
 internal interface TerminalActions {
-    val presentation: StateFlow<ConnectionPresentation>
+    val presentation: StateFlow<WorkspacePresentation>
     fun editTerminalDraft(chosen: PaneSelection, text: String)
     fun submitTerminal(chosen: PaneSelection)
     fun sendTerminalKey(chosen: PaneSelection, key: TerminalInputKey)
@@ -54,7 +54,7 @@ internal data class TerminalUiState(
 
 internal class TerminalViewModel(private val actions: TerminalActions) : ViewModel() {
     val uiState: StateFlow<TerminalUiState> = actions.presentation
-        .map(ConnectionPresentation::toTerminalUiState)
+        .map(WorkspacePresentation::toTerminalUiState)
         .stateIn(viewModelScope, SharingStarted.Eagerly, actions.presentation.value.toTerminalUiState())
 
     fun editDraft(shown: TerminalUiState, text: String) = withCurrent(shown) { chosen, current ->
@@ -88,7 +88,7 @@ internal class TerminalViewModel(private val actions: TerminalActions) : ViewMod
     }
 }
 
-private fun ConnectionPresentation.toTerminalUiState(): TerminalUiState {
+private fun WorkspacePresentation.toTerminalUiState(): TerminalUiState {
     val chosen = pane.selection?.takeIf { it.terminal } ?: return TerminalUiState()
     val terminal = pane.terminal ?: return TerminalUiState()
     val snapshot = state.snapshot?.takeIf { state.endpoint == chosen.endpoint && it.revision == chosen.revision }

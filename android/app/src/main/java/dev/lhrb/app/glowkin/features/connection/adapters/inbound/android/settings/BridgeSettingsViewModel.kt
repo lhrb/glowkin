@@ -3,8 +3,6 @@ package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.settin
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ConnectionPresentation
-import dev.lhrb.app.glowkin.uncertainMessage
 import dev.lhrb.app.glowkin.features.connection.domain.ConnectionError
 import dev.lhrb.app.glowkin.features.connection.domain.ConnectionStatus
 import dev.lhrb.app.glowkin.features.connection.domain.Endpoint
@@ -13,8 +11,20 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 
+internal data class BridgeStatus(
+    val endpoint: Endpoint? = null,
+    val status: ConnectionStatus = ConnectionStatus.DISCONNECTED,
+    val revision: String? = null,
+    val stale: Boolean = false,
+    val failure: ConnectionError? = null,
+    val error: String? = null,
+    val uncertainMessage: String? = null,
+    val busy: Boolean = false,
+    val recovering: Boolean = true,
+)
+
 internal interface BridgeSettingsActions {
-    val presentation: StateFlow<ConnectionPresentation>
+    val bridgeStatus: StateFlow<BridgeStatus>
     // Replace and retry invalidate the last connection synchronously before scheduling I/O.
     fun replace(endpoint: Endpoint)
     fun retry()
@@ -39,8 +49,8 @@ internal class BridgeSettingsViewModel(
     private val savedState: SavedStateHandle,
 ) : ViewModel() {
     private val requested = savedState.getStateFlow<String?>(REQUESTED_ENDPOINT, null)
-    val uiState: StateFlow<BridgeSettingsUiState> = actions.presentation
-        .combine(requested, ConnectionPresentation::toSettingsUiState)
+    val uiState: StateFlow<BridgeSettingsUiState> = actions.bridgeStatus
+        .combine(requested, BridgeStatus::toSettingsUiState)
         .stateIn(viewModelScope, SharingStarted.Eagerly, latest())
 
     fun replace(host: String, port: Int) {
@@ -50,8 +60,8 @@ internal class BridgeSettingsViewModel(
     }
 
     fun retry() {
-        val result = actions.presentation.value
-        val endpoint = result.state.endpoint ?: return
+        val result = actions.bridgeStatus.value
+        val endpoint = result.endpoint ?: return
         if (result.busy) return
         actions.retry()
         savedState[REQUESTED_ENDPOINT] = endpoint.settingsKey
@@ -62,7 +72,7 @@ internal class BridgeSettingsViewModel(
         savedState.set<String?>(REQUESTED_ENDPOINT, null)
     }
 
-    fun isRecoveryGated(): Boolean = actions.presentation.value.recovering || requested.value != null
+    fun isRecoveryGated(): Boolean = actions.bridgeStatus.value.recovering || requested.value != null
 
     // Recheck the latest result before navigation: it may have changed since the UI drew Connected.
     fun leaveSettings(requireConfirmation: Boolean = false): Boolean {
@@ -72,7 +82,7 @@ internal class BridgeSettingsViewModel(
         return true
     }
 
-    private fun latest() = actions.presentation.value.toSettingsUiState(requested.value)
+    private fun latest() = actions.bridgeStatus.value.toSettingsUiState(requested.value)
 
     private companion object {
         const val REQUESTED_ENDPOINT = "requestedBridgeEndpoint"
@@ -81,25 +91,25 @@ internal class BridgeSettingsViewModel(
 
 private val Endpoint.settingsKey: String get() = "$host:$port"
 
-private fun ConnectionPresentation.toSettingsUiState(requested: String?): BridgeSettingsUiState {
-    val connected = state.status == ConnectionStatus.CONNECTED
-    val confirmed = requested != null && connected && !state.stale && state.endpoint?.settingsKey == requested
+private fun BridgeStatus.toSettingsUiState(requested: String?): BridgeSettingsUiState {
+    val connected = status == ConnectionStatus.CONNECTED
+    val confirmed = requested != null && connected && !stale && endpoint?.settingsKey == requested
     return BridgeSettingsUiState(
-        endpoint = state.endpoint,
-        statusText = when (state.status) {
+        endpoint = endpoint,
+        statusText = when (status) {
             ConnectionStatus.CONNECTING -> "Connecting…"
             ConnectionStatus.CONNECTED -> "Connected"
             ConnectionStatus.DISCONNECTED -> "Disconnected"
         },
-        error = error ?: when (state.error) {
+        error = error ?: when (failure) {
             ConnectionError.UNREACHABLE -> "Cannot reach the bridge. Check its address and port, PC server, firewall, and WLAN or Tailscale connection; then retry."
             ConnectionError.PROTOCOL -> "This endpoint is not a compatible v1 bridge. Check the port and update or restart the PC bridge; then retry."
             null -> null
         },
-        uncertainMessage = state.uncertainMessage,
-        canRetry = state.endpoint != null && !busy,
-        revision = state.snapshot?.revision,
-        stale = state.stale,
+        uncertainMessage = uncertainMessage,
+        canRetry = endpoint != null && !busy,
+        revision = revision,
+        stale = stale,
         showRecoveryGate = recovering || requested != null,
         canLeave = if (requested == null) connected else confirmed,
         reconnectConfirmed = confirmed,

@@ -1,7 +1,7 @@
 package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.history
 
 import androidx.lifecycle.viewModelScope
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ConnectionPresentation
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.WorkspacePresentation
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PanePreview
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PaneSelection
 import dev.lhrb.app.glowkin.features.connection.domain.*
@@ -171,7 +171,7 @@ class HistoryViewModelTest {
     }
 
     private fun publish(pane: PanePreview) {
-        actions.presentation.value = ConnectionPresentation(state = connection, pane = pane, recovering = false)
+        actions.presentation.value = WorkspacePresentation(state = connection, pane = pane)
     }
 
     private fun livePane(
@@ -196,7 +196,7 @@ class HistoryViewModelTest {
     )
 
     private class FakeActions : HistoryActions {
-        override val presentation = MutableStateFlow(ConnectionPresentation())
+        override val presentation = MutableStateFlow(WorkspacePresentation())
         val refreshes = mutableListOf<Triple<PaneSelection, PiWorkspaceTarget, Boolean>>()
         val moves = mutableListOf<Navigation>()
         val acknowledgements = mutableListOf<Pair<PaneSelection, PiWorkspaceTarget>>()
