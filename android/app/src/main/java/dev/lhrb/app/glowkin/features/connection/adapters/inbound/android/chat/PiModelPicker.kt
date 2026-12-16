@@ -1,4 +1,4 @@
-package dev.lhrb.app.glowkin
+package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.chat
 
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -20,6 +20,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.lhrb.app.glowkin.R
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PiModelPickerView
 import dev.lhrb.app.glowkin.features.connection.domain.*
 import dev.lhrb.app.glowkin.ui.theme.terminalMetadata

@@ -1,4 +1,4 @@
-package dev.lhrb.app.glowkin
+package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.chat
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll

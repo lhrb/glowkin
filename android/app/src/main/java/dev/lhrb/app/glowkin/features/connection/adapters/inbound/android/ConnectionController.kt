@@ -6,10 +6,11 @@ import android.os.SystemClock
 import android.util.Log
 import dagger.Lazy
 import dagger.hilt.android.scopes.ViewModelScoped
-import dev.lhrb.app.glowkin.PiComposerCommands
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.agents.AgentListActions
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.agents.AgentListResult
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.changes.ChangesActions
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.chat.ChatActions
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.chat.PiComposerCommands
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.history.HistoryActions
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.settings.BridgeSettingsActions
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.terminal.TerminalActions

@@ -1,9 +1,13 @@
-package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android
+package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.chat
 
 import androidx.lifecycle.viewModelScope
-import dev.lhrb.app.glowkin.PiChatMessage
-import dev.lhrb.app.glowkin.PiChatRole
-import dev.lhrb.app.glowkin.PiComposerCommands
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ConnectionPresentation
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PanePreview
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PaneSelection
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PiChatReopen
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PiNewSessionTransition
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PiSendNotice
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PiStopView
 import dev.lhrb.app.glowkin.features.connection.domain.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi

@@ -1,4 +1,4 @@
-package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android
+package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.chat
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -18,13 +18,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import androidx.core.view.SoftwareKeyboardControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import dev.lhrb.app.glowkin.PiChatDetail
-import dev.lhrb.app.glowkin.PiCommandFeedback
-import dev.lhrb.app.glowkin.PiDraftRecovery
-import dev.lhrb.app.glowkin.PiModelPicker
-import dev.lhrb.app.glowkin.PiNewSessionFeedback
-import dev.lhrb.app.glowkin.PiSendControls
-import dev.lhrb.app.glowkin.PiStopFeedback
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PiChatReopen
 
 @Composable
 internal fun ChatRoute(

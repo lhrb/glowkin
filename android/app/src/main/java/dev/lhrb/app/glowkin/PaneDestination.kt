@@ -14,10 +14,10 @@ import androidx.core.view.SoftwareKeyboardControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.changes.ChangesRoute
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.changes.ChangesViewModel
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChatHeaderUi
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChatRoute
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChatStatus
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChatViewModel
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.chat.ChatHeaderUi
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.chat.ChatRoute
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.chat.ChatStatus
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.chat.ChatViewModel
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.history.HistoryRoute
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.history.HistoryViewModel
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PanePreview

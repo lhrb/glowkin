@@ -1,4 +1,4 @@
-package dev.lhrb.app.glowkin
+package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.chat
 
 import dev.lhrb.app.glowkin.features.connection.domain.*
 import org.junit.Assert.*

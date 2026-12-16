@@ -1,4 +1,4 @@
-package dev.lhrb.app.glowkin
+package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.chat
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*

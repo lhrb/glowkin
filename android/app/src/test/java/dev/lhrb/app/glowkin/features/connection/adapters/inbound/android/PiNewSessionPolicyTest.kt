@@ -1,6 +1,6 @@
 package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android
 
-import dev.lhrb.app.glowkin.PiComposerCommands
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.chat.PiComposerCommands
 import dev.lhrb.app.glowkin.features.connection.domain.*
 import org.junit.Assert.*
 import org.junit.Test

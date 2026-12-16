@@ -65,4 +65,4 @@ Report what was checked and name any unrun checks. Screenshots are optional hand
 
 [state]: app/src/main/java/dev/lhrb/app/glowkin/features/connection/domain/ConnectionUseCase.kt
 [settings]: app/src/main/java/dev/lhrb/app/glowkin/features/connection/adapters/inbound/android/settings/ConnectionScreen.kt
-[chat]: app/src/main/java/dev/lhrb/app/glowkin/PiChatDetail.kt
+[chat]: app/src/main/java/dev/lhrb/app/glowkin/features/connection/adapters/inbound/android/chat/PiChatDetail.kt

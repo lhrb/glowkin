@@ -1,4 +1,4 @@
-package dev.lhrb.app.glowkin
+package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.chat
 
 import android.content.ClipData
 import android.content.ClipDescription
@@ -64,6 +64,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.core.view.SoftwareKeyboardControllerCompat
+import dev.lhrb.app.glowkin.R
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PiSendNotice
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PiStopView
 import dev.lhrb.app.glowkin.features.connection.domain.PiActivity
