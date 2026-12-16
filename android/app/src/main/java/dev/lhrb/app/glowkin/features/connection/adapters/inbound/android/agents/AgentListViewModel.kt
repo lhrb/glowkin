@@ -4,7 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dev.lhrb.app.glowkin.features.connection.domain.ChangeOutcome
 import dev.lhrb.app.glowkin.features.connection.domain.ClosePaneTarget
-import dev.lhrb.app.glowkin.features.connection.domain.ConnectionState
+import dev.lhrb.app.glowkin.features.connection.domain.WorkspaceState
 import dev.lhrb.app.glowkin.features.connection.domain.PaneMode
 import dev.lhrb.app.glowkin.features.connection.domain.PaneTarget
 import dev.lhrb.app.glowkin.features.connection.domain.Workspace
@@ -18,19 +18,19 @@ import kotlinx.coroutines.flow.stateIn
 internal interface AgentListActions {
     val agentListResult: StateFlow<AgentListResult>
     fun retry()
-    fun startAgent(shown: ConnectionState, anchor: WorkspacePane)
-    fun selectPane(shown: ConnectionState, target: PaneTarget): Boolean
+    fun startAgent(shown: WorkspaceState, anchor: WorkspacePane)
+    fun selectPane(shown: WorkspaceState, target: PaneTarget): Boolean
     fun closePane(target: ClosePaneTarget)
 }
 
 internal data class AgentListResult(
-    val connection: ConnectionState = ConnectionState(),
+    val connection: WorkspaceState = WorkspaceState(),
     val actionError: String? = null,
     val mutating: Boolean = false,
 )
 
 internal data class AgentListUiState(
-    val connection: ConnectionState,
+    val connection: WorkspaceState,
     val actionError: String?,
     val mutating: Boolean,
     val agentsGuidance: String?,
@@ -79,7 +79,7 @@ internal fun AgentListResult.toUiState(): AgentListUiState {
             "Choose an agent to check for Pi chat."
         },
         terminalsGuidance = sharedGuidance ?: "No terminals found.".takeIf { panes.none { it.mode == PaneMode.TERMINAL } },
-        launchMessage = when (connection.startAgentOutcome) {
+        launchMessage = when (connection.feedback.startAgentOutcome) {
             ChangeOutcome.APPLIED -> "Agent launch requested."
             ChangeOutcome.TARGET_UNAVAILABLE -> "Could not start an agent. Check the project and Pi on the PC."
             ChangeOutcome.REJECTED -> "The PC bridge rejected the launch. Check the bridge’s launch settings on the PC."

@@ -77,7 +77,7 @@ import dev.lhrb.app.glowkin.ClosePaneNotice
 import dev.lhrb.app.glowkin.R
 import dev.lhrb.app.glowkin.features.connection.domain.ClosePaneImpact
 import dev.lhrb.app.glowkin.features.connection.domain.ClosePaneTarget
-import dev.lhrb.app.glowkin.features.connection.domain.ConnectionState
+import dev.lhrb.app.glowkin.features.connection.domain.WorkspaceState
 import dev.lhrb.app.glowkin.features.connection.domain.PaneActivity
 import dev.lhrb.app.glowkin.features.connection.domain.PaneTarget
 import dev.lhrb.app.glowkin.features.connection.domain.PaneMode
@@ -294,7 +294,7 @@ private fun AgentListNotice(uiState: AgentListUiState, tab: AgentListTab, onRefr
 private fun FolderCard(
     label: String,
     panes: List<WorkspacePane>,
-    state: ConnectionState,
+    state: WorkspaceState,
     rowKey: ((WorkspacePane) -> String)?,
     paneRow: @Composable (WorkspacePane) -> Unit,
     onStartAgent: (WorkspacePane) -> Unit,
@@ -358,7 +358,7 @@ private fun FolderCard(
 @Composable
 private fun AgentPaneRow(
     pane: WorkspacePane,
-    state: ConnectionState,
+    state: WorkspaceState,
     onSelectPane: (PaneTarget) -> Unit,
     closeAction: CustomAccessibilityAction?,
 ) {

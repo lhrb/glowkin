@@ -20,7 +20,7 @@ import androidx.compose.ui.unit.dp
 import dev.lhrb.app.glowkin.features.connection.domain.ChangeOutcome
 import dev.lhrb.app.glowkin.features.connection.domain.ClosePaneImpact
 import dev.lhrb.app.glowkin.features.connection.domain.ClosePaneTarget
-import dev.lhrb.app.glowkin.features.connection.domain.ConnectionState
+import dev.lhrb.app.glowkin.features.connection.domain.WorkspaceState
 
 internal data class ClosePaneConfirmation(val target: ClosePaneTarget, val label: String)
 
@@ -63,7 +63,7 @@ internal fun ClosePaneDialog(
 }
 
 @Composable
-internal fun ClosePaneNotice(state: ConnectionState, modifier: Modifier = Modifier) {
+internal fun ClosePaneNotice(state: WorkspaceState, modifier: Modifier = Modifier) {
     ClosePaneNotice(state.closePaneMessage, modifier)
 }
 
@@ -72,8 +72,8 @@ internal fun ClosePaneNotice(message: String?, modifier: Modifier) {
     message?.let { Text(it, modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
 }
 
-internal val ConnectionState.closePaneMessage: String?
-    get() = when (closePaneResult?.outcome) {
+internal val WorkspaceState.closePaneMessage: String?
+    get() = when (feedback.closePaneResult?.outcome) {
         ChangeOutcome.APPLIED -> "Pane closed."
         ChangeOutcome.TARGET_UNAVAILABLE -> "Pane not closed. The target may have changed, or the bridge could not close it safely. Check the refreshed list and the PC."
         ChangeOutcome.LAST_PANE -> LastPaneMessage

@@ -21,7 +21,7 @@ import androidx.lifecycle.ViewModel
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.agents.AgentList
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.agents.AgentListResult
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.agents.toUiState
-import dev.lhrb.app.glowkin.features.connection.domain.ConnectionState
+import dev.lhrb.app.glowkin.features.connection.domain.WorkspaceState
 import dev.lhrb.app.glowkin.features.connection.domain.ConnectionStatus
 import dev.lhrb.app.glowkin.features.connection.domain.PaneMode
 import dev.lhrb.app.glowkin.features.connection.domain.SessionTarget
@@ -89,7 +89,7 @@ internal class DemoProjectBridge : ViewModel(), ProjectBridge {
         }
     }
 
-    fun inventory() = ConnectionState(
+    fun inventory() = WorkspaceState(
         status = ConnectionStatus.CONNECTED,
         snapshot = Snapshot(
             "demo",

@@ -25,12 +25,12 @@ import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PaneSel
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.terminal.TerminalRoute
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.terminal.TerminalViewModel
 import dev.lhrb.app.glowkin.features.connection.domain.ClosePaneTarget
-import dev.lhrb.app.glowkin.features.connection.domain.ConnectionState
+import dev.lhrb.app.glowkin.features.connection.domain.WorkspaceState
 
 @Composable
 internal fun PaneDestination(
     destination: PaneDetail,
-    state: ConnectionState,
+    state: WorkspaceState,
     preview: PanePreview,
     chatViewModel: ChatViewModel,
     historyViewModel: HistoryViewModel,
@@ -90,7 +90,7 @@ internal fun PaneDestination(
 private fun PaneTabs(
     pane: PanePreview,
     chosen: PaneSelection,
-    state: ConnectionState,
+    state: WorkspaceState,
     chatViewModel: ChatViewModel,
     historyViewModel: HistoryViewModel,
     changesViewModel: ChangesViewModel,

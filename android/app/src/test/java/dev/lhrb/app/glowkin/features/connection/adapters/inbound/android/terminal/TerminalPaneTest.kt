@@ -11,7 +11,7 @@ class TerminalPaneTest {
     private val target = PaneTarget(session, "window", "pane")
     private val window = WorkspacePane("window", null, "pane", mode = PaneMode.TERMINAL, workingDirectory = "/home/user")
 
-    private fun state(window: WorkspacePane = this.window, input: Boolean = true) = ConnectionState(
+    private fun state(window: WorkspacePane = this.window, input: Boolean = true) = WorkspaceState(
         endpoint, ConnectionStatus.CONNECTED, Snapshot(
             "bridge", Workspace.Ready(session, "workspace", listOf(window)), terminalInputEnabled = input,
         ),

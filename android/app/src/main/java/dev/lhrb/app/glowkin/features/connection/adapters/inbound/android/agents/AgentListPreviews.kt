@@ -8,7 +8,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.tooling.preview.Preview
-import dev.lhrb.app.glowkin.features.connection.domain.ConnectionState
+import dev.lhrb.app.glowkin.features.connection.domain.WorkspaceState
 import dev.lhrb.app.glowkin.features.connection.domain.ConnectionStatus
 import dev.lhrb.app.glowkin.features.connection.domain.Endpoint
 import dev.lhrb.app.glowkin.features.connection.domain.PaneActivity
@@ -41,7 +41,7 @@ private fun AgentListNewAgentPreview() = AgentListPreview(
 private fun AgentListTerminalsPreview() {
     val project = WorkspaceFolder("0", "website-redesign")
     AgentListPreview(
-        ConnectionState(
+        WorkspaceState(
             endpoint = Endpoint.parse("localhost", 8080),
             status = ConnectionStatus.CONNECTED,
             snapshot = Snapshot(
@@ -78,12 +78,12 @@ private fun AgentListStalePreview() = AgentListPreview(
 @Preview(name = "No tmux session", widthDp = 390, heightDp = 500)
 @Composable
 private fun AgentListRecoveryPreview() = AgentListPreview(
-    ConnectionState(status = ConnectionStatus.CONNECTED, snapshot = Snapshot("preview", Workspace.NoSession)),
+    WorkspaceState(status = ConnectionStatus.CONNECTED, snapshot = Snapshot("preview", Workspace.NoSession)),
 )
 
 @Composable
 private fun AgentListPreview(
-    state: ConnectionState,
+    state: WorkspaceState,
     mutating: Boolean = false,
     initialTab: AgentListTab = AgentListTab.AGENTS,
 ) {
@@ -104,7 +104,7 @@ private fun AgentListPreview(
     }
 }
 
-private val previewInventory = ConnectionState(
+private val previewInventory = WorkspaceState(
     status = ConnectionStatus.CONNECTED,
     snapshot = Snapshot(
         "preview",

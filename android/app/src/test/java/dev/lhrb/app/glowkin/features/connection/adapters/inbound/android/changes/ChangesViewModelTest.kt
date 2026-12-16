@@ -27,7 +27,7 @@ class ChangesViewModelTest {
     private val endpoint = Endpoint.parse("localhost", 8080)
     private val session = SessionTarget("session", "generation")
     private val target = PiWorkspaceTarget(endpoint, PaneTarget(session, "window", "pane"), "bridge", "pi")
-    private val connection = ConnectionState(
+    private val connection = WorkspaceState(
         endpoint = endpoint,
         status = ConnectionStatus.CONNECTED,
         snapshot = Snapshot("bridge", Workspace.Ready(session, "Workspace", listOf(WorkspacePane("window", "Agent", "pane")))),

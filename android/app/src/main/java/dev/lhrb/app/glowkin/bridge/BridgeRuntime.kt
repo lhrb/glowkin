@@ -3,9 +3,8 @@ package dev.lhrb.app.glowkin.bridge
 import android.os.Handler
 import android.os.Looper
 import dagger.Lazy
-import dev.lhrb.app.glowkin.features.connection.domain.ConnectionState
+import dev.lhrb.app.glowkin.features.connection.domain.WorkspaceState
 import dev.lhrb.app.glowkin.features.connection.domain.ConnectionStatus
-import dev.lhrb.app.glowkin.features.connection.domain.ConnectionUseCase
 import dev.lhrb.app.glowkin.features.connection.domain.Endpoint
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
@@ -18,13 +17,13 @@ internal enum class BridgeLifecycle(val clearsPane: Boolean) {
 }
 
 /** Retained bridge I/O. Inventory and the following workspace reads share one network lease. */
-internal class BridgeRuntime @Inject constructor(useCaseProvider: Lazy<ConnectionUseCase>) {
+internal class BridgeRuntime @Inject constructor(sessionProvider: Lazy<BridgeSession>) {
     interface WorkspaceUpdates {
         fun beforeInvalidation()
         fun clearTransientReads()
         fun invalidatePane(reason: BridgeLifecycle)
-        fun onInvalidated(state: ConnectionState?)
-        fun onInventory(state: ConnectionState, error: String?)
+        fun onInvalidated(state: WorkspaceState?)
+        fun onInventory(state: WorkspaceState, error: String?)
         // Worker callback. Do not start a parallel poll or release the network lease here.
         fun readSelection(token: Long)
     }
@@ -41,7 +40,7 @@ internal class BridgeRuntime @Inject constructor(useCaseProvider: Lazy<Connectio
     val feedWorker = Executors.newSingleThreadExecutor()
     val editWorker = Executors.newSingleThreadExecutor()
     val stopWorker = Executors.newSingleThreadExecutor()
-    @Volatile var useCase: ConnectionUseCase? = null
+    @Volatile var session: BridgeSession? = null
         private set
     @Volatile var epoch = 0L
         private set
@@ -64,7 +63,7 @@ internal class BridgeRuntime @Inject constructor(useCaseProvider: Lazy<Connectio
     init {
         // Constructing the use case loads the saved endpoint; keep that I/O on the worker.
         worker.execute {
-            useCase = useCaseProvider.get()
+            session = sessionProvider.get()
         }
     }
 
@@ -108,7 +107,7 @@ internal class BridgeRuntime @Inject constructor(useCaseProvider: Lazy<Connectio
         worker.execute {
             if (token != epoch) return@execute
             try {
-                useCase!!.saveEndpoint(endpoint.host, endpoint.port)
+                session!!.saveEndpoint(endpoint.host, endpoint.port)
                 publish(token)
                 main.post { if (token == epoch && foreground) schedule() }
             } catch (failure: IllegalStateException) {
@@ -124,7 +123,7 @@ internal class BridgeRuntime @Inject constructor(useCaseProvider: Lazy<Connectio
         polling?.cancel(false)
         polling = null
         workspace.invalidatePane(reason)
-        val connection = useCase
+        val connection = session
         connection?.disconnect() // No I/O; invalidates even a currently blocked HTTP response.
         workspace.onInvalidated(connection?.state)
     }
@@ -143,7 +142,7 @@ internal class BridgeRuntime @Inject constructor(useCaseProvider: Lazy<Connectio
 
     fun refresh(token: Long) = readWhenIdle {
         if (token != epoch) return
-        val connection = useCase!!
+        val connection = session!!
         if (wanted && connection.state.endpoint != null) {
             if (connection.state.status != ConnectionStatus.CONNECTED) {
                 publish(token, connecting = true)
@@ -160,7 +159,7 @@ internal class BridgeRuntime @Inject constructor(useCaseProvider: Lazy<Connectio
     }
 
     private fun publish(token: Long, error: String? = null, connecting: Boolean = false) {
-        val state = useCase!!.state.let {
+        val state = session!!.state.let {
             if (connecting) it.copy(status = ConnectionStatus.CONNECTING) else it
         }
         main.post {

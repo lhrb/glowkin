@@ -283,7 +283,7 @@ private fun WorkspacePresentation.toChatHeaderUi(): ChatHeaderUi {
     val chosen = pane.selection?.takeUnless { it.terminal } ?: return ChatHeaderUi()
     val snapshot = state.snapshot?.takeIf { state.endpoint == chosen.endpoint && it.revision == chosen.revision }
     val title = (snapshot?.workspace as? Workspace.Ready)?.findPane(chosen.target)?.name
-    val close = state.closePaneResult?.target
+    val close = state.feedback.closePaneResult?.target
     val instance = pane.chat?.instanceId
     val showCloseNotice = close != null && close.endpoint == chosen.endpoint && close.pane == chosen.target &&
         close.bridgeRevision == chosen.revision && (instance == null || close.instanceId == instance)
@@ -320,7 +320,7 @@ private val PanePreview.syncingDraft: Boolean
 private val PanePreview.offersComposerSend: Boolean
     get() = offersSend || (chat?.pause == PiChatPause.SYNCING && supportsLiveSend)
 
-private fun PanePreview.waitingToSendDraft(state: ConnectionState, mutating: Boolean): Boolean {
+private fun PanePreview.waitingToSendDraft(state: WorkspaceState, mutating: Boolean): Boolean {
     if (!syncingDraft || !offersComposerSend || mutating || state.needsReconciliation ||
         selection?.matches(state) != true || sendNotice is PiSendNotice.Unconfirmed || sendNotice == PiSendNotice.HandedToPi) return false
     val draft = draft ?: return false

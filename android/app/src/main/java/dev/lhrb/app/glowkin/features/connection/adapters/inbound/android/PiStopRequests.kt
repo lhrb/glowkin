@@ -1,6 +1,6 @@
 package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android
 
-import dev.lhrb.app.glowkin.features.connection.domain.ConnectionState
+import dev.lhrb.app.glowkin.features.connection.domain.WorkspaceState
 import dev.lhrb.app.glowkin.features.connection.domain.PiActivity
 import dev.lhrb.app.glowkin.features.connection.domain.PiChatSnapshot
 import dev.lhrb.app.glowkin.features.connection.domain.PiPaneRoute
@@ -17,7 +17,7 @@ internal data class PiStopView(
 /** Main-owned delivery tracking. Only chat reads can change the displayed Pi activity or draft. */
 internal class PiStopRequests {
     class Request(val selection: PaneSelection, val run: PiStopRun) {
-        fun canDispatch(current: PaneSelection?, state: ConnectionState): Boolean =
+        fun canDispatch(current: PaneSelection?, state: WorkspaceState): Boolean =
             selection === current && selection.liveStopRun(state) == run
     }
 
@@ -25,7 +25,7 @@ internal class PiStopRequests {
     private val accepted = mutableMapOf<PiConversation, String>()
     private var feedback: Pair<PiConversation, PiStopOutcome>? = null
 
-    fun view(chosen: PaneSelection, state: ConnectionState, shown: PiPaneRoute.Chat?, locked: Boolean): PiStopView {
+    fun view(chosen: PaneSelection, state: WorkspaceState, shown: PiPaneRoute.Chat?, locked: Boolean): PiStopView {
         val conversation = shown?.instanceId?.let { chosen.conversation(it) }
         val run = shown?.stoppableRun?.takeIf { !locked && it == chosen.liveStopRun(state) }
         return PiStopView(
@@ -36,7 +36,7 @@ internal class PiStopRequests {
         )
     }
 
-    fun begin(chosen: PaneSelection, state: ConnectionState, shown: PiStopRun): Request? {
+    fun begin(chosen: PaneSelection, state: WorkspaceState, shown: PiStopRun): Request? {
         if (pending != null || chosen.liveStopRun(state) != shown ||
             accepted[chosen.conversation(shown.instanceId)] == shown.revision) return null
         feedback = null

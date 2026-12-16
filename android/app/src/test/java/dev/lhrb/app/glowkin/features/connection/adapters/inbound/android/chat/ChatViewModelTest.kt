@@ -33,7 +33,7 @@ class ChatViewModelTest {
     private val sibling = WorkspacePane(target.windowId, null, "sibling", mode = PaneMode.TERMINAL)
     private val workspace = Workspace.Ready(session, "Workspace", listOf(row, sibling))
     private val inventory = Snapshot("bridge", workspace, closePaneEnabled = true)
-    private val connection = ConnectionState(endpoint = endpoint, status = ConnectionStatus.CONNECTED, snapshot = inventory)
+    private val connection = WorkspaceState(endpoint = endpoint, status = ConnectionStatus.CONNECTED, snapshot = inventory)
     private val closeTarget = ClosePaneTarget(endpoint, target, "bridge", instance, ClosePaneImpact.PANE)
     private val draft = PiSendDraft(PiDraftBasis(instance, "draft", "Review this change"), "send")
     private val snapshot = PiChatSnapshot(
@@ -211,7 +211,7 @@ class ChatViewModelTest {
 
         val uncertain = connection.copy(
             needsReconciliation = true,
-            closePaneResult = ClosePaneResult(closeTarget, ChangeOutcome.UNCERTAIN),
+            feedback = WorkspaceFeedback(closePaneResult = ClosePaneResult(closeTarget, ChangeOutcome.UNCERTAIN)),
         )
         publish(live, uncertain)
         model.close(shown, closeTarget)
@@ -227,7 +227,7 @@ class ChatViewModelTest {
             model.uiState.value.header.closeNotice)
 
         publish(live.copy(route = PiPaneRoute.Exited), connection.copy(
-            closePaneResult = ClosePaneResult(closeTarget, ChangeOutcome.APPLIED),
+            feedback = WorkspaceFeedback(closePaneResult = ClosePaneResult(closeTarget, ChangeOutcome.APPLIED)),
         ))
         runCurrent()
         assertNull(model.uiState.value.header.closeTarget)
@@ -246,7 +246,7 @@ class ChatViewModelTest {
             closeTarget.copy(bridgeRevision = "restarted"),
             closeTarget.copy(instanceId = "b".repeat(32)),
         )) {
-            publish(live, connection.copy(closePaneResult = ClosePaneResult(unrelated, ChangeOutcome.REJECTED)))
+            publish(live, connection.copy(feedback = WorkspaceFeedback(closePaneResult = ClosePaneResult(unrelated, ChangeOutcome.REJECTED))))
             runCurrent()
             assertNull(model.uiState.value.header.closeNotice)
         }
@@ -325,7 +325,7 @@ class ChatViewModelTest {
 
     private fun createViewModel() = ChatViewModel(actions).also { models += it }
 
-    private fun publish(pane: PanePreview, state: ConnectionState = connection) {
+    private fun publish(pane: PanePreview, state: WorkspaceState = connection) {
         actions.presentation.value = WorkspacePresentation(state = state, pane = pane)
     }
 

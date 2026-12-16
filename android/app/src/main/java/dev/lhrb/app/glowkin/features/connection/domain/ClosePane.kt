@@ -14,7 +14,7 @@ data class ClosePaneResult(val target: ClosePaneTarget, val outcome: ChangeOutco
 
 internal val PiInstanceId = Regex("[0-9a-f]{32}")
 
-fun ConnectionState.closePaneTarget(row: WorkspacePane): ClosePaneTarget? {
+fun WorkspaceState.closePaneTarget(row: WorkspacePane): ClosePaneTarget? {
     val endpoint = endpoint ?: return null
     val snapshot = snapshot ?: return null
     if (!snapshot.closePaneEnabled || needsReconciliation) return null

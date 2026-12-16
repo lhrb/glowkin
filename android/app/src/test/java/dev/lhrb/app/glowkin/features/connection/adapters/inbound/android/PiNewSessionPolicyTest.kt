@@ -11,7 +11,7 @@ class PiNewSessionPolicyTest {
     private val target = PaneTarget(session, "window", "pane")
     private val window = WorkspacePane("window", "name", "pane")
     private val workspace = Workspace.Ready(session, "name", listOf(window))
-    private val state = ConnectionState(endpoint, ConnectionStatus.CONNECTED, Snapshot("bridge", workspace))
+    private val state = WorkspaceState(endpoint, ConnectionStatus.CONNECTED, Snapshot("bridge", workspace))
     private val chat = PiChatSnapshot("pi", "draft", "", emptyList(), null, PiActivity.IDLE, false, true)
     private val route = PiPaneRoute.Chat(chat.instanceId, chat)
     private val selection = PaneSelection(endpoint, target, "bridge", route)

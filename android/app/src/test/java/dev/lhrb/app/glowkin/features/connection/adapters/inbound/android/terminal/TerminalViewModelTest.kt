@@ -208,11 +208,11 @@ class TerminalViewModelTest {
 
     private fun createViewModel() = TerminalViewModel(actions).also { viewModel = it }
 
-    private fun publish(pane: PanePreview, state: ConnectionState = connection()) {
+    private fun publish(pane: PanePreview, state: WorkspaceState = connection()) {
         actions.presentation.value = WorkspacePresentation(state = state, pane = pane)
     }
 
-    private fun connection(inputEnabled: Boolean = true, selectedRow: WorkspacePane = row) = ConnectionState(
+    private fun connection(inputEnabled: Boolean = true, selectedRow: WorkspacePane = row) = WorkspaceState(
         endpoint = endpoint,
         status = ConnectionStatus.CONNECTED,
         snapshot = Snapshot(

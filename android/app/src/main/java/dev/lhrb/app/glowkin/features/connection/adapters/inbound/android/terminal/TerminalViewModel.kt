@@ -92,7 +92,7 @@ private fun WorkspacePresentation.toTerminalUiState(): TerminalUiState {
     val chosen = pane.selection?.takeIf { it.terminal } ?: return TerminalUiState()
     val terminal = pane.terminal ?: return TerminalUiState()
     val snapshot = state.snapshot?.takeIf { state.endpoint == chosen.endpoint && it.revision == chosen.revision }
-    val close = state.closePaneResult?.target
+    val close = state.feedback.closePaneResult?.target
     val showCloseNotice = close != null && close.endpoint == chosen.endpoint && close.pane == chosen.target &&
         close.bridgeRevision == chosen.revision && close.instanceId == null
     return TerminalUiState(

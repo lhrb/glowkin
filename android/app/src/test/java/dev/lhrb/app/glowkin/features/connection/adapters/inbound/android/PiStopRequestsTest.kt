@@ -9,7 +9,7 @@ class PiStopRequestsTest {
     private val session = SessionTarget("session", "generation")
     private val target = PaneTarget(session, "window", "pane")
     private val workspace = Workspace.Ready(session, "work", listOf(WorkspacePane("window", "Pi", "pane")))
-    private val state = ConnectionState(endpoint, ConnectionStatus.CONNECTED, Snapshot("bridge", workspace))
+    private val state = WorkspaceState(endpoint, ConnectionStatus.CONNECTED, Snapshot("bridge", workspace))
     private val run = PiStopRun("pi", "a".repeat(32))
     private val working = PiChatSnapshot(run.instanceId, "draft", "PC text", emptyList(), null,
         PiActivity.WORKING, queued = true, inputEnabled = true, stopRevision = run.revision)

@@ -10,7 +10,7 @@ class PiCommandRouteTest {
         val session = SessionTarget("session", "generation")
         val target = PaneTarget(session, "window", "pane")
         val workspace = Workspace.Ready(session, "name", listOf(WorkspacePane("window", "name", "pane")))
-        val state = ConnectionState(endpoint, ConnectionStatus.CONNECTED, Snapshot("bridge", workspace))
+        val state = WorkspaceState(endpoint, ConnectionStatus.CONNECTED, Snapshot("bridge", workspace))
         val chosen = PaneSelection(endpoint, target, "bridge")
         val chat = PiChatSnapshot("instance", "draft", "local PC draft", emptyList(), null, PiActivity.IDLE, false, true)
         assertFalse(chosen.confirmsCommandRoute(state, "instance"))

@@ -4,7 +4,7 @@ import androidx.lifecycle.viewModelScope
 import dev.lhrb.app.glowkin.features.connection.domain.ChangeOutcome
 import dev.lhrb.app.glowkin.features.connection.domain.ClosePaneTarget
 import dev.lhrb.app.glowkin.features.connection.domain.ConnectionError
-import dev.lhrb.app.glowkin.features.connection.domain.ConnectionState
+import dev.lhrb.app.glowkin.features.connection.domain.WorkspaceState
 import dev.lhrb.app.glowkin.features.connection.domain.ConnectionStatus
 import dev.lhrb.app.glowkin.features.connection.domain.Endpoint
 import dev.lhrb.app.glowkin.features.connection.domain.PaneMode
@@ -50,7 +50,7 @@ class AgentListViewModelTest {
     }
 
     @Test fun initializesFromCurrentLoadingResultAndUpdatesToEmptyWithoutCollectors() = runTest {
-        val loading = ConnectionState(status = ConnectionStatus.CONNECTING)
+        val loading = WorkspaceState(status = ConnectionStatus.CONNECTING)
         val model = createViewModel(loading)
 
         val initial = model.uiState.value
@@ -119,7 +119,7 @@ class AgentListViewModelTest {
         assertEquals(error, model.uiState.value.actionError)
         assertNull(model.uiState.value.launchMessage)
 
-        actions.agentListResult.value = AgentListResult(connection = connected.copy(startAgentOutcome = ChangeOutcome.APPLIED))
+        actions.agentListResult.value = AgentListResult(connection = connected.copy(feedback = connected.feedback.copy(startAgentOutcome = ChangeOutcome.APPLIED)))
         runCurrent()
 
         assertNull(model.uiState.value.actionError)
@@ -150,12 +150,12 @@ class AgentListViewModelTest {
         assertEquals(listOf(closeTarget), actions.closes)
     }
 
-    private fun createViewModel(connection: ConnectionState): AgentListViewModel {
+    private fun createViewModel(connection: WorkspaceState): AgentListViewModel {
         actions.agentListResult.value = AgentListResult(connection = connection)
         return AgentListViewModel(actions).also { viewModel = it }
     }
 
-    private fun ready(panes: List<WorkspacePane> = listOf(agent, terminal)) = ConnectionState(
+    private fun ready(panes: List<WorkspacePane> = listOf(agent, terminal)) = WorkspaceState(
         endpoint = Endpoint.parse("localhost", 8080),
         status = ConnectionStatus.CONNECTED,
         snapshot = Snapshot(
@@ -169,8 +169,8 @@ class AgentListViewModelTest {
     private class FakeActions : AgentListActions {
         override val agentListResult = MutableStateFlow(AgentListResult())
         var retryCalls = 0
-        val starts = mutableListOf<Pair<ConnectionState, WorkspacePane>>()
-        val selections = mutableListOf<Pair<ConnectionState, PaneTarget>>()
+        val starts = mutableListOf<Pair<WorkspaceState, WorkspacePane>>()
+        val selections = mutableListOf<Pair<WorkspaceState, PaneTarget>>()
         val closes = mutableListOf<ClosePaneTarget>()
         var selectionAccepted = false
 
@@ -178,11 +178,11 @@ class AgentListViewModelTest {
             retryCalls++
         }
 
-        override fun startAgent(shown: ConnectionState, anchor: WorkspacePane) {
+        override fun startAgent(shown: WorkspaceState, anchor: WorkspacePane) {
             starts += shown to anchor
         }
 
-        override fun selectPane(shown: ConnectionState, target: PaneTarget): Boolean {
+        override fun selectPane(shown: WorkspaceState, target: PaneTarget): Boolean {
             selections += shown to target
             return selectionAccepted
         }
