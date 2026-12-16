@@ -99,6 +99,8 @@ private fun AgentListPreview(
                 onStartAgent = {},
                 modifier = Modifier.padding(padding).consumeWindowInsets(padding),
                 initialTab = initialTab,
+                onOpenProject = {},
+                onResumeSavedChat = {},
             )
         }
     }

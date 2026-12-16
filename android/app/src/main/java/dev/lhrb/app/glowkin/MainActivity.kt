@@ -23,12 +23,20 @@ import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.AgentLi
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.BridgeSettingsRoute
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.BridgeSettingsViewModel
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChangesViewModel
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChatUiState
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ChatViewModel
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ConnectionController
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ConnectionViewModel
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.HistoryViewModel
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PiSendNotice
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.TerminalViewModel
+import dev.lhrb.app.glowkin.features.connection.domain.PiActivity
 import dev.lhrb.app.glowkin.features.openproject.adapters.inbound.android.ProjectPickerViewModel
+import dev.lhrb.app.glowkin.features.resumechat.adapters.inbound.android.ResumeChatDemo
+import dev.lhrb.app.glowkin.features.resumechat.adapters.inbound.android.ResumeChatRoute
+import dev.lhrb.app.glowkin.features.resumechat.adapters.inbound.android.ResumeChatViewModel
+import dev.lhrb.app.glowkin.features.resumechat.adapters.inbound.android.ResumeScope
+import dev.lhrb.app.glowkin.features.resumechat.adapters.inbound.android.ResumedDemoChat
 import dev.lhrb.app.glowkin.ui.theme.GlowkinTheme
 
 @AndroidEntryPoint
@@ -42,6 +50,9 @@ class MainActivity : ComponentActivity() {
         viewModelFactory { initializer { AgentListViewModel(connection) } }
     }
     private val projectPickerViewModel: ProjectPickerViewModel by viewModels()
+    private val resumeChatViewModel: ResumeChatViewModel by viewModels {
+        viewModelFactory { initializer { ResumeChatViewModel(ResumeChatDemo::load, ResumeChatDemo::resume) } }
+    }
     private val chatViewModel: ChatViewModel by viewModels {
         viewModelFactory { initializer { ChatViewModel(connection) } }
     }
@@ -82,6 +93,12 @@ class MainActivity : ComponentActivity() {
                     backStack.removeLastOrNull()
                 }
                 BridgeSettings -> if (bridgeSettingsViewModel.leaveSettings()) backStack.removeLastOrNull()
+                is ResumeSavedChat -> {
+                    SoftwareKeyboardControllerCompat(view).hide()
+                    resumeChatViewModel.leave()
+                    backStack.removeLastOrNull()
+                }
+                is DemoChat -> backStack.removeLastOrNull()
             }
         }
         val openConnection: () -> Unit = {
@@ -114,6 +131,11 @@ class MainActivity : ComponentActivity() {
                                 onPaneOpened = { target -> backStack.add(PaneDetail(target.windowId, target.paneId)) },
                                 modifier = modifier,
                                 onOpenProject = openProject,
+                                onResumeSavedChat = {
+                                    if (backStack.last() == Agents && !bridgeSettingsViewModel.isRecoveryGated()) {
+                                        backStack.add(ResumeSavedChat(inCurrentFolder = false))
+                                    }
+                                },
                             )
                         }
                     }
@@ -142,7 +164,42 @@ class MainActivity : ComponentActivity() {
                         changesViewModel = changesViewModel,
                         terminalViewModel = terminalViewModel,
                         onBack = goBack,
+                        onResumeInFolder = {
+                            if (backStack.last() == destination) {
+                                SoftwareKeyboardControllerCompat(view).hide()
+                                backStack.add(ResumeSavedChat(inCurrentFolder = true))
+                            }
+                        },
                     )
+                }
+                entry<ResumeSavedChat> { destination ->
+                    val scope = if (destination.inCurrentFolder) ResumeScope.CURRENT_FOLDER else ResumeScope.ALL_PROJECTS
+                    val blocker = if (destination.inCurrentFolder) {
+                        val chat by chatViewModel.uiState.collectAsStateWithLifecycle()
+                        val source = backStack.getOrNull(backStack.lastIndex - 1) as? PaneDetail
+                        val pane = presentation.pane
+                        val selection = pane.selection
+                        chat.takeIf {
+                            source != null && selection != null && selection.target.windowId == source.windowId &&
+                                selection.target.paneId == source.paneId && it.selectionKey === selection.uiKey &&
+                                it.instanceId == pane.chat?.instanceId
+                        }.resumeBlocker()
+                    } else null
+                    ResumeChatRoute(
+                        resumeChatViewModel, scope, blocker,
+                        onBack = { if (backStack.last() == destination) goBack() },
+                        onOpened = { chat ->
+                            if (backStack.last() == destination) {
+                                resumeChatViewModel.leave()
+                                backStack[backStack.lastIndex] = DemoChat(chat.id)
+                            }
+                        },
+                    )
+                }
+                entry<DemoChat> { destination ->
+                    ResumeChatDemo.chats.firstOrNull { it.id == destination.sampleId }?.let {
+                        ResumedDemoChat(it, onBack = { if (backStack.last() == destination) goBack() })
+                    }
                 }
             },
         )
@@ -156,6 +213,21 @@ class MainActivity : ComponentActivity() {
             entries = if (connectionGate) entries.takeLast(1) else entries,
             onBack = goBack,
         )
+    }
+
+    private fun ChatUiState?.resumeBlocker(): String? {
+        val transcript = this?.transcript
+        return when {
+            this == null || transcript == null -> "The current chat is unavailable. Go back to check it."
+            !transcript.draft.isNullOrEmpty() || !draftRecovery.isNullOrEmpty() || !commands?.text.isNullOrEmpty() ->
+                "Go back and send or clear your draft before switching chats."
+            transcript.queued || transcript.activity?.let { it != PiActivity.IDLE } == true || sending ||
+                sendNotice == PiSendNotice.HandedToPi || commands?.running == true || transcript.pendingDraft ||
+                transcript.settingModel || sessionActionsLocked || stop.pending ->
+                "The current chat is busy. Wait until it’s idle before switching chats."
+            transcript.activity == null -> "The current chat is unavailable. Go back to check it."
+            else -> null
+        }
     }
 
     override fun onStart() {

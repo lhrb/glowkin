@@ -133,6 +133,7 @@ internal fun PiChatDetail(
     commandSendReady: Boolean = true,
     showNewSession: Boolean = false,
     onNewSession: (() -> Boolean)? = null,
+    onResumeInFolder: (() -> Unit)? = null,
     sessionActionsLocked: Boolean = false,
     sessionFeedback: @Composable () -> Unit = {},
     stop: PiStopView = PiStopView(),
@@ -304,6 +305,7 @@ internal fun PiChatDetail(
                     onNewSession = onNewSession?.let { start ->
                         { if (start()) SoftwareKeyboardControllerCompat(view).hide() }
                     },
+                    onResumeInFolder = onResumeInFolder,
                     onCommandStarted = {
                         SoftwareKeyboardControllerCompat(view).hide()
                         jumpToLatest()
@@ -333,6 +335,7 @@ internal fun PiComposer(
     onCommandStarted: () -> Unit = {},
     showNewSession: Boolean = false,
     onNewSession: (() -> Unit)? = null,
+    onResumeInFolder: (() -> Unit)? = null,
     currentDraftText: (() -> String?)? = null,
 ) {
     var focused by remember { mutableStateOf(initiallyFocused) }
@@ -372,7 +375,8 @@ internal fun PiComposer(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Box {
-                    IconButton(onClick = { menuOpen = true }, enabled = commandState?.running != true) {
+                    val commandRunning = commandState?.running == true
+                    IconButton(onClick = { menuOpen = true }, enabled = !commandRunning || onResumeInFolder != null) {
                         Icon(painterResource(R.drawable.ic_add), contentDescription = "More actions")
                     }
                     DropdownMenu(
@@ -382,23 +386,29 @@ internal fun PiComposer(
                         containerColor = colors.surfaceContainerHigh,
                     ) {
                         if (commandActions != null) {
-                            DropdownMenuItem(text = { Text("Commands") }, onClick = {
+                            DropdownMenuItem(text = { Text("Commands") }, enabled = !commandRunning, onClick = {
                                 menuOpen = false
                                 commandActions.browse()
                                 focusRequest++
                             })
-                        } else if (!showNewSession) {
+                        } else if (!showNewSession && onResumeInFolder == null) {
                             PiComposerExampleAction { menuOpen = false }
                         }
                         if (showNewSession) {
                             DropdownMenuItem(
                                 text = { Text("New session") },
-                                enabled = onNewSession != null,
+                                enabled = onNewSession != null && !commandRunning,
                                 onClick = {
                                     menuOpen = false
                                     onNewSession?.invoke()
                                 },
                             )
+                        }
+                        if (onResumeInFolder != null) {
+                            DropdownMenuItem(text = { Text("Resume in this folder") }, onClick = {
+                                menuOpen = false
+                                onResumeInFolder()
+                            })
                         }
                     }
                 }

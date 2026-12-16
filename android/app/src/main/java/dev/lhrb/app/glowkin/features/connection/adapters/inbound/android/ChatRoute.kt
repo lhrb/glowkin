@@ -27,7 +27,13 @@ import dev.lhrb.app.glowkin.PiSendControls
 import dev.lhrb.app.glowkin.PiStopFeedback
 
 @Composable
-internal fun ChatRoute(viewModel: ChatViewModel, selectionKey: Any, instanceId: String?, modifier: Modifier) {
+internal fun ChatRoute(
+    viewModel: ChatViewModel,
+    selectionKey: Any,
+    instanceId: String?,
+    modifier: Modifier,
+    onResumeInFolder: () -> Unit,
+) {
     val shown by viewModel.uiState.collectAsStateWithLifecycle()
     val state = shown
     if (state.selectionKey !== selectionKey || state.instanceId != instanceId) {
@@ -105,6 +111,7 @@ internal fun ChatRoute(viewModel: ChatViewModel, selectionKey: Any, instanceId: 
             commandSendReady = transcript.commandSendReady,
             showNewSession = transcript.showNewSession,
             onNewSession = if (transcript.newSessionDraft != null) ({ viewModel.newSession(state) }) else null,
+            onResumeInFolder = onResumeInFolder,
             sessionActionsLocked = state.sessionActionsLocked,
             sessionFeedback = sessionFeedback,
         )

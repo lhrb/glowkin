@@ -12,6 +12,7 @@ import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -132,6 +133,7 @@ internal fun AgentListScreen(
     onPaneOpened: (PaneTarget) -> Unit,
     modifier: Modifier = Modifier,
     onOpenProject: (() -> Unit)? = null,
+    onResumeSavedChat: (() -> Unit)? = null,
 ) {
     val shown by viewModel.uiState.collectAsStateWithLifecycle()
     // Capture the same value that renders this list for target validation.
@@ -146,6 +148,7 @@ internal fun AgentListScreen(
         onStartAgent = { anchor -> if (isActive()) viewModel.startAgent(state, anchor) },
         modifier = modifier,
         onOpenProject = onOpenProject,
+        onResumeSavedChat = onResumeSavedChat,
         onClosePane = { target -> if (isActive()) viewModel.closePane(target) },
     )
 }
@@ -162,6 +165,7 @@ internal fun AgentList(
     initialTab: AgentListTab = AgentListTab.AGENTS,
     onOpenProject: (() -> Unit)? = null,
     onClosePane: ((ClosePaneTarget) -> Unit)? = null,
+    onResumeSavedChat: (() -> Unit)? = null,
 ) {
     val state = uiState.connection
     val mutating = uiState.mutating
@@ -239,12 +243,18 @@ internal fun AgentList(
             }
         }
         if (!showTerminals) {
-            Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+            FlowRow(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 OutlinedButton(
                     onClick = { onOpenProject?.invoke() },
                     enabled = onOpenProject != null && !mutating,
                 ) {
                     Text("Open project")
+                }
+                if (onResumeSavedChat != null) {
+                    TextButton(onClick = onResumeSavedChat, enabled = !mutating) { Text("Resume saved chat") }
                 }
             }
         }

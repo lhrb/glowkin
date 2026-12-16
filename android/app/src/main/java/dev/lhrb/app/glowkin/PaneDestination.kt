@@ -37,6 +37,7 @@ internal fun PaneDestination(
     changesViewModel: ChangesViewModel,
     terminalViewModel: TerminalViewModel,
     onBack: () -> Unit,
+    onResumeInFolder: () -> Unit,
 ) {
     val pane = preview.takeIf {
         val target = it.selection?.target
@@ -78,7 +79,8 @@ internal fun PaneDestination(
         } else {
             Column(modifier.fillMaxSize()) {
                 ClosePaneNotice(header.closeNotice, Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
-                PaneTabs(pane, chosen, state, chatViewModel, historyViewModel, changesViewModel, Modifier.weight(1f))
+                PaneTabs(pane, chosen, state, chatViewModel, historyViewModel, changesViewModel,
+                    Modifier.weight(1f), onResumeInFolder)
             }
         }
     }
@@ -93,6 +95,7 @@ private fun PaneTabs(
     historyViewModel: HistoryViewModel,
     changesViewModel: ChangesViewModel,
     modifier: Modifier,
+    onResumeInFolder: () -> Unit,
 ) {
     val target = pane.liveWorkspaceTarget(state)
     val shownChanges by changesViewModel.uiState.collectAsStateWithLifecycle()
@@ -128,7 +131,7 @@ private fun PaneTabs(
             )
             when (tab) {
                 PiPaneTab.CHAT -> chatState.SaveableStateProvider("chat") {
-                    ChatRoute(chatViewModel, chosen.uiKey, pane.chat?.instanceId, Modifier.weight(1f))
+                    ChatRoute(chatViewModel, chosen.uiKey, pane.chat?.instanceId, Modifier.weight(1f), onResumeInFolder)
                 }
                 PiPaneTab.HISTORY -> Unit
                 PiPaneTab.CHANGES -> ChangesRoute(
