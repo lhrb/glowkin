@@ -78,6 +78,34 @@ class AgentEntryTest {
         assertChatTarget(server.lastChatRead!!, "%2", null)
     }
 
+    @Test fun terminalDraftDoesNotCarryOverWhenThePaneBecomesPiChat() = withApp { server, activity ->
+        server.paneBMode = "terminal"
+        click("Terminals")
+        awaitText(PaneBPath)
+        click(PaneBPath)
+        awaitText("TERMINAL_ONLY_MARKER")
+        val command = compose.onNode(hasSetTextAction() and hasText("Command"))
+        val terminalDraft = "echo terminal-only draft"
+        command.performTextReplacement(terminalDraft)
+        command.assertTextContains(terminalDraft)
+
+        val pcDraft = "Existing PC draft"
+        server.piChat = chat(pcDraft, messages = listOf(chatUser("message", "Pi conversation")))
+            .put("instanceId", PaneBPiInstance)
+        server.paneBMode = "pi"
+
+        awaitText("Pi conversation")
+        compose.waitUntil(conditionDescription = "Pi Send is enabled", timeoutMillis = 8_000) {
+            compose.onAllNodes(hasContentDescription("Send") and isEnabled()).fetchSemanticsNodes().isNotEmpty()
+        }
+        awaitDraft(activity, pcDraft)
+        command.assertDoesNotExist()
+        compose.onNodeWithText("TERMINAL_ONLY_MARKER").assertDoesNotExist()
+        assertEquals("No automatic terminal input", 0, server.inputCount)
+        assertEquals("No automatic Pi draft edit", 0, server.piEditCount)
+        assertEquals("No automatic Pi send", 0, server.piSendCount)
+    }
+
     private fun assertChatTarget(body: JSONObject, pane: String, instance: String?) {
         assertEquals(pane, body.getString("paneId"))
         assertEquals(if (pane == "%1") "@1" else "@2", body.getString("windowId"))
@@ -562,6 +590,7 @@ class AgentEntryTest {
         val activeFeeds = AtomicInteger()
         @Volatile var legacyDraft = false
         @Volatile var failSnapshots = false
+        @Volatile var paneBMode: String? = null
         @Volatile var snapshotRequests = 0
             private set
         val reads = LinkedBlockingQueue<Read>()
@@ -720,9 +749,15 @@ class AgentEntryTest {
 
         private fun snapshot(): String {
             val capability = inputCapability?.let { "\"paneInputEnabled\":$it," } ?: ""
-            return """{$capability"protocolVersion":1,"revision":"$revision","workspace":{"status":"ready",
-                "session":{"id":"${'$'}0","name":"work","generation":"123-456","panes":[
-                {"windowId":"@1","name":"Pane A","paneId":"%1"},{"windowId":"@2","name":"Pane B","paneId":"%2"}]}}}"""
+            val mode = paneBMode
+            val paneBDetails = when (mode) {
+                "terminal" -> ""","mode":"terminal","workingDirectory":"$PaneBPath""""
+                "pi" -> ""","mode":"pi","piInstanceId":"$PaneBPiInstance""""
+                else -> ""
+            }
+            return """{$capability"protocolVersion":1,"revision":"$revision","terminalInputEnabled":${mode != null},
+                "workspace":{"status":"ready","session":{"id":"${'$'}0","name":"work","generation":"123-456","panes":[
+                {"windowId":"@1","name":"Pane A","paneId":"%1"},{"windowId":"@2","name":"Pane B","paneId":"%2"$paneBDetails}]}}}"""
         }
 
         override fun close() {
@@ -738,3 +773,6 @@ class AgentEntryTest {
         }
     }
 }
+
+private const val PaneBPath = "/fixtures/pane-b"
+private val PaneBPiInstance = "b".repeat(32)

@@ -27,8 +27,7 @@ import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.setting
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.changes.ChangesViewModel
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.chat.ChatUiState
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.chat.ChatViewModel
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ConnectionController
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ConnectionViewModel
+import dev.lhrb.app.glowkin.bridge.BridgeViewModel
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.history.HistoryViewModel
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PiSendNotice
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.terminal.TerminalViewModel
@@ -44,35 +43,35 @@ import dev.lhrb.app.glowkin.ui.theme.GlowkinTheme
 
 @AndroidEntryPoint
 class MainActivity : ComponentActivity() {
-    private val viewModel: ConnectionViewModel by viewModels()
-    private val connection: ConnectionController get() = viewModel.connection
+    private val viewModel: BridgeViewModel by viewModels()
+    private val workspace get() = viewModel.workspace
     private val bridgeSettingsViewModel: BridgeSettingsViewModel by viewModels {
-        viewModelFactory { initializer { BridgeSettingsViewModel(connection, createSavedStateHandle()) } }
+        viewModelFactory { initializer { BridgeSettingsViewModel(viewModel.connection, createSavedStateHandle()) } }
     }
     private val agentListViewModel: AgentListViewModel by viewModels {
-        viewModelFactory { initializer { AgentListViewModel(connection) } }
+        viewModelFactory { initializer { AgentListViewModel(workspace) } }
     }
     private val projectPickerViewModel: ProjectPickerViewModel by viewModels()
     private val resumeChatViewModel: ResumeChatViewModel by viewModels {
         viewModelFactory { initializer { ResumeChatViewModel(ResumeChatDemo::load, ResumeChatDemo::resume) } }
     }
     private val chatViewModel: ChatViewModel by viewModels {
-        viewModelFactory { initializer { ChatViewModel(connection) } }
+        viewModelFactory { initializer { ChatViewModel(workspace) } }
     }
     private val historyViewModel: HistoryViewModel by viewModels {
-        viewModelFactory { initializer { HistoryViewModel(connection) } }
+        viewModelFactory { initializer { HistoryViewModel(workspace) } }
     }
     private val changesViewModel: ChangesViewModel by viewModels {
-        viewModelFactory { initializer { ChangesViewModel(connection) } }
+        viewModelFactory { initializer { ChangesViewModel(workspace) } }
     }
     private val terminalViewModel: TerminalViewModel by viewModels {
-        viewModelFactory { initializer { TerminalViewModel(connection) } }
+        viewModelFactory { initializer { TerminalViewModel(workspace) } }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        connection.attachActivity()
+        viewModel.attachActivity()
         setContent {
             GlowkinTheme {
                 AppNavigation()
@@ -82,7 +81,7 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun AppNavigation() {
-        val presentation by connection.presentation.collectAsStateWithLifecycle()
+        val presentation by workspace.presentation.collectAsStateWithLifecycle()
         val settings by bridgeSettingsViewModel.uiState.collectAsStateWithLifecycle()
         val backStack = rememberNavBackStack(Agents)
         val active = backStack.last()
@@ -92,7 +91,7 @@ class MainActivity : ComponentActivity() {
             when (backStack.last()) {
                 is PaneDetail -> {
                     SoftwareKeyboardControllerCompat(view).hide()
-                    connection.clearPane()
+                    workspace.clearPane()
                     backStack.removeLastOrNull()
                 }
                 BridgeSettings -> if (bridgeSettingsViewModel.leaveSettings()) backStack.removeLastOrNull()
@@ -107,7 +106,7 @@ class MainActivity : ComponentActivity() {
         val openConnection: () -> Unit = {
             when (backStack.last()) {
                 is PaneDetail -> {
-                    connection.clearPane()
+                    workspace.clearPane()
                     backStack[backStack.lastIndex] = BridgeSettings
                 }
                 Agents -> backStack.add(BridgeSettings)
@@ -235,11 +234,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        connection.start()
+        viewModel.start()
     }
 
     override fun onStop() {
-        connection.stop()
+        viewModel.stop()
         super.onStop()
     }
 }

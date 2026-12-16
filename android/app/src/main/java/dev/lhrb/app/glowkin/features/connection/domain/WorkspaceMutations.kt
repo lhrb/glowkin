@@ -1,5 +1,9 @@
 package dev.lhrb.app.glowkin.features.connection.domain
 
+internal interface WorkspaceBridge : WorkspaceWriteGate {
+    val state: WorkspaceState
+}
+
 /** Validation and feedback run at admission/completion, under the bridge's session lock. */
 internal interface WorkspaceWriteGate {
     fun admitWrite(

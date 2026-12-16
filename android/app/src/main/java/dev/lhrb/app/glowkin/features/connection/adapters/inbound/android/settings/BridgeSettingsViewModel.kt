@@ -10,18 +10,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
-
-internal data class BridgeStatus(
-    val endpoint: Endpoint? = null,
-    val status: ConnectionStatus = ConnectionStatus.DISCONNECTED,
-    val revision: String? = null,
-    val stale: Boolean = false,
-    val failure: ConnectionError? = null,
-    val error: String? = null,
-    val uncertainMessage: String? = null,
-    val busy: Boolean = false,
-    val recovering: Boolean = true,
-)
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.BridgeStatus
 
 internal interface BridgeSettingsActions {
     val bridgeStatus: StateFlow<BridgeStatus>

@@ -1,30 +1,22 @@
 package dev.lhrb.app.glowkin.bridge
 
 import dev.lhrb.app.glowkin.features.connection.domain.*
-import dev.lhrb.app.glowkin.features.connection.domain.ports.EndpointStorePort
 import dev.lhrb.app.glowkin.features.connection.domain.ports.SnapshotTransportPort
 
 /** Blocking ports belong on a worker. Invalidation never waits for an in-flight read. */
-internal class BridgeSession(private val store: EndpointStorePort, private val transport: SnapshotTransportPort) : WorkspaceWriteGate {
+internal class BridgeSession(initialEndpoint: Endpoint?, private val transport: SnapshotTransportPort) : WorkspaceBridge {
     private val lock = Any()
-    private val saveLock = Any()
     private var generation = 0L
     private var endpointGeneration = 0L
     private var changeInFlight = false
-    @Volatile var state = WorkspaceState(endpoint = store.load())
+    @Volatile override var state = WorkspaceState(endpoint = initialEndpoint)
         private set
 
-    fun saveEndpoint(host: String, port: Int) {
-        val endpoint = Endpoint.parse(host, port)
-        synchronized(saveLock) {
-            store.save(endpoint)
-            synchronized(lock) {
-                generation++
-                endpointGeneration++
-                changeInFlight = false
-                state = WorkspaceState(endpoint = endpoint)
-            }
-        }
+    fun replaceEndpoint(endpoint: Endpoint) = synchronized(lock) {
+        generation++
+        endpointGeneration++
+        changeInFlight = false
+        state = WorkspaceState(endpoint = endpoint)
     }
 
     fun connect() = refresh(connecting = true)

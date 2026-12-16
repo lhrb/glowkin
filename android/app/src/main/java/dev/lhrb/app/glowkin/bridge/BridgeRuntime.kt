@@ -2,10 +2,12 @@ package dev.lhrb.app.glowkin.bridge
 
 import android.os.Handler
 import android.os.Looper
-import dagger.Lazy
 import dev.lhrb.app.glowkin.features.connection.domain.WorkspaceState
 import dev.lhrb.app.glowkin.features.connection.domain.ConnectionStatus
 import dev.lhrb.app.glowkin.features.connection.domain.Endpoint
+import dev.lhrb.app.glowkin.features.connection.domain.WorkspaceBridge
+import dev.lhrb.app.glowkin.features.connection.domain.ports.SnapshotTransportPort
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.BridgeConnectionPort
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.Semaphore
@@ -17,7 +19,7 @@ internal enum class BridgeLifecycle(val clearsPane: Boolean) {
 }
 
 /** Retained bridge I/O. Inventory and the following workspace reads share one network lease. */
-internal class BridgeRuntime @Inject constructor(sessionProvider: Lazy<BridgeSession>) {
+internal class BridgeRuntime @Inject constructor(private val transport: SnapshotTransportPort) : BridgeConnectionPort {
     interface WorkspaceUpdates {
         fun beforeInvalidation()
         fun clearTransientReads()
@@ -30,9 +32,10 @@ internal class BridgeRuntime @Inject constructor(sessionProvider: Lazy<BridgeSes
 
     private lateinit var workspace: WorkspaceUpdates
 
-    fun bindWorkspace(updates: WorkspaceUpdates) {
+    fun bindWorkspace(updates: WorkspaceUpdates, loadEndpoint: () -> Endpoint?) {
         check(!::workspace.isInitialized)
         workspace = updates
+        worker.execute { session = BridgeSession(loadEndpoint(), transport) }
     }
 
     val worker = Executors.newSingleThreadScheduledExecutor()
@@ -40,8 +43,8 @@ internal class BridgeRuntime @Inject constructor(sessionProvider: Lazy<BridgeSes
     val feedWorker = Executors.newSingleThreadExecutor()
     val editWorker = Executors.newSingleThreadExecutor()
     val stopWorker = Executors.newSingleThreadExecutor()
-    @Volatile var session: BridgeSession? = null
-        private set
+    @Volatile private var session: BridgeSession? = null
+    val workspaceBridge: WorkspaceBridge? get() = session
     @Volatile var epoch = 0L
         private set
     private var polling: ScheduledFuture<*>? = null
@@ -59,13 +62,6 @@ internal class BridgeRuntime @Inject constructor(sessionProvider: Lazy<BridgeSes
     private val network = Semaphore(1)
     fun reserveNetwork(): Boolean = network.tryAcquire()
     fun releaseNetwork() = network.release()
-
-    init {
-        // Constructing the use case loads the saved endpoint; keep that I/O on the worker.
-        worker.execute {
-            session = sessionProvider.get()
-        }
-    }
 
     fun attachActivity() {
         // A recreated Activity can restore the destination backed by this retained selection.
@@ -90,24 +86,24 @@ internal class BridgeRuntime @Inject constructor(sessionProvider: Lazy<BridgeSes
         worker.shutdownNow()
     }
 
-    fun disconnect() {
+    override fun disconnect() {
         wanted = false
         invalidate(BridgeLifecycle.DISCONNECT)
     }
 
-    fun retry() {
+    override fun retry() {
         wanted = true
         schedule()
     }
 
-    fun replace(endpoint: Endpoint) {
+    override fun replaceEndpoint(persist: () -> Endpoint) {
         wanted = true
         invalidate(BridgeLifecycle.ENDPOINT_REPLACED)
         val token = epoch
         worker.execute {
             if (token != epoch) return@execute
             try {
-                session!!.saveEndpoint(endpoint.host, endpoint.port)
+                session!!.replaceEndpoint(persist())
                 publish(token)
                 main.post { if (token == epoch && foreground) schedule() }
             } catch (failure: IllegalStateException) {

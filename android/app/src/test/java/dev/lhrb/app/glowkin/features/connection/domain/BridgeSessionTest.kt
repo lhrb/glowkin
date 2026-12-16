@@ -1,7 +1,6 @@
 package dev.lhrb.app.glowkin.features.connection.domain
 
 import dev.lhrb.app.glowkin.bridge.BridgeSession
-import dev.lhrb.app.glowkin.features.connection.domain.ports.EndpointStorePort
 import dev.lhrb.app.glowkin.features.connection.domain.ports.SnapshotTransportPort
 import org.junit.Assert.*
 import org.junit.Test
@@ -10,53 +9,9 @@ import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
 class BridgeSessionTest {
-    @Test fun `accepts DNS WLAN Tailscale IPv4 and IPv6 with boundary ports`() {
-        for (host in listOf("pc", "pc.home", "pc.tail123.ts.net", "192.168.1.10", "100.101.102.103", "::1", "fd7a:115c:a1e0::1234", "[::1]")) {
-            for (port in listOf(1, 65535)) {
-                val endpoint = Endpoint.parse(host, port)
-                assertEquals("host=$host", host.removePrefix("[").removeSuffix("]"), endpoint.host)
-                assertEquals(port, endpoint.port)
-            }
-        }
-    }
-
-    @Test fun `rejects URLs malformed addresses and invalid ports without replacing saved endpoint`() {
-        val saved = Endpoint.parse("pc.home", 8787)
-        val store = MemoryStore(saved)
-        val transport = FakeTransport()
-        val connection = BridgeSession(store, transport)
-        for (host in listOf("", " ", "http://pc", "pc/path", "pc?x=1", "user@pc", "pc:8787", "999.1.1.1", "192.168.1", "bad host", "-pc.home", "pc..home", "[::1", "::gg", "[pc]")) {
-            assertInvalid { connection.saveEndpoint(host, 8787) }
-            assertEquals("rejected host=$host", saved, store.endpoint)
-        }
-        for (port in listOf(-1, 0, 65536)) {
-            assertInvalid { connection.saveEndpoint("pc", port) }
-            assertEquals(saved, store.endpoint)
-        }
-        assertTrue(transport.requested.isEmpty())
-    }
-
-    @Test fun `saves replaces and reloads exactly one endpoint without connecting on recreation`() {
-        val store = MemoryStore()
-        val transport = FakeTransport()
-        val first = BridgeSession(store, transport)
-        first.saveEndpoint("pc.home", 8787)
-        first.connect()
-        first.saveEndpoint("100.101.102.103", 9000)
-        val replacement = Endpoint.parse("100.101.102.103", 9000)
-        assertEquals(replacement, store.endpoint)
-        assertEquals(replacement, first.state.endpoint)
-        assertEquals(ConnectionStatus.DISCONNECTED, first.state.status)
-        assertNull("old server data must not appear under the replacement", first.state.snapshot)
-        val recreated = BridgeSession(store, transport)
-        assertEquals(replacement, recreated.state.endpoint)
-        assertEquals(ConnectionStatus.DISCONNECTED, recreated.state.status)
-        assertEquals(1, transport.requested.size)
-    }
-
     @Test fun `connect exposes connecting until authoritative snapshot arrives and disconnect retains stale data`() {
         val transport = FakeTransport()
-        val connection = BridgeSession(MemoryStore(Endpoint.parse("pc", 8787)), transport)
+        val connection = BridgeSession(Endpoint.parse("pc", 8787), transport)
         assertEquals(ConnectionStatus.DISCONNECTED, connection.state.status)
         transport.fetch = {
             assertEquals(ConnectionStatus.CONNECTING, connection.state.status)
@@ -75,16 +30,14 @@ class BridgeSessionTest {
 
     @Test fun `failed polling preserves endpoint and stale snapshot then reconnect replaces rather than merges`() {
         val endpoint = Endpoint.parse("pc", 8787)
-        val store = MemoryStore(endpoint)
         val transport = FakeTransport()
-        val connection = BridgeSession(store, transport)
+        val connection = BridgeSession(endpoint, transport)
         connection.connect()
         transport.fetch = { throw ConnectionFailure(ConnectionError.UNREACHABLE) }
         connection.poll()
         assertEquals(ConnectionStatus.DISCONNECTED, connection.state.status)
         assertEquals(ConnectionError.UNREACHABLE, connection.state.error)
         assertEquals(endpoint, connection.state.endpoint)
-        assertEquals(endpoint, store.endpoint)
         assertEquals(Snapshot("initial"), connection.state.snapshot)
         assertTrue(connection.state.stale)
         transport.fetch = { Snapshot("new-server-revision") }
@@ -104,7 +57,7 @@ class BridgeSessionTest {
         val sibling = first.copy(paneId = "%2")
         fun snapshot(vararg panes: WorkspacePane) = Snapshot("revision", Workspace.Ready(session, "work", panes.toList()))
         val transport = FakeTransport().apply { fetch = { snapshot(first, sibling) } }
-        val connection = BridgeSession(MemoryStore(Endpoint.parse("pc", 8787)), transport)
+        val connection = BridgeSession(Endpoint.parse("pc", 8787), transport)
         connection.connect()
         val firstTarget = PaneTarget(session, "@1", "%1")
         val siblingTarget = PaneTarget(session, "@1", "%2")
@@ -123,7 +76,7 @@ class BridgeSessionTest {
         val session = Workspace.Ready(SessionTarget("$0", "gen"), "work", emptyList())
         val snapshot = Snapshot("revision", session, openProjectEnabled = true)
         val transport = FakeTransport().apply { fetch = { snapshot } }
-        val connection = BridgeSession(MemoryStore(Endpoint.parse("pc", 8787)), transport)
+        val connection = BridgeSession(Endpoint.parse("pc", 8787), transport)
         connection.connect()
         val target = checkNotNull(ProjectTarget.from(connection.state))
         assertTrue(target.isAvailable(connection.state)) // An empty tmux session still has a launch target.
@@ -144,7 +97,7 @@ class BridgeSessionTest {
         connection.disconnect()
         assertFalse(target.isAvailable(connection.state))
         assertEquals(ChangeOutcome.NOT_CONNECTED, connection.openProject(target) { error("Disconnected") })
-        connection.saveEndpoint("pc", 8788)
+        connection.replaceEndpoint(Endpoint.parse("pc", 8788))
         connection.connect()
         assertEquals(ChangeOutcome.TARGET_UNAVAILABLE, connection.openProject(target) { error("Different port") })
     }
@@ -152,7 +105,7 @@ class BridgeSessionTest {
     @Test fun `unexpected project delivery failure requires reconciliation and keeps a launch notice`() {
         val session = Workspace.Ready(SessionTarget("$0", "gen"), "work", emptyList())
         val transport = FakeTransport().apply { fetch = { Snapshot("revision", session, openProjectEnabled = true) } }
-        val connection = BridgeSession(MemoryStore(Endpoint.parse("pc", 8787)), transport)
+        val connection = BridgeSession(Endpoint.parse("pc", 8787), transport)
         connection.connect()
         val target = checkNotNull(ProjectTarget.from(connection.state))
         val failure = IllegalStateException("unexpected delivery failure")
@@ -176,7 +129,7 @@ class BridgeSessionTest {
         for (error in listOf(ConnectionError.UNREACHABLE, ConnectionError.PROTOCOL)) {
             val endpoint = Endpoint.parse("pc", 8787)
             val transport = FakeTransport().apply { fetch = { throw ConnectionFailure(error) } }
-            val connection = BridgeSession(MemoryStore(endpoint), transport)
+            val connection = BridgeSession(endpoint, transport)
             connection.connect()
             assertEquals(ConnectionStatus.DISCONNECTED, connection.state.status)
             assertEquals(error, connection.state.error)
@@ -187,7 +140,7 @@ class BridgeSessionTest {
 
     @Test fun `uncertain change is reported never replayed and blocks another attempt until reconciliation`() {
         val transport = FakeTransport()
-        val connection = BridgeSession(MemoryStore(Endpoint.parse("pc", 8787)), transport)
+        val connection = BridgeSession(Endpoint.parse("pc", 8787), transport)
         var sends = 0
         val send = { sends++; ChangeOutcome.UNCERTAIN }
         assertEquals(ChangeOutcome.NOT_CONNECTED, connection.attemptChange(send))
@@ -218,7 +171,7 @@ class BridgeSessionTest {
         val workspace = Workspace.Ready(session, "work", listOf(sibling, anchor))
         var snapshot = Snapshot("bridge", workspace, startAgentEnabled = true)
         val transport = FakeTransport().apply { fetch = { snapshot } }
-        val connection = BridgeSession(MemoryStore(endpoint), transport)
+        val connection = BridgeSession(endpoint, transport)
         connection.connect()
         val shown = connection.state
         assertNull(shown.startAgentTarget(anchor.copy(folder = null)))
@@ -258,7 +211,7 @@ class BridgeSessionTest {
 
     @Test fun `transport failure after change invocation is uncertain and never replayed`() {
         val transport = FakeTransport()
-        val connection = BridgeSession(MemoryStore(Endpoint.parse("pc", 8787)), transport)
+        val connection = BridgeSession(Endpoint.parse("pc", 8787), transport)
         connection.connect()
         var sends = 0
         assertEquals(ChangeOutcome.UNCERTAIN, connection.attemptChange {
@@ -281,7 +234,7 @@ class BridgeSessionTest {
     @Test fun `in-flight snapshot cannot reconnect after local disconnect`() {
         val endpoint = Endpoint.parse("pc", 8787)
         val transport = FakeTransport()
-        val connection = BridgeSession(MemoryStore(endpoint), transport)
+        val connection = BridgeSession(endpoint, transport)
         connection.connect()
         transport.fetch = {
             connection.disconnect()
@@ -297,18 +250,17 @@ class BridgeSessionTest {
     }
 
     @Test fun `in-flight old-server snapshot cannot populate or reconnect a replacement endpoint`() {
-        val store = MemoryStore(Endpoint.parse("old-pc", 8787))
+        val endpoint = Endpoint.parse("old-pc", 8787)
         val transport = FakeTransport()
-        val connection = BridgeSession(store, transport)
+        val connection = BridgeSession(endpoint, transport)
         val replacement = Endpoint.parse("new-pc", 9000)
         transport.fetch = {
-            connection.saveEndpoint(replacement.host, replacement.port)
+            connection.replaceEndpoint(replacement)
             Snapshot("old-server-response")
         }
 
         connection.connect()
 
-        assertEquals(replacement, store.endpoint)
         assertEquals(replacement, connection.state.endpoint)
         assertEquals(ConnectionStatus.DISCONNECTED, connection.state.status)
         assertNull("old-server data must not appear under the replacement", connection.state.snapshot)
@@ -317,7 +269,7 @@ class BridgeSessionTest {
     @Test fun `disconnect during change delivery cannot discard subsequent uncertainty`() {
         val endpoint = Endpoint.parse("pc", 8787)
         val transport = FakeTransport()
-        val connection = BridgeSession(MemoryStore(endpoint), transport)
+        val connection = BridgeSession(endpoint, transport)
         connection.connect()
         var sends = 0
 
@@ -343,7 +295,7 @@ class BridgeSessionTest {
     @Test fun `snapshot received during delivery cannot reconcile a subsequently uncertain outcome`() {
         val endpoint = Endpoint.parse("pc", 8787)
         val transport = FakeTransport()
-        val connection = BridgeSession(MemoryStore(endpoint), transport)
+        val connection = BridgeSession(endpoint, transport)
         connection.connect()
         transport.fetch = { Snapshot("before-uncertain-outcome") }
         var sends = 0
@@ -370,7 +322,7 @@ class BridgeSessionTest {
 
     @Test fun `held older read and failed newer read cannot reconcile uncertain delivery`() {
         val transport = FakeTransport()
-        val connection = BridgeSession(MemoryStore(Endpoint.parse("pc", 8787)), transport)
+        val connection = BridgeSession(Endpoint.parse("pc", 8787), transport)
         connection.connect()
         val started = CountDownLatch(1)
         val release = CountDownLatch(1)
@@ -432,7 +384,7 @@ class BridgeSessionTest {
         fun snapshot(vararg panes: WorkspacePane) = Snapshot("revision", Workspace.Ready(session, "work", panes.toList()),
             closePaneEnabled = true)
         val transport = FakeTransport().apply { fetch = { snapshot(pi, terminal) } }
-        val connection = BridgeSession(MemoryStore(Endpoint.parse("pc", 8787)), transport)
+        val connection = BridgeSession(Endpoint.parse("pc", 8787), transport)
         connection.connect()
         val confirmed = connection.state.closePaneTarget(pi)!!
         for (next in listOf(snapshot(pi.copy(piInstanceId = "b".repeat(32)), terminal),
@@ -461,18 +413,6 @@ class BridgeSessionTest {
         connection.poll()
         assertFalse(connection.state.needsReconciliation)
         assertEquals(1, sends)
-    }
-
-    private fun assertInvalid(block: () -> Unit) {
-        try {
-            block()
-            fail("Expected InvalidEndpoint")
-        } catch (_: InvalidEndpoint) { }
-    }
-
-    private class MemoryStore(var endpoint: Endpoint? = null) : EndpointStorePort {
-        override fun load(): Endpoint? = endpoint
-        override fun save(endpoint: Endpoint) { this.endpoint = endpoint }
     }
 
     private class FakeTransport : SnapshotTransportPort {

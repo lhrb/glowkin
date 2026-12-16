@@ -7,7 +7,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.lhrb.app.glowkin.MainActivity
-import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.ConnectionViewModel
+import dev.lhrb.app.glowkin.bridge.BridgeViewModel
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -31,11 +31,11 @@ class ConnectionScreenTest {
         compose.onNodeWithText("Open shell").assertDoesNotExist()
         compose.onNodeWithText("Hostname or IP address").assertDoesNotExist()
 
-        lateinit var retained: ConnectionViewModel
-        scenario.onActivity { retained = ViewModelProvider(it)[ConnectionViewModel::class.java] }
+        lateinit var retained: BridgeViewModel
+        scenario.onActivity { retained = ViewModelProvider(it)[BridgeViewModel::class.java] }
         server.revision.set("after-recreation")
         scenario.recreate()
-        scenario.onActivity { assertSame(retained, ViewModelProvider(it)[ConnectionViewModel::class.java]) }
+        scenario.onActivity { assertSame(retained, ViewModelProvider(it)[BridgeViewModel::class.java]) }
         awaitText("Agents")
         openConnectionFromSettings()
         awaitText("Connected")

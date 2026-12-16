@@ -1,6 +1,7 @@
 package dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.settings
 
 import androidx.lifecycle.SavedStateHandle
+import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.BridgeStatus
 import androidx.lifecycle.viewModelScope
 import dev.lhrb.app.glowkin.features.connection.domain.ConnectionError
 import dev.lhrb.app.glowkin.features.connection.domain.ConnectionStatus
