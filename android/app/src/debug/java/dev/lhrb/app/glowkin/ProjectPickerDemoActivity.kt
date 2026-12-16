@@ -29,6 +29,7 @@ import dev.lhrb.app.glowkin.features.connection.domain.Workspace
 import dev.lhrb.app.glowkin.features.connection.domain.WorkspaceFolder
 import dev.lhrb.app.glowkin.features.connection.domain.WorkspacePane
 import dev.lhrb.app.glowkin.features.openproject.adapters.inbound.android.ProjectPickerViewModel
+import dev.lhrb.app.glowkin.features.openproject.adapters.inbound.android.WithProjectPicker
 import dev.lhrb.app.glowkin.features.openproject.domain.ProjectBridge
 import dev.lhrb.app.glowkin.features.openproject.domain.ProjectFolder
 import dev.lhrb.app.glowkin.features.openproject.domain.ProjectLaunch

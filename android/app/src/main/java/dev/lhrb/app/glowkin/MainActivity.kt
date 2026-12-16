@@ -32,6 +32,7 @@ import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.PiSendN
 import dev.lhrb.app.glowkin.features.connection.adapters.inbound.android.TerminalViewModel
 import dev.lhrb.app.glowkin.features.connection.domain.PiActivity
 import dev.lhrb.app.glowkin.features.openproject.adapters.inbound.android.ProjectPickerViewModel
+import dev.lhrb.app.glowkin.features.openproject.adapters.inbound.android.WithProjectPicker
 import dev.lhrb.app.glowkin.features.resumechat.adapters.inbound.android.ResumeChatDemo
 import dev.lhrb.app.glowkin.features.resumechat.adapters.inbound.android.ResumeChatRoute
 import dev.lhrb.app.glowkin.features.resumechat.adapters.inbound.android.ResumeChatViewModel

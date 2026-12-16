@@ -1,4 +1,4 @@
-package dev.lhrb.app.glowkin
+package dev.lhrb.app.glowkin.features.openproject.adapters.inbound.android
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -38,8 +38,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import dev.lhrb.app.glowkin.features.openproject.adapters.inbound.android.ProjectPickerUiState
-import dev.lhrb.app.glowkin.features.openproject.adapters.inbound.android.ProjectPickerViewModel
+import dev.lhrb.app.glowkin.R
 import dev.lhrb.app.glowkin.features.openproject.domain.ProjectBridge
 import dev.lhrb.app.glowkin.features.openproject.domain.ProjectFolder
 import dev.lhrb.app.glowkin.ui.theme.PlexMono
