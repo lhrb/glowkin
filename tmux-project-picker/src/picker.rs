@@ -15,9 +15,15 @@ pub(crate) struct Pane {
     pub target: Target,
     pub window_index: u32,
     pub pane_index: u32,
+    pub window_name: String,
+    pub window_flags: String,
+    pub window_panes: u32,
     pub cwd: PathBuf,
     pub label: String,
     pub agent: bool,
+    pub state: Option<&'static str>,
+    pub unread: bool,
+    pub topic: String,
     pub active: bool,
     pub visit: i128,
 }
@@ -81,7 +87,7 @@ impl Picker {
         for group in &mut groups {
             group
                 .panes
-                .sort_by_key(|pane| (!pane.agent, pane.window_index, pane.pane_index));
+                .sort_by_key(|pane| (pane.window_index, pane.pane_index));
         }
         let selection = groups
             .iter()
@@ -158,9 +164,15 @@ mod tests {
             },
             window_index: id / 10,
             pane_index: id % 10,
+            window_name: String::new(),
+            window_flags: String::new(),
+            window_panes: 1,
             cwd: cwd.into(),
             label: String::new(),
             agent,
+            state: None,
+            unread: false,
+            topic: String::new(),
             active,
             visit,
         }
@@ -171,10 +183,11 @@ mod tests {
         let panes = vec![
             pane(7, "/home/user/workspace-other/a", false, false, 0),
             pane(31, "/home/user/workspace/b", false, true, 0),
+            pane(22, "/home/user/workspace/b", false, false, 0),
             pane(21, "/home/user/workspace/a/sub", true, false, 0),
             pane(11, "/home/user/workspace/a", false, true, 0),
             pane(4, WORKSPACE, false, true, 0),
-            pane(20, "/home/user/workspace/a", true, true, 0),
+            pane(20, "/home/user/workspace/a", false, true, 0),
         ];
         let mut picker = Picker::new(panes, Path::new(WORKSPACE), 11);
         assert_eq!(
@@ -182,11 +195,9 @@ mod tests {
             ["a", "b", "Outside ~/workspace"]
         );
         assert_eq!(picker.target().unwrap().pane, 11);
-        for expected in [21, 20, 20] {
-            picker.move_pane(Direction::Previous);
-            assert_eq!(picker.target().unwrap().pane, expected);
-        }
-        for expected in [21, 11, 31, 4, 7, 7] {
+        picker.move_pane(Direction::Previous);
+        assert_eq!(picker.target().unwrap().pane, 11);
+        for expected in [20, 21, 22, 31, 4, 7, 7] {
             picker.move_pane(Direction::Next);
             assert_eq!(picker.target().unwrap().pane, expected);
         }

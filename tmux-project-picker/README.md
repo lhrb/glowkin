@@ -1,6 +1,10 @@
 # Glowkin tmux project picker
 
-An opt-in popup for Linux and tmux 3.8+. It groups live panes in the current tmux session by the first directory under `~/workspace`. Agents appear above terminals. Panes outside that tree appear in an **Outside ~/workspace** group. The picker uses each pane's current working directory, so `cd` can change its group.
+An opt-in popup for Linux and tmux 3.8+. It groups live panes in the current tmux session by the first directory under `~/workspace`. Panes outside that tree appear in an **Outside ~/workspace** group. The picker uses each pane's current working directory, so `cd` can change its group.
+
+Split windows get a heading, with their Agent and Term rows in tmux pane order. A window that spans projects appears under each relevant project. Single-pane windows stay on one row. Only pane rows are selectable.
+
+If the Pi signal receiver is running, the picker shows each pane's unread dot (`●`), activity state, and conversation topic as of opening the popup.
 
 ## Install
 

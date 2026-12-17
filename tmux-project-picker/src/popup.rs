@@ -75,7 +75,8 @@ impl Drop for Screen {
 enum Row<'a> {
     Gap,
     Project(&'a Group),
-    Pane(&'a Pane),
+    Window(&'a Pane),
+    Pane(&'a Pane, bool),
 }
 
 fn draw(output: &mut Stdout, picker: &Picker, top: &mut usize) -> io::Result<()> {
@@ -113,23 +114,45 @@ fn draw(output: &mut Stdout, picker: &Picker, top: &mut usize) -> io::Result<()>
         )?;
     }
     if let Some((group, pane)) = picker.selection().filter(|_| body_rows > 0) {
-        let groups = picker.groups();
-        let group_size = |group: &Group| 1 + group.panes.len() + usize::from(spacious);
-        let selected = groups[..group].iter().map(group_size).sum::<usize>() + 1 + pane;
-        let total_rows = groups.iter().map(group_size).sum::<usize>() - usize::from(spacious);
-        // Keep the project heading above its first pane when both fit.
-        let anchor = selected - usize::from(pane == 0 && body_rows > 1);
+        let mut rows = Vec::new();
+        let mut selected = 0;
+        let mut headings = 0;
+        for (group_index, project) in picker.groups().iter().enumerate() {
+            if spacious && group_index > 0 {
+                rows.push(Row::Gap);
+            }
+            rows.push(Row::Project(project));
+            let mut pane_index = 0;
+            for window in project
+                .panes
+                .chunk_by(|a, b| a.target.window == b.target.window)
+            {
+                let split = window[0].window_panes > 1;
+                if split {
+                    rows.push(Row::Window(&window[0]));
+                }
+                for (index, entry) in window.iter().enumerate() {
+                    if (group_index, pane_index) == (group, pane) {
+                        selected = rows.len();
+                        headings = usize::from(pane_index == 0) + usize::from(split && index == 0);
+                    }
+                    rows.push(Row::Pane(entry, split));
+                    pane_index += 1;
+                }
+            }
+        }
+        // Keep headings above their first pane when they fit.
+        let anchor = selected - headings.min(body_rows - 1);
         *top = (*top)
             .clamp((selected + 1).saturating_sub(body_rows), anchor)
-            .min(total_rows.saturating_sub(body_rows));
-        let rows = groups.iter().enumerate().flat_map(|(index, group)| {
-            (spacious && index > 0)
-                .then_some(Row::Gap)
-                .into_iter()
-                .chain(std::iter::once(Row::Project(group)))
-                .chain(group.panes.iter().map(Row::Pane))
-        });
-        for (row, (index, entry)) in rows.enumerate().skip(*top).take(body_rows).enumerate() {
+            .min(rows.len().saturating_sub(body_rows));
+        for (row, (index, entry)) in rows
+            .into_iter()
+            .enumerate()
+            .skip(*top)
+            .take(body_rows)
+            .enumerate()
+        {
             let position = (inset, body_start + row as u16);
             match entry {
                 Row::Gap => {}
@@ -142,9 +165,16 @@ fn draw(output: &mut Stdout, picker: &Picker, top: &mut usize) -> io::Result<()>
                         Some(Attribute::Bold),
                     )?;
                 }
-                Row::Pane(pane) => {
+                Row::Window(pane) => {
+                    let title = format!(
+                        "  {}{}  {}",
+                        pane.window_index, pane.window_flags, pane.window_name
+                    );
+                    line(output, position, width, &title, Some(Attribute::Bold))?;
+                }
+                Row::Pane(pane, split) => {
                     let selected = index == selected;
-                    let text = pane_line(pane, width, selected);
+                    let text = pane_line(pane, width, selected, split);
                     line(
                         output,
                         position,
@@ -166,17 +196,39 @@ fn draw(output: &mut Stdout, picker: &Picker, top: &mut usize) -> io::Result<()>
     output.flush()
 }
 
-fn pane_line(pane: &Pane, width: usize, selected: bool) -> String {
+fn pane_line(pane: &Pane, width: usize, selected: bool, split: bool) -> String {
     let marker = if selected { "› " } else { "  " };
+    let indent = if split { "   " } else { "" };
+    let flags = if split { "" } else { &pane.window_flags };
+    let prefix = format!(
+        "{indent}{marker}{}.{}{flags}  ",
+        pane.window_index, pane.pane_index
+    );
     let kind = if pane.agent { "Agent" } else { "Term" };
-    let detail = format!("{kind}  {}.{}", pane.window_index, pane.pane_index);
-    let title_width = width.saturating_sub(2 + detail.len() + 2);
-    if title_width < 12 {
-        return format!("{marker}{}", pane.label);
+    let unread = if pane.unread { " ●" } else { "" };
+    let kind = format!("  {kind}{unread}");
+    let detail = match pane.state {
+        Some(state) => format!("{kind} [{state}]"),
+        None => kind.clone(),
+    };
+    let width = width.saturating_sub(text_width(&prefix));
+    let fits = |suffix: &str| text_width(suffix) + 4 <= width;
+    let suffix = if fits(&detail) {
+        &detail
+    } else if fits(&kind) {
+        &kind
+    } else if fits(unread) {
+        unread
+    } else {
+        ""
+    };
+    let title_width = width.saturating_sub(text_width(suffix));
+    let mut text = format!("{prefix}{}{suffix}", clip(&pane.label, title_width));
+    if fits(&detail) && !pane.topic.is_empty() {
+        text.push_str(" · ");
+        text.push_str(&pane.topic);
     }
-    let title = clip(&pane.label, title_width);
-    let gap = width - 2 - text_width(&title) - detail.len();
-    format!("{marker}{title}{:gap$}{detail}", "")
+    text
 }
 
 fn line(
