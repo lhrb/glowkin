@@ -33,4 +33,24 @@ test("host adapter lists Pi sessions without a pane and exports only bounded met
   assert.deepEqual(discover(), [{
     id, file, cwd, name: "Project notes", preview: "Hello " + "🙂".repeat(62), lastActivity: timestamp,
   }]);
+
+  const promptFile = join(sessions, "prompt.jsonl");
+  const promptTimestamp = "2025-01-02T03:04:06.000Z";
+  writeFileSync(promptFile, [
+    { type: "session", version: 3, id: "prompt-session", timestamp: promptTimestamp, cwd },
+    { type: "message", id: "msg", parentId: null, timestamp: promptTimestamp,
+      message: { role: "user", timestamp: Date.parse(promptTimestamp), content: "Plan\n\t" + "🙂".repeat(70) } },
+  ].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+  const emptyFile = join(sessions, "empty.jsonl");
+  const emptyTimestamp = "2025-01-02T03:04:07.000Z";
+  writeFileSync(emptyFile, JSON.stringify({ type: "session", version: 3, id: "empty-session", timestamp: emptyTimestamp, cwd }) + "\n");
+
+  const rows = new Map(discover().map((row) => [row.id, row]));
+  assert.deepEqual(rows.get("prompt-session"), {
+    id: "prompt-session", file: promptFile, cwd,
+    name: "Plan " + "🙂".repeat(18), preview: "Plan " + "🙂".repeat(62), lastActivity: promptTimestamp,
+  });
+  assert.deepEqual(rows.get("empty-session"), {
+    id: "empty-session", file: emptyFile, cwd, name: "Untitled chat", preview: "(no messages)", lastActivity: emptyTimestamp,
+  });
 });

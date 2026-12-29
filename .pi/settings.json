@@ -1,3 +1,4 @@
 {
-  "packages": ["npm:@gotgenes/pi-subagents"]
+  "packages": ["npm:@gotgenes/pi-subagents"],
+  "prompts": ["prompt/handoff-flash.md"]
 }

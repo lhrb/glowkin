@@ -57,8 +57,9 @@ for (const session of sessions) {
   const { id, path: file, cwd, modified } = session;
   if (typeof id !== "string" || id.length > 128 || !/^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/.test(id) ||
       !usablePath(file) || !usablePath(cwd) || !Number.isFinite(modified.getTime())) continue;
+  const prompt = session.firstMessage === "(no messages)" ? "" : line(session.firstMessage, 80);
   rows.push({ id, file, cwd,
-    name: line(session.name, 128) || "Untitled chat",
+    name: line(session.name, 128) || prompt || "Untitled chat",
     preview: line(session.firstMessage, 256),
     lastActivity: modified.toISOString(),
   });

@@ -10,6 +10,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -99,19 +100,124 @@ class ResumeChatViewModelTest {
         assertTrue(port.checks.isEmpty())
     }
 
+    @Test fun `pending keeps opening and polls the same operation until verified`() = runTest {
+        model.start(currentFolder)
+        runCurrent()
+        port.resumeResult = { SavedChatOutcome.Pending }
+        port.checkResult = SavedChatOutcome.Pending
+        model.resume(unnamed, blocked = false)
+        runCurrent()
+        assertEquals(unnamed, model.shown.opening)
+        assertNull(model.shown.recovery)
+        assertNull(model.shown.opened)
+        assertEquals(1, port.resumes.size)
+        assertTrue(port.checks.isEmpty())
+        val operationId = port.resumes.single().third
+
+        advanceTimeBy(SAVED_CHAT_POLL_INTERVAL_MS)
+        runCurrent()
+        assertEquals(unnamed, model.shown.opening)
+        assertNull(model.shown.recovery)
+        assertEquals(listOf(bridge to operationId), port.checks)
+        assertEquals(1, port.resumes.size)
+
+        port.checkResult = SavedChatOutcome.Verified(target)
+        advanceTimeBy(SAVED_CHAT_POLL_INTERVAL_MS)
+        runCurrent()
+        assertEquals(1, port.resumes.size)
+        assertEquals(List(2) { bridge to operationId }, port.checks)
+        assertNull(model.shown.opening)
+        assertNull(model.shown.recovery)
+        assertEquals(target, model.shown.opened)
+        model.opened { request, verified ->
+            assertEquals(currentFolder, request)
+            assertEquals(target, verified)
+            true
+        }
+        assertNull(model.uiState.value)
+    }
+
+    @Test fun `repeated taps send one resume and do not relaunch while pending`() = runTest {
+        model.start(allProjects)
+        runCurrent()
+        val firstResult = CompletableDeferred<SavedChatOutcome>()
+        port.resumeResult = { firstResult.await() }
+        port.checkResult = SavedChatOutcome.Pending
+        repeat(3) { model.resume(running, blocked = false) }
+        runCurrent()
+        assertEquals(1, port.resumes.size)
+        assertEquals(running, model.shown.opening)
+
+        firstResult.complete(SavedChatOutcome.Pending)
+        runCurrent()
+        repeat(3) {
+            model.resume(running, blocked = false)
+            model.resume(unnamed, blocked = false)
+            model.checkAgain()
+        }
+        runCurrent()
+        assertEquals(1, port.resumes.size)
+        assertEquals(running, model.shown.opening)
+        assertNull(model.shown.recovery)
+        assertTrue(port.checks.isEmpty())
+    }
+
+    @Test fun `pending wait times out into manual read only recovery without relaunching`() = runTest {
+        model.start(allProjects)
+        runCurrent()
+        port.resumeResult = { SavedChatOutcome.Pending }
+        port.checkResult = SavedChatOutcome.Pending
+        model.resume(unnamed, blocked = false)
+        runCurrent()
+        val operationId = port.resumes.single().third
+
+        advanceTimeBy(SAVED_CHAT_POLL_WAIT_MS + SAVED_CHAT_POLL_INTERVAL_MS)
+        runCurrent()
+        assertNull(model.shown.opening)
+        assertEquals(ResumeRecovery.UNCERTAIN, model.shown.recovery)
+        assertNull(model.shown.opened)
+        assertTrue(port.checks.size >= 5)
+        assertTrue(port.checks.all { it == bridge to operationId })
+        assertEquals(1, port.resumes.size)
+
+        val checksAtTimeout = port.checks.size
+        advanceTimeBy(SAVED_CHAT_POLL_INTERVAL_MS * 3)
+        runCurrent()
+        assertEquals(checksAtTimeout, port.checks.size)
+        model.resume(unnamed, blocked = false)
+        runCurrent()
+        assertEquals(1, port.resumes.size)
+
+        port.checkResult = SavedChatOutcome.Verified(target)
+        model.checkAgain()
+        runCurrent()
+        assertEquals(1, port.resumes.size)
+        assertEquals(target, model.shown.opened)
+        assertNull(model.shown.recovery)
+        assertTrue(port.checks.drop(checksAtTimeout).all { it == bridge to operationId })
+        model.opened { _, verified -> verified == target }
+        assertNull(model.uiState.value)
+    }
+
     @Test fun `checks original operation without the live source and only attaches a verified target`() = runTest {
         model.start(currentFolder)
         runCurrent()
         port.resumeResult = { SavedChatOutcome.Pending }
+        port.checkResult = SavedChatOutcome.Pending
         model.resume(unnamed, blocked = false)
         runCurrent()
-        assertEquals(ResumeRecovery.PENDING, model.shown.recovery)
+        assertNull(model.shown.recovery)
         assertNull(model.shown.opened)
+        val operationId = port.resumes.single().third
 
         // The accepted switch has rotated the source; an updated request must not replace the picker.
         model.start(currentFolder.copy(source = target))
+        advanceTimeBy(SAVED_CHAT_POLL_INTERVAL_MS)
+        runCurrent()
+        assertEquals(listOf(bridge to operationId), port.checks)
+
         port.checkResult = SavedChatOutcome.Uncertain
-        model.checkAgain()
+        advanceTimeBy(SAVED_CHAT_POLL_INTERVAL_MS)
         runCurrent()
         assertEquals(ResumeRecovery.UNCERTAIN, model.shown.recovery)
         assertNull(model.shown.opened)
@@ -121,6 +227,7 @@ class ResumeChatViewModelTest {
         runCurrent()
         assertEquals(ResumeRecovery.UNCERTAIN, model.shown.recovery)
         model.resume(running, blocked = false)
+        assertEquals(1, port.resumes.size)
 
         port.checkResult = SavedChatOutcome.Verified(target)
         model.checkAgain()
@@ -136,18 +243,17 @@ class ResumeChatViewModelTest {
         runCurrent()
         model.opened { _, verified -> verified == target }
         assertNull(model.uiState.value)
-        val operationId = port.resumes.single().third
-        assertEquals(List(3) { bridge to operationId }, port.checks)
+        assertEquals(List(4) { bridge to operationId }, port.checks)
     }
 
     @Test fun `a recorded reject allows another manual selection but a missing outcome does not`() = runTest {
         model.start(allProjects)
         runCurrent()
         port.resumeResult = { SavedChatOutcome.Pending }
+        port.checkResult = SavedChatOutcome.Rejected(SavedChatFailure.UNSUPPORTED)
         model.resume(running, blocked = false)
         runCurrent()
-        port.checkResult = SavedChatOutcome.Rejected(SavedChatFailure.UNSUPPORTED)
-        model.checkAgain()
+        advanceTimeBy(SAVED_CHAT_POLL_INTERVAL_MS)
         runCurrent()
         model.resume(running, blocked = false)
         assertEquals(ResumeRecovery.UNCERTAIN, model.shown.recovery)
@@ -158,10 +264,12 @@ class ResumeChatViewModelTest {
         assertNull(model.shown.recovery)
         assertEquals(SavedChatFailure.CONFLICT, model.shown.openFailure)
         assertEquals(1, port.resumes.size)
+        port.resumeResult = { SavedChatOutcome.Verified(target) }
         model.resume(running, blocked = false)
         runCurrent()
         assertEquals(2, port.resumes.size)
         assertNotEquals(port.resumes.first().third, port.resumes.last().third)
+        assertEquals(target, model.shown.opened)
     }
 
     private inner class FakePort : SavedChatPort {

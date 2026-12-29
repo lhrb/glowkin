@@ -6,9 +6,15 @@ import dev.lhrb.app.glowkin.features.resumechat.domain.*
 import dev.lhrb.app.glowkin.features.workspace.domain.PiWorkspaceTarget
 import java.util.UUID
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+
+// Covers the bridge's five-second registration grace plus request latency.
+internal const val SAVED_CHAT_POLL_INTERVAL_MS = 1_000L
+internal const val SAVED_CHAT_POLL_WAIT_MS = 7_000L
 
 internal data class ResumeChatUiState(
     val scope: ResumeScope,
@@ -82,15 +88,18 @@ internal class ResumeChatViewModel(private val port: SavedChatPort) : ViewModel(
     private fun runAttempt(request: SavedChatRequest, attempt: Attempt, checking: Boolean) {
         state.value = state.value?.copy(opening = attempt.chat, openFailure = null)
         viewModelScope.launch {
-            val result = if (checking) port.checkSavedChat(request.bridge, attempt.operationId)
+            val first = if (checking) port.checkSavedChat(request.bridge, attempt.operationId)
                 else port.resumeSavedChat(request, attempt.chat.key, attempt.operationId)
+            val result = if (first == SavedChatOutcome.Pending) pollOutcome(request.bridge, attempt.operationId) else first
+            val fromCheck = checking || first == SavedChatOutcome.Pending
             val current = state.value ?: return@launch
             state.value = when (result) {
                 is SavedChatOutcome.Verified -> current.copy(opening = null, recovery = null, opened = result.target)
                 SavedChatOutcome.Pending -> current.copy(opening = null, recovery = ResumeRecovery.PENDING)
                 SavedChatOutcome.Uncertain -> current.copy(opening = null, recovery = ResumeRecovery.UNCERTAIN)
                 is SavedChatOutcome.Rejected -> {
-                    val mayStillBeOpen = checking && (result.failure == SavedChatFailure.UNSUPPORTED ||
+                    // A read-only outcome check may fail without disproving the original launch.
+                    val mayStillBeOpen = fromCheck && (result.failure == SavedChatFailure.UNSUPPORTED ||
                         result.failure == SavedChatFailure.UNAVAILABLE)
                     if (!mayStillBeOpen) unresolved.remove(request)
                     current.copy(opening = null, openFailure = result.failure,
@@ -98,6 +107,18 @@ internal class ResumeChatViewModel(private val port: SavedChatPort) : ViewModel(
                 }
             }
         }
+    }
+
+    private suspend fun pollOutcome(bridge: SavedChatBridge, operationId: String): SavedChatOutcome {
+        val outcome = withTimeoutOrNull(SAVED_CHAT_POLL_WAIT_MS) {
+            var result: SavedChatOutcome = SavedChatOutcome.Pending
+            while (result == SavedChatOutcome.Pending) {
+                delay(SAVED_CHAT_POLL_INTERVAL_MS)
+                result = port.checkSavedChat(bridge, operationId)
+            }
+            result
+        }
+        return outcome ?: SavedChatOutcome.Uncertain
     }
 
     fun opened(attach: (SavedChatRequest, PiWorkspaceTarget) -> Boolean) {
